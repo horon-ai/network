@@ -24,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-26, windows-2025]
+        os: [ubuntu-24.04, macos-15, windows-2025]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -70,9 +70,13 @@ jobs:
       - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
         with:
           tool: cargo-llvm-cov@0.9.4
-      - run: cargo llvm-cov --workspace --locked --lcov --output-path lcov.info
-      - name: Summarize coverage
+      - name: Measure the same examples and tests as the native jobs
         run: |
+          # The default llvm-cov test filter omits example executables used as plugins.
+          eval "$(cargo llvm-cov show-env --export-prefix)"
+          cargo llvm-cov clean --workspace
+          cargo test --workspace --locked
+          cargo llvm-cov report --lcov --output-path lcov.info
           {
             echo '```'
             cargo llvm-cov report --summary-only

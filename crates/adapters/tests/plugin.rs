@@ -42,12 +42,18 @@ async fn incomplete_or_failed_exchanges_are_errors_without_process_output() {
     for (name, expected) in [
         ("truncated", "without `done`"),
         ("error", "reported an error"),
-        ("fail", "exit status: 3"),
+        ("fail", "agent process failed"),
         ("garbage", "invalid NDJSON"),
         ("flood", "output exceeds"),
     ] {
         let error = error_of(name).await;
         assert!(error.contains(expected), "{name}: {error}");
+        if name == "fail" {
+            assert!(
+                error.ends_with('3'),
+                "the child's exit code should be reported: {error}"
+            );
+        }
         assert!(!error.contains("private detail"), "{name}: {error}");
     }
 }

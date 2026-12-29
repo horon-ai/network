@@ -102,8 +102,9 @@ const TAG_LEN: usize = 16;
 ///
 /// Serializes to the two 32-byte seeds, which are secrets in plain text.
 pub struct Identity {
-    signing: SigningKey<MlDsa65>,
-    kem: DecapsulationKeyRejectNonContrib,
+    // Expanded keys are large. Keep them off the stack of every async caller.
+    signing: Box<SigningKey<MlDsa65>>,
+    kem: Box<DecapsulationKeyRejectNonContrib>,
     public: Public,
 }
 
@@ -131,8 +132,8 @@ impl Identity {
         let kem = DecapsulationKeyRejectNonContrib::new(kem.into());
         let public = Public::new(signing.as_ref().clone(), kem.encapsulation_key().clone());
         Self {
-            signing,
-            kem,
+            signing: Box::new(signing),
+            kem: Box::new(kem),
             public,
         }
     }
@@ -176,8 +177,8 @@ impl<'de> Deserialize<'de> for Identity {
 #[derive(Clone, Deserialize)]
 #[serde(try_from = "PublicWire")]
 pub struct Public {
-    signing: VerifyingKey<MlDsa65>,
-    kem: EncapsulationKey,
+    signing: std::sync::Arc<VerifyingKey<MlDsa65>>,
+    kem: std::sync::Arc<EncapsulationKey>,
     digest: [u8; 32],
 }
 
@@ -202,8 +203,8 @@ impl Public {
             .finalize()
             .into();
         Self {
-            signing,
-            kem,
+            signing: signing.into(),
+            kem: kem.into(),
             digest,
         }
     }
