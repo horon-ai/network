@@ -1,5 +1,6 @@
 [package]
 name = "horon-network"
+rust-version = "1.101"
 version.workspace = true
 edition.workspace = true
 license.workspace = true

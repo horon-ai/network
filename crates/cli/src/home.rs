@@ -258,7 +258,9 @@ impl Home {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000);
+            // A background relay must never keep the invoking shell's capture
+            // pipes open. Redirecting its own stdio alone leaves other handles inheritable.
+            cmd.creation_flags(0x08000000).inherit_handles(false);
         }
         let mut child = cmd.spawn()?;
         for _ in 0..80 {
