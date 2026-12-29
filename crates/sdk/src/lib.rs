@@ -56,7 +56,7 @@ enum Transport {
     },
     Ws {
         ws_url: String,
-        conn: Mutex<Option<WsConn>>,
+        conn: Mutex<Option<Box<WsConn>>>,
     },
 }
 
@@ -175,10 +175,10 @@ impl Client {
                     match m? {
                         Message::Binary(bytes) => {
                             ensure!(bytes.len() <= MAX_REPLY, "reply exceeds limit");
-                            *guard = Some(WsConn {
+                            *guard = Some(Box::new(WsConn {
                                 stream: ws,
                                 last_used: Instant::now(),
-                            });
+                            }));
                             return Ok(bytes.to_vec());
                         }
                         Message::Ping(_) | Message::Pong(_) => continue,
