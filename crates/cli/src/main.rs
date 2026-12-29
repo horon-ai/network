@@ -2,6 +2,7 @@
 mod automation;
 mod gui;
 mod home;
+mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use home::{Home, LocalServeConfig};
@@ -94,8 +95,102 @@ enum Cmd {
     Backup { file: PathBuf },
     /// Restore offline. Changes the relay pin and suspends non-admin identities.
     Restore { file: PathBuf },
-    /// Update or roll back from a verified local release binary.
-    Update { binary: PathBuf, sha256: String },
+    /// Verify and apply a zero-downtime update from a signed manifest or verified local binary.
+    #[command(visible_aliases=["upgrade"])]
+    Update {
+        /// Local replacement binary path (legacy mode, pair with SHA256).
+        binary: Option<PathBuf>,
+        /// Expected 64-char hex SHA-256 of the local binary (legacy mode).
+        sha256: Option<String>,
+        /// Path or HTTPS URL of an ML-DSA-65 signed release manifest JSON.
+        #[arg(long)]
+        manifest: Option<String>,
+        /// Path to the pinned release signing public key JSON.
+        #[arg(long)]
+        signer: Option<PathBuf>,
+        /// Use a local binary file matching the manifest digest instead of downloading.
+        #[arg(long)]
+        artifact: Option<PathBuf>,
+        /// Force applying even when already on the same binary/version.
+        #[arg(long)]
+        force: bool,
+        /// Explicitly allow applying an older SemVer release manifest.
+        #[arg(long)]
+        allow_downgrade: bool,
+        /// Replace the binary offline without performing a live daemon handover.
+        #[arg(long)]
+        offline: bool,
+        /// Maximum seconds to drain active traffic from the old daemon (1-300).
+        #[arg(long)]
+        drain_secs: Option<u64>,
+        /// Maximum seconds to wait for the new daemon readiness check (3-120).
+        #[arg(long)]
+        health_secs: Option<u64>,
+    },
+    /// Roll back to the previous verified binary without interrupting active traffic.
+    Rollback {
+        /// Replace the binary offline without performing a live daemon handover.
+        #[arg(long)]
+        offline: bool,
+        /// Maximum seconds to drain active traffic from the current daemon (1-300).
+        #[arg(long)]
+        drain_secs: Option<u64>,
+        /// Maximum seconds to wait for the restored daemon readiness check (3-120).
+        #[arg(long)]
+        health_secs: Option<u64>,
+    },
+    /// Verify a signed release manifest and report whether an update is available.
+    UpdateCheck {
+        /// Path or HTTPS URL of a signed release manifest JSON.
+        #[arg(long)]
+        manifest: Option<String>,
+        /// Path to the pinned release signing public key JSON.
+        #[arg(long)]
+        signer: Option<PathBuf>,
+    },
+    /// Show running daemon state, update policy, rollback target, and upgrade history.
+    UpdateStatus,
+    /// View or configure automatic update checking in update-policy.json.
+    UpdatePolicy {
+        /// Enable periodic background manifest checks.
+        #[arg(long)]
+        enable: bool,
+        /// Disable automatic checks and auto-apply.
+        #[arg(long)]
+        disable: bool,
+        /// HTTPS URL of the signed release manifest.
+        #[arg(long)]
+        manifest_url: Option<String>,
+        /// Path to the pinned release signing public key JSON.
+        #[arg(long)]
+        signer: Option<PathBuf>,
+        /// Seconds between automatic checks (300-604800).
+        #[arg(long)]
+        interval_secs: Option<u64>,
+        /// Automatically apply verified updates (true/false).
+        #[arg(long)]
+        auto_apply: Option<bool>,
+        /// Default graceful drain timeout in seconds (5-300).
+        #[arg(long)]
+        drain_secs: Option<u64>,
+        /// Default replacement health timeout in seconds (3-120).
+        #[arg(long)]
+        health_secs: Option<u64>,
+    },
+    /// Sign a release manifest JSON file with an ML-DSA-65 identity key.
+    ManifestSign {
+        /// Path to the unsigned ReleaseManifest JSON file.
+        manifest: PathBuf,
+        /// Path to the ML-DSA-65 Identity key JSON file.
+        #[arg(long)]
+        key: PathBuf,
+        /// Destination path for the signed manifest JSON.
+        #[arg(long)]
+        output: PathBuf,
+        /// Optional path to export the signer's Public key JSON for pinning.
+        #[arg(long)]
+        public_out: Option<PathBuf>,
+    },
     /// Remove managed launchers and executable. Keeps keys, data and user edits.
     Uninstall,
     /// Retry messages in the encrypted local outbox.
@@ -294,7 +389,72 @@ async fn execute(
         Rotate { id } => home.rotate(&id).await,
         Backup { file } => home.backup(&file),
         Restore { file } => home.restore(&file),
-        Update { binary, sha256 } => horon_network_setup::update(&home.0, &binary, &sha256),
+        Update {
+            binary,
+            sha256,
+            manifest,
+            signer,
+            artifact,
+            force,
+            allow_downgrade,
+            offline,
+            drain_secs,
+            health_secs,
+        } => {
+            upgrade::run_update(
+                home,
+                upgrade::UpdateOptions {
+                    binary,
+                    sha256,
+                    manifest,
+                    signer,
+                    artifact,
+                    force,
+                    allow_downgrade,
+                    offline,
+                    drain_secs,
+                    health_secs,
+                },
+            )
+            .await
+        }
+        Rollback {
+            offline,
+            drain_secs,
+            health_secs,
+        } => upgrade::run_rollback(home, offline, drain_secs, health_secs).await,
+        UpdateCheck { manifest, signer } => {
+            upgrade::check_update(home, manifest.as_deref(), signer.as_deref()).await
+        }
+        UpdateStatus => upgrade::status(home),
+        UpdatePolicy {
+            enable,
+            disable,
+            manifest_url,
+            signer,
+            interval_secs,
+            auto_apply,
+            drain_secs,
+            health_secs,
+        } => upgrade::configure_policy(
+            home,
+            upgrade::PolicyPatch {
+                enable,
+                disable,
+                manifest_url,
+                signer,
+                interval_secs,
+                auto_apply,
+                drain_secs,
+                health_secs,
+            },
+        ),
+        ManifestSign {
+            manifest,
+            key,
+            output,
+            public_out,
+        } => upgrade::sign_manifest_file(&manifest, &key, &output, public_out.as_deref()),
         Uninstall => {
             home.stop_if_running().await?;
             horon_network_setup::uninstall(&home.0)

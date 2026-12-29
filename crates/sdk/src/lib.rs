@@ -24,7 +24,10 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_IDLE_REUSE: Duration = Duration::from_secs(20);
-const HANDOVER_RETRY_DELAYS_MS: [u64; 2] = [100, 250];
+#[cfg(unix)]
+const HANDOVER_RETRY_DELAYS_MS: &[u64] = &[100, 250, 500];
+#[cfg(not(unix))]
+const HANDOVER_RETRY_DELAYS_MS: &[u64] = &[100, 250];
 
 pub fn random_id() -> String {
     hex::encode(random_key())
@@ -157,7 +160,7 @@ impl Client {
             id.get_or_insert_with(random_id);
         }
         let retry_delays: &[u64] = if is_idempotent_for_retry(&action) {
-            &HANDOVER_RETRY_DELAYS_MS
+            HANDOVER_RETRY_DELAYS_MS
         } else {
             &[]
         };

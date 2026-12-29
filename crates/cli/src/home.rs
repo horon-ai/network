@@ -301,6 +301,14 @@ impl Home {
     pub fn daemon_state_path(&self) -> PathBuf {
         self.path("daemon-state.json")
     }
+    pub fn read_daemon_state(&self) -> Result<Option<Value>> {
+        let path = self.daemon_state_path();
+        match fs::read(&path) {
+            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+        }
+    }
     fn remove_state_if_owned(&self) {
         let path = self.daemon_state_path();
         let Ok(bytes) = fs::read(&path) else {
@@ -341,7 +349,13 @@ impl Home {
                     .ready_file
                     .unwrap_or_else(|| self.daemon_state_path()),
             );
-            return horon_network_sdk::serve_with_options(self.db()?, relay, options).await;
+            let (check_stop_tx, check_stop_rx) = tokio::sync::watch::channel(false);
+            let checker =
+                tokio::spawn(crate::upgrade::auto_check_loop(self.clone(), check_stop_rx));
+            let res = horon_network_sdk::serve_with_options(self.db()?, relay, options).await;
+            check_stop_tx.send_replace(true);
+            let _ = checker.await;
+            return res;
         }
         ensure!(
             cfg!(unix),
@@ -395,7 +409,11 @@ impl Home {
             }
         });
 
+        let (check_stop_tx, check_stop_rx) = tokio::sync::watch::channel(false);
+        let checker = tokio::spawn(crate::upgrade::auto_check_loop(self.clone(), check_stop_rx));
         let result = horon_network_sdk::serve_with_options(self.db()?, relay, options).await;
+        check_stop_tx.send_replace(true);
+        let _ = checker.await;
         stop_tx.send_replace(true);
         let _ = promoter.await;
         self.remove_state_if_owned();
@@ -477,7 +495,7 @@ impl Home {
         let _ = child.wait();
         bail!("daemon failed its signed readiness check")
     }
-    fn is_daemon_stopped(&self) -> bool {
+    pub fn is_daemon_stopped(&self) -> bool {
         self.exclusive("daemon.lock").is_ok() && self.exclusive("daemon-handover.lock").is_ok()
     }
     pub async fn stop_if_running(&self) -> Result<()> {

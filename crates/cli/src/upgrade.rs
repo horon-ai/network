@@ -1,0 +1,1138 @@
+//! Zero-downtime update orchestration, manifest verification, handover, and automatic rollback.
+
+use crate::home::{self, Home};
+use anyhow::{Context, Result, bail, ensure};
+use horon_network_crypto::{Identity, Public};
+use horon_network_sdk::{Action, Client, Endpoint, now};
+use horon_network_setup::{
+    ProtocolRange, ReleaseManifest, SignedReleaseManifest, UpdatePolicy, UpgradeAuditEvent,
+    UpgradeEligibility, UpgradeRecord, UpgradeState, acquire_upgrade_lock, append_upgrade_audit,
+    current_target, file_sha256,
+    manifest::{MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES},
+    previous_binary, update_with_options,
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Options accepted by `horon-network update` / `upgrade`.
+pub struct UpdateOptions {
+    pub binary: Option<PathBuf>,
+    pub sha256: Option<String>,
+    pub manifest: Option<String>,
+    pub signer: Option<PathBuf>,
+    pub artifact: Option<PathBuf>,
+    pub force: bool,
+    pub allow_downgrade: bool,
+    pub offline: bool,
+    pub drain_secs: Option<u64>,
+    pub health_secs: Option<u64>,
+}
+
+/// Options accepted by `horon-network update-policy`.
+pub struct PolicyPatch {
+    pub enable: bool,
+    pub disable: bool,
+    pub manifest_url: Option<String>,
+    pub signer: Option<PathBuf>,
+    pub interval_secs: Option<u64>,
+    pub auto_apply: Option<bool>,
+    pub drain_secs: Option<u64>,
+    pub health_secs: Option<u64>,
+}
+
+struct CutoverConfig {
+    force: bool,
+    offline: bool,
+    drain_secs: u64,
+    health_secs: u64,
+}
+
+struct VerifiedTarget {
+    source_path: PathBuf,
+    _temp_dir: Option<tempfile::TempDir>,
+    expected_sha256: String,
+    target_version: Option<String>,
+    manifest_verified: bool,
+}
+
+fn https_client(total_timeout: Duration) -> Result<reqwest::Client> {
+    let redirects = reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            attempt.error("too many redirects")
+        } else if attempt.url().scheme() != "https" {
+            attempt.error("refusing redirect to non-HTTPS URL")
+        } else {
+            attempt.follow()
+        }
+    });
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(redirects)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(total_timeout)
+        .build()
+        .context("cannot initialize HTTPS client")
+}
+
+fn local_probe_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(5))
+        .build()
+        .context("cannot initialize local health probe client")
+}
+
+async fn load_manifest_bytes(source: &str) -> Result<Vec<u8>> {
+    if source.starts_with("https://") {
+        let client = https_client(Duration::from_secs(30))?;
+        let mut res = client
+            .get(source)
+            .send()
+            .await
+            .with_context(|| format!("cannot fetch manifest from {source}"))?
+            .error_for_status()
+            .with_context(|| format!("manifest fetch failed from {source}"))?;
+        let mut bytes = Vec::new();
+        while let Some(chunk) = res.chunk().await? {
+            ensure!(
+                bytes.len() + chunk.len() <= MAX_MANIFEST_BYTES,
+                "release manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+            );
+            bytes.extend_from_slice(&chunk);
+        }
+        return Ok(bytes);
+    }
+    ensure!(
+        !source.starts_with("http://"),
+        "manifest URL must use HTTPS (or pass a verified local file path)"
+    );
+    let path = Path::new(source);
+    let meta = fs::metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+    ensure!(
+        meta.len() <= MAX_MANIFEST_BYTES as u64,
+        "release manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+    );
+    fs::read(path).with_context(|| format!("cannot read {}", path.display()))
+}
+
+fn resolve_signer(
+    home: &Home,
+    signer_path: Option<&Path>,
+    policy: &UpdatePolicy,
+) -> Result<Public> {
+    if let Some(path) = signer_path {
+        return home::read(path)
+            .with_context(|| format!("cannot read release signer public key {}", path.display()));
+    }
+    policy.signer.clone().context(
+        "release signing public key required: pass --signer <PATH> or configure update-policy",
+    )
+}
+
+async fn load_verified_manifest(
+    home: &Home,
+    manifest_override: Option<&str>,
+    signer_override: Option<&Path>,
+    policy: &UpdatePolicy,
+) -> Result<(SignedReleaseManifest, String)> {
+    let source = match manifest_override {
+        Some(value) => value.to_owned(),
+        None => policy.manifest_url.clone().context(
+            "manifest source required: pass --manifest <PATH|HTTPS_URL> or configure update-policy",
+        )?,
+    };
+    let pinned = resolve_signer(home, signer_override, policy)?;
+    let raw = load_manifest_bytes(&source).await?;
+    let signed = SignedReleaseManifest::from_bytes(&raw)?;
+    signed.verify(&pinned)?;
+    Ok((signed, source))
+}
+
+async fn download_artifact(
+    home: &Home,
+    url: &str,
+    expected_sha256: &str,
+    expected_size: u64,
+) -> Result<(PathBuf, tempfile::TempDir)> {
+    ensure!(
+        expected_size > 0 && expected_size <= MAX_ARTIFACT_BYTES,
+        "artifact size outside allowed range"
+    );
+    let dir = tempfile::tempdir_in(&home.0)?;
+    let dest = dir
+        .path()
+        .join(format!("download{}", std::env::consts::EXE_SUFFIX));
+    let client = https_client(Duration::from_secs(300))?;
+    let mut res = client
+        .get(url)
+        .send()
+        .await
+        .with_context(|| format!("cannot download artifact from {url}"))?
+        .error_for_status()
+        .with_context(|| format!("artifact download failed from {url}"))?;
+    if let Some(len) = res.content_length() {
+        ensure!(
+            len == expected_size,
+            "artifact Content-Length {len} does not match manifest size {expected_size}"
+        );
+    }
+
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .open(&dest)?;
+    let mut hasher = Sha256::new();
+    let mut written: u64 = 0;
+    while let Some(chunk) = res.chunk().await? {
+        written = written
+            .checked_add(chunk.len() as u64)
+            .context("artifact size overflow")?;
+        ensure!(
+            written <= expected_size && written <= MAX_ARTIFACT_BYTES,
+            "downloaded artifact exceeds manifest size {expected_size}"
+        );
+        hasher.update(&chunk);
+        file.write_all(&chunk)?;
+    }
+    file.sync_all()?;
+    drop(file);
+
+    ensure!(
+        written == expected_size,
+        "downloaded artifact size {written} does not match manifest size {expected_size}"
+    );
+    let digest = hex::encode(hasher.finalize());
+    ensure!(
+        digest.eq_ignore_ascii_case(expected_sha256),
+        "downloaded artifact SHA-256 mismatch: expected {expected_sha256}, got {digest}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+    }
+    Ok((dest, dir))
+}
+
+/// Signs an unsigned `ReleaseManifest` JSON file using an ML-DSA-65 `Identity`.
+pub fn sign_manifest_file(
+    manifest_path: &Path,
+    key_path: &Path,
+    output_path: &Path,
+    public_out: Option<&Path>,
+) -> Result<Value> {
+    let manifest: ReleaseManifest = home::read(manifest_path)?;
+    let key_bytes = Zeroizing::new(
+        fs::read(key_path).with_context(|| format!("cannot read {}", key_path.display()))?,
+    );
+    let signer: Identity =
+        serde_json::from_slice(&key_bytes).context("invalid release signing identity key JSON")?;
+    let signed = SignedReleaseManifest::sign(manifest, &signer)?;
+    let mut bytes = serde_json::to_vec_pretty(&signed)?;
+    bytes.push(b'\n');
+    home::save(output_path, &bytes, true)?;
+    if let Some(pub_path) = public_out {
+        let mut pub_bytes = serde_json::to_vec_pretty(&signed.signer)?;
+        pub_bytes.push(b'\n');
+        home::save(pub_path, &pub_bytes, true)?;
+    }
+    Ok(json!({
+        "signed": true,
+        "version": signed.manifest.version,
+        "signer_fingerprint": signed.signer.fingerprint(),
+        "output": output_path,
+        "public_out": public_out,
+        "targets": signed.manifest.artifacts.keys().collect::<Vec<_>>(),
+    }))
+}
+
+/// Verifies a signed release manifest and reports compatibility and eligibility.
+pub async fn check_update(
+    home: &Home,
+    manifest: Option<&str>,
+    signer: Option<&Path>,
+) -> Result<Value> {
+    let policy = UpdatePolicy::load(&home.0)?;
+    let (signed, source) = load_verified_manifest(home, manifest, signer, &policy).await?;
+    let target = current_target();
+    let artifact = signed.manifest.artifact_for(target)?;
+    let eligibility = signed.manifest.check_eligibility(CURRENT_VERSION, false);
+    let (eligible, status_label, reason) = match eligibility {
+        Ok(UpgradeEligibility::Eligible) => (true, "update_available", None),
+        Ok(UpgradeEligibility::UpToDate) => (false, "up_to_date", None),
+        Err(err) => (false, "incompatible", Some(format!("{err:#}"))),
+    };
+
+    let mut state = UpgradeState::load(&home.0)?;
+    let checked_at = now();
+    state.last_checked_at = Some(checked_at);
+    state
+        .current_version
+        .get_or_insert_with(|| CURRENT_VERSION.to_owned());
+    state.available_version = eligible.then(|| signed.manifest.version.clone());
+    let previously_failed = state.failed_versions.contains(&signed.manifest.version);
+    if home.0.exists() {
+        let _ = state.save(&home.0);
+    }
+
+    Ok(json!({
+        "checked_at": checked_at,
+        "source": source,
+        "current_version": CURRENT_VERSION,
+        "target_version": signed.manifest.version,
+        "target_platform": target,
+        "signer_fingerprint": signed.signer.fingerprint(),
+        "protocol": signed.manifest.protocol,
+        "eligible": eligible,
+        "status": status_label,
+        "previously_failed": previously_failed,
+        "reason": reason,
+        "artifact": {
+            "url": artifact.url,
+            "sha256": artifact.sha256,
+            "size": artifact.size,
+        },
+        "notes_url": signed.manifest.notes_url,
+    }))
+}
+
+/// Returns current binary version, live daemon metadata, policy, and durable upgrade state.
+pub fn status(home: &Home) -> Result<Value> {
+    let policy = UpdatePolicy::load(&home.0)?;
+    let state = UpgradeState::load(&home.0)?;
+    let daemon = home.read_daemon_state()?;
+    let previous =
+        previous_binary(&home.0)?.map(|(path, sha256)| json!({"path": path, "sha256": sha256}));
+    let installed_binary = home.path(&format!(
+        "bin/horon-network{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let installed_sha256 = installed_binary
+        .is_file()
+        .then(|| file_sha256(&installed_binary).ok())
+        .flatten();
+    Ok(json!({
+        "version": CURRENT_VERSION,
+        "target": current_target(),
+        "protocol": ProtocolRange::current(),
+        "daemon_running": !home.is_daemon_stopped(),
+        "daemon": daemon,
+        "installed_binary": installed_binary,
+        "installed_sha256": installed_sha256,
+        "previous_binary": previous,
+        "policy": {
+            "enabled": policy.enabled,
+            "manifest_url": policy.manifest_url,
+            "signer_fingerprint": policy.signer.as_ref().map(Public::fingerprint),
+            "check_interval_secs": policy.check_interval_secs,
+            "auto_apply": policy.auto_apply,
+            "drain_timeout_secs": policy.drain_timeout_secs,
+            "health_timeout_secs": policy.health_timeout_secs,
+        },
+        "state": state,
+    }))
+}
+
+/// Reads or updates `home/update-policy.json`.
+pub fn configure_policy(home: &Home, patch: PolicyPatch) -> Result<Value> {
+    home.prepare()?;
+    ensure!(
+        !(patch.enable && patch.disable),
+        "cannot pass both --enable and --disable"
+    );
+    let mut policy = UpdatePolicy::load(&home.0)?;
+    let mut modified = false;
+    if patch.enable {
+        policy.enabled = true;
+        modified = true;
+    }
+    if patch.disable {
+        policy.enabled = false;
+        policy.auto_apply = false;
+        modified = true;
+    }
+    if let Some(url) = patch.manifest_url {
+        policy.manifest_url = Some(url);
+        modified = true;
+    }
+    if let Some(signer_path) = patch.signer {
+        let key: Public = home::read(&signer_path)?;
+        policy.signer = Some(key);
+        modified = true;
+    }
+    if let Some(interval) = patch.interval_secs {
+        policy.check_interval_secs = interval;
+        modified = true;
+    }
+    if let Some(auto) = patch.auto_apply {
+        policy.auto_apply = auto;
+        modified = true;
+    }
+    if let Some(drain) = patch.drain_secs {
+        policy.drain_timeout_secs = drain;
+        modified = true;
+    }
+    if let Some(health) = patch.health_secs {
+        policy.health_timeout_secs = health;
+        modified = true;
+    }
+    if modified {
+        policy.save(&home.0)?;
+    }
+    Ok(json!({
+        "saved": modified,
+        "enabled": policy.enabled,
+        "manifest_url": policy.manifest_url,
+        "signer_fingerprint": policy.signer.as_ref().map(Public::fingerprint),
+        "check_interval_secs": policy.check_interval_secs,
+        "auto_apply": policy.auto_apply,
+        "drain_timeout_secs": policy.drain_timeout_secs,
+        "health_timeout_secs": policy.health_timeout_secs,
+    }))
+}
+
+/// Runs a verified update (either legacy `update <BIN> <SHA256>` or signed manifest update)
+/// with live zero-downtime handover when the daemon is running.
+pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
+    let _upgrade_lock = acquire_upgrade_lock(&home.0)?;
+    let policy = UpdatePolicy::load(&home.0)?;
+    let drain_secs = opts.drain_secs.unwrap_or(policy.drain_timeout_secs);
+    let health_secs = opts.health_secs.unwrap_or(policy.health_timeout_secs);
+    ensure!(
+        (1..=300).contains(&drain_secs),
+        "drain_secs must be between 1 and 300"
+    );
+    ensure!(
+        (3..=120).contains(&health_secs),
+        "health_secs must be between 3 and 120"
+    );
+
+    ensure!(
+        opts.binary.is_some() == opts.sha256.is_some(),
+        "positional legacy update requires both <BINARY> and <SHA256>"
+    );
+    let target = if let (Some(binary), Some(sha256)) = (opts.binary, opts.sha256) {
+        ensure!(
+            opts.manifest.is_none() && opts.artifact.is_none(),
+            "do not combine positional <BINARY> <SHA256> with --manifest or --artifact"
+        );
+        VerifiedTarget {
+            source_path: binary,
+            _temp_dir: None,
+            expected_sha256: sha256,
+            target_version: None,
+            manifest_verified: false,
+        }
+    } else {
+        let (signed, _source) = load_verified_manifest(
+            home,
+            opts.manifest.as_deref(),
+            opts.signer.as_deref(),
+            &policy,
+        )
+        .await?;
+        let eligibility = signed
+            .manifest
+            .check_eligibility(CURRENT_VERSION, opts.allow_downgrade)?;
+        if eligibility == UpgradeEligibility::UpToDate && !opts.force {
+            return Ok(json!({
+                "updated": false,
+                "status": "up_to_date",
+                "version": CURRENT_VERSION,
+                "manifest_verified": true,
+            }));
+        }
+        let artifact = signed.manifest.artifact_for(current_target())?;
+        let (source_path, temp_dir) = if let Some(local_artifact) = opts.artifact {
+            let meta = fs::metadata(&local_artifact)
+                .with_context(|| format!("cannot inspect {}", local_artifact.display()))?;
+            ensure!(
+                meta.len() == artifact.size,
+                "artifact size {} does not match manifest size {}",
+                meta.len(),
+                artifact.size
+            );
+            let actual_sha = file_sha256(&local_artifact)?;
+            ensure!(
+                actual_sha.eq_ignore_ascii_case(&artifact.sha256),
+                "artifact SHA-256 mismatch: expected {}, got {actual_sha}",
+                artifact.sha256
+            );
+            (local_artifact, None)
+        } else {
+            let (downloaded, dir) =
+                download_artifact(home, &artifact.url, &artifact.sha256, artifact.size).await?;
+            (downloaded, Some(dir))
+        };
+        VerifiedTarget {
+            source_path,
+            _temp_dir: temp_dir,
+            expected_sha256: artifact.sha256.clone(),
+            target_version: Some(signed.manifest.version),
+            manifest_verified: true,
+        }
+    };
+
+    apply_and_handover(
+        home,
+        "upgrade",
+        &target,
+        CutoverConfig {
+            force: opts.force,
+            offline: opts.offline,
+            drain_secs,
+            health_secs,
+        },
+    )
+    .await
+}
+
+/// Rolls back to the verified `home/setup/previous` binary with zero-downtime handover.
+pub async fn run_rollback(
+    home: &Home,
+    offline: bool,
+    drain_secs: Option<u64>,
+    health_secs: Option<u64>,
+) -> Result<Value> {
+    let _upgrade_lock = acquire_upgrade_lock(&home.0)?;
+    let policy = UpdatePolicy::load(&home.0)?;
+    let drain_secs = drain_secs.unwrap_or(policy.drain_timeout_secs);
+    let health_secs = health_secs.unwrap_or(policy.health_timeout_secs);
+    ensure!(
+        (1..=300).contains(&drain_secs),
+        "drain_secs must be between 1 and 300"
+    );
+    ensure!(
+        (3..=120).contains(&health_secs),
+        "health_secs must be between 3 and 120"
+    );
+
+    let (prev_path, prev_sha) = previous_binary(&home.0)?
+        .context("no verified previous binary is available under setup/ for rollback")?;
+    let state = UpgradeState::load(&home.0)?;
+    let target = VerifiedTarget {
+        source_path: prev_path,
+        _temp_dir: None,
+        expected_sha256: prev_sha,
+        target_version: state.previous_version.clone(),
+        manifest_verified: false,
+    };
+
+    apply_and_handover(
+        home,
+        "rollback",
+        &target,
+        CutoverConfig {
+            force: true,
+            offline,
+            drain_secs,
+            health_secs,
+        },
+    )
+    .await
+}
+
+async fn apply_and_handover(
+    home: &Home,
+    action_label: &str,
+    target: &VerifiedTarget,
+    cfg: CutoverConfig,
+) -> Result<Value> {
+    let CutoverConfig {
+        force,
+        offline,
+        drain_secs,
+        health_secs,
+    } = cfg;
+    let running = !home.is_daemon_stopped();
+    let old_state = home.read_daemon_state()?;
+    let old_pid = old_state
+        .as_ref()
+        .and_then(|s| s["pid"].as_u64())
+        .and_then(|p| u32::try_from(p).ok());
+    let old_ctrl = old_state
+        .as_ref()
+        .and_then(|s| s["control_addr"].as_str())
+        .map(str::to_owned);
+    let old_version = old_state
+        .as_ref()
+        .and_then(|s| s["version"].as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| CURRENT_VERSION.to_owned());
+
+    let mut state = UpgradeState::load(&home.0)?;
+    state.status = "in_progress".to_owned();
+    state.last_error = None;
+    state.save(&home.0)?;
+
+    let _ = append_upgrade_audit(
+        &home.0,
+        &UpgradeAuditEvent {
+            timestamp: now(),
+            event: format!("{action_label}_started"),
+            from_version: Some(old_version.clone()),
+            to_version: target.target_version.clone(),
+            old_pid,
+            new_pid: None,
+            sha256: Some(target.expected_sha256.clone()),
+            outcome: "started".to_owned(),
+            detail: Some(if running && !offline {
+                "live handover requested".to_owned()
+            } else {
+                "offline replacement".to_owned()
+            }),
+        },
+    );
+
+    let staged =
+        match update_with_options(&home.0, &target.source_path, &target.expected_sha256, force) {
+            Ok(res) => res,
+            Err(err) => {
+                state.status = "failed".to_owned();
+                state.last_error = Some(format!("{err:#}"));
+                let _ = state.save(&home.0);
+                let _ = append_upgrade_audit(
+                    &home.0,
+                    &UpgradeAuditEvent {
+                        timestamp: now(),
+                        event: format!("{action_label}_failed"),
+                        from_version: Some(old_version),
+                        to_version: target.target_version.clone(),
+                        old_pid,
+                        new_pid: None,
+                        sha256: Some(target.expected_sha256.clone()),
+                        outcome: "failed".to_owned(),
+                        detail: Some(format!("{err:#}")),
+                    },
+                );
+                return Err(err);
+            }
+        };
+
+    if staged["updated"] != true {
+        state.status = "idle".to_owned();
+        state.current_version = Some(old_version);
+        state.save(&home.0)?;
+        return Ok(json!({
+            "updated": false,
+            "mode": "unchanged",
+            "binary": staged["binary"],
+            "sha256": staged["sha256"],
+            "previous": staged["previous"],
+            "manifest_verified": target.manifest_verified,
+        }));
+    }
+
+    let installed_bin = PathBuf::from(
+        staged["binary"]
+            .as_str()
+            .context("setup update returned no binary path")?,
+    );
+    let prev_backup = staged["previous"].as_object().and_then(|obj| {
+        Some((
+            PathBuf::from(obj.get("path")?.as_str()?),
+            obj.get("sha256")?.as_str()?.to_owned(),
+        ))
+    });
+
+    if !running || offline {
+        let final_version = target
+            .target_version
+            .clone()
+            .unwrap_or_else(|| CURRENT_VERSION.to_owned());
+        state.status = "idle".to_owned();
+        state.previous_version = Some(old_version.clone());
+        state.previous_sha256 = prev_backup.as_ref().map(|(_, sha)| sha.clone());
+        state.current_version = Some(final_version.clone());
+        state.available_version = None;
+        state.push_history(UpgradeRecord {
+            timestamp: now(),
+            action: action_label.to_owned(),
+            from_version: Some(old_version.clone()),
+            to_version: Some(final_version.clone()),
+            outcome: "completed".to_owned(),
+            detail: Some("offline".to_owned()),
+        });
+        state.save(&home.0)?;
+        let _ = append_upgrade_audit(
+            &home.0,
+            &UpgradeAuditEvent {
+                timestamp: now(),
+                event: format!("{action_label}_completed"),
+                from_version: Some(old_version),
+                to_version: Some(final_version),
+                old_pid,
+                new_pid: None,
+                sha256: Some(target.expected_sha256.clone()),
+                outcome: "completed".to_owned(),
+                detail: Some("offline".to_owned()),
+            },
+        );
+        return Ok(json!({
+            "updated": true,
+            "mode": "offline",
+            "binary": staged["binary"],
+            "sha256": staged["sha256"],
+            "previous": staged["previous"],
+            "manifest_verified": target.manifest_verified,
+        }));
+    }
+
+    let handover_result = live_cutover(
+        home,
+        &installed_bin,
+        prev_backup.as_ref(),
+        old_ctrl.as_deref(),
+        drain_secs,
+        health_secs,
+    )
+    .await;
+
+    match handover_result {
+        Ok((mode, new_pid, reported_version)) => {
+            let effective_version = target
+                .target_version
+                .clone()
+                .unwrap_or_else(|| reported_version.clone());
+            state.status = "idle".to_owned();
+            state.previous_version = Some(old_version.clone());
+            state.previous_sha256 = prev_backup.as_ref().map(|(_, sha)| sha.clone());
+            state.current_version = Some(effective_version.clone());
+            state.active_pid = Some(new_pid);
+            state.available_version = None;
+            state.last_error = None;
+            if let Some(ver) = &target.target_version {
+                state.failed_versions.remove(ver);
+            }
+            state.push_history(UpgradeRecord {
+                timestamp: now(),
+                action: action_label.to_owned(),
+                from_version: Some(old_version.clone()),
+                to_version: Some(effective_version.clone()),
+                outcome: "completed".to_owned(),
+                detail: Some(format!("{mode}: pid {old_pid:?} -> {new_pid}")),
+            });
+            state.save(&home.0)?;
+            let _ = append_upgrade_audit(
+                &home.0,
+                &UpgradeAuditEvent {
+                    timestamp: now(),
+                    event: format!("{action_label}_completed"),
+                    from_version: Some(old_version),
+                    to_version: Some(effective_version),
+                    old_pid,
+                    new_pid: Some(new_pid),
+                    sha256: Some(target.expected_sha256.clone()),
+                    outcome: "completed".to_owned(),
+                    detail: Some(format!("{mode} (reported binary {reported_version})")),
+                },
+            );
+            Ok(json!({
+                "updated": true,
+                "mode": mode,
+                "old_pid": old_pid,
+                "new_pid": new_pid,
+                "reported_version": reported_version,
+                "target_version": target.target_version,
+                "binary": staged["binary"],
+                "sha256": staged["sha256"],
+                "previous": staged["previous"],
+                "manifest_verified": target.manifest_verified,
+            }))
+        }
+        Err(err) => {
+            let reason = format!("{err:#}");
+            if let Some(ver) = &target.target_version {
+                state.failed_versions.insert(ver.clone());
+            }
+            state.status = "rolled_back".to_owned();
+            state.active_pid = old_pid;
+            state.last_error = Some(reason.clone());
+            state.push_history(UpgradeRecord {
+                timestamp: now(),
+                action: action_label.to_owned(),
+                from_version: Some(old_version.clone()),
+                to_version: target.target_version.clone(),
+                outcome: "rolled_back".to_owned(),
+                detail: Some(reason.clone()),
+            });
+            let _ = state.save(&home.0);
+            let _ = append_upgrade_audit(
+                &home.0,
+                &UpgradeAuditEvent {
+                    timestamp: now(),
+                    event: format!("{action_label}_rolled_back"),
+                    from_version: Some(old_version),
+                    to_version: target.target_version.clone(),
+                    old_pid,
+                    new_pid: None,
+                    sha256: Some(target.expected_sha256.clone()),
+                    outcome: "rolled_back".to_owned(),
+                    detail: Some(reason.clone()),
+                },
+            );
+            Err(err)
+        }
+    }
+}
+
+fn spawn_replacement(
+    home: &Home,
+    binary: &Path,
+    handover: bool,
+    ready_file: Option<&Path>,
+    drain_secs: u64,
+) -> Result<(Child, Option<PathBuf>)> {
+    let mut cmd = Command::new(binary);
+    cmd.arg("--home")
+        .arg(&home.0)
+        .arg("serve")
+        .arg("--control-bind")
+        .arg("127.0.0.1:0")
+        .arg("--drain-secs")
+        .arg(drain_secs.to_string())
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if handover {
+        cmd.arg("--handover");
+    }
+    if let Some(ready) = ready_file {
+        cmd.arg("--ready-file").arg(ready);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000).inherit_handles(false);
+    }
+    #[cfg(unix)]
+    let log_path = {
+        use std::os::unix::fs::OpenOptionsExt;
+        let path = home.path("daemon-upgrade.log");
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&path)?;
+        cmd.stderr(Stdio::from(file));
+        Some(path)
+    };
+    #[cfg(not(unix))]
+    let log_path: Option<PathBuf> = None;
+
+    let child = cmd
+        .spawn()
+        .with_context(|| format!("cannot launch replacement binary {}", binary.display()))?;
+    Ok((child, log_path))
+}
+
+async fn verify_candidate(
+    home: &Home,
+    child: &mut Child,
+    ready_file: &Path,
+    log_path: Option<&Path>,
+    health_secs: u64,
+) -> Result<(u32, String)> {
+    let deadline = Instant::now() + Duration::from_secs(health_secs);
+    let http = local_probe_client()?;
+    let ep = home.endpoint()?;
+    let admin = home.identity("admin")?;
+    let expected_pid = child.id();
+
+    while Instant::now() < deadline {
+        if let Some(status) = child.try_wait()? {
+            let log = log_path
+                .and_then(|p| fs::read_to_string(p).ok())
+                .unwrap_or_default();
+            let detail: String = log.chars().take(1024).collect();
+            bail!(
+                "replacement daemon exited prematurely ({status}): {}",
+                detail.trim()
+            );
+        }
+        if let Ok(raw) = fs::read(ready_file)
+            && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
+            && meta["pid"].as_u64() == Some(u64::from(expected_pid))
+            && let Some(ctrl_addr) = meta["control_addr"].as_str()
+        {
+            let proto = ProtocolRange {
+                min: u32::try_from(meta["protocol"]["min"].as_u64().unwrap_or(0)).unwrap_or(0),
+                max: u32::try_from(meta["protocol"]["max"].as_u64().unwrap_or(0)).unwrap_or(0),
+            };
+            ensure!(
+                proto.compatible_with(ProtocolRange::current()),
+                "replacement daemon advertises incompatible protocol range {}..={}",
+                proto.min,
+                proto.max
+            );
+            if let Ok(resp) = http.get(format!("http://{ctrl_addr}/health")).send().await
+                && resp.status().is_success()
+                && let Ok(body) = resp.bytes().await
+                && let Ok(health) = serde_json::from_slice::<Value>(&body)
+                && health["ok"] == true
+                && health["draining"] == false
+                && health["pid"].as_u64() == Some(u64::from(expected_pid))
+            {
+                let admin_bytes = Zeroizing::new(serde_json::to_vec(&admin)?);
+                let ctrl_client = Client::new(
+                    Endpoint {
+                        url: format!("http://{ctrl_addr}"),
+                        relay: ep.relay.clone(),
+                    },
+                    "admin".into(),
+                    serde_json::from_slice(&admin_bytes)?,
+                )?;
+                if let Ok(status) = ctrl_client.call(Action::Status { room: None }).await
+                    && status["actor"] == "admin"
+                {
+                    let version = status["version"]
+                        .as_str()
+                        .or_else(|| health["version"].as_str())
+                        .unwrap_or(CURRENT_VERSION)
+                        .to_owned();
+                    return Ok((expected_pid, version));
+                }
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    bail!(
+        "replacement daemon did not pass health and signed readiness checks within {health_secs}s"
+    )
+}
+
+async fn send_shutdown(home: &Home, control_addr: Option<&str>) -> Result<()> {
+    let ep = home.endpoint()?;
+    let target_url = match control_addr {
+        Some(addr) => format!("http://{addr}"),
+        None => ep.url,
+    };
+    let client = Client::new(
+        Endpoint {
+            url: target_url,
+            relay: ep.relay,
+        },
+        "admin".into(),
+        home.identity("admin")?,
+    )?;
+    client.call(Action::Shutdown).await?;
+    Ok(())
+}
+
+fn restore_previous_binary(home: &Home, prev_backup: Option<&(PathBuf, String)>) -> Result<()> {
+    if let Some((prev_path, prev_sha)) = prev_backup {
+        update_with_options(&home.0, prev_path, prev_sha, true)
+            .context("failed to restore previous binary during automatic rollback")?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+async fn live_cutover(
+    home: &Home,
+    installed_bin: &Path,
+    prev_backup: Option<&(PathBuf, String)>,
+    old_ctrl: Option<&str>,
+    drain_secs: u64,
+    health_secs: u64,
+) -> Result<(&'static str, u32, String)> {
+    let probe_ready = home.path(&format!(
+        ".handover-probe-{}.json",
+        horon_network_sdk::random_id()
+    ));
+    let (mut child, log_path) = match spawn_replacement(
+        home,
+        installed_bin,
+        true,
+        Some(&probe_ready),
+        drain_secs,
+    ) {
+        Ok(spawned) => spawned,
+        Err(spawn_err) => {
+            let _ = restore_previous_binary(home, prev_backup);
+            return Err(spawn_err).context(
+                    "replacement binary failed to start; rolled back automatically while keeping the running daemon alive",
+                );
+        }
+    };
+
+    let (new_pid, reported_version) = match verify_candidate(
+        home,
+        &mut child,
+        &probe_ready,
+        log_path.as_deref(),
+        health_secs,
+    )
+    .await
+    {
+        Ok(verified) => verified,
+        Err(verify_err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&probe_ready);
+            restore_previous_binary(home, prev_backup)?;
+            return Err(verify_err).context(
+                    "replacement daemon failed readiness checks; rolled back automatically while keeping the running daemon alive",
+                );
+        }
+    };
+
+    // New daemon is live on the same SO_REUSEPORT address and passed signed probes.
+    // Drain the previous daemon cleanly through its private control listener.
+    send_shutdown(home, old_ctrl)
+        .await
+        .context("new daemon is ready, but draining the previous daemon failed")?;
+
+    let drain_deadline = Instant::now() + Duration::from_secs(drain_secs + 5);
+    let http = local_probe_client()?;
+    while Instant::now() < drain_deadline {
+        let old_gone = match old_ctrl {
+            Some(addr) => http
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .is_err(),
+            None => true,
+        };
+        let promoted = home
+            .read_daemon_state()
+            .ok()
+            .flatten()
+            .and_then(|s| s["pid"].as_u64())
+            == Some(u64::from(new_pid));
+        if old_gone && promoted {
+            let _ = fs::remove_file(&probe_ready);
+            return Ok(("handover", new_pid, reported_version));
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    let _ = fs::remove_file(&probe_ready);
+    bail!("timed out waiting for previous daemon to drain and hand over daemon.lock")
+}
+
+#[cfg(not(unix))]
+async fn live_cutover(
+    home: &Home,
+    installed_bin: &Path,
+    prev_backup: Option<&(PathBuf, String)>,
+    old_ctrl: Option<&str>,
+    drain_secs: u64,
+    health_secs: u64,
+) -> Result<(&'static str, u32, String)> {
+    send_shutdown(home, old_ctrl).await?;
+    home.await_stop().await?;
+
+    let state_path = home.daemon_state_path();
+    let started = spawn_replacement(home, installed_bin, false, Some(&state_path), drain_secs);
+    let outcome = match started {
+        Ok((mut child, log_path)) => {
+            match verify_candidate(
+                home,
+                &mut child,
+                &state_path,
+                log_path.as_deref(),
+                health_secs,
+            )
+            .await
+            {
+                Ok(verified) => Ok(verified),
+                Err(err) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = home.await_stop().await;
+                    Err(err)
+                }
+            }
+        }
+        Err(err) => Err(err),
+    };
+
+    match outcome {
+        Ok((new_pid, reported_version)) => Ok(("cutover", new_pid, reported_version)),
+        Err(err) => {
+            restore_previous_binary(home, prev_backup)?;
+            if let Ok((mut restored, log_path)) =
+                spawn_replacement(home, installed_bin, false, Some(&state_path), drain_secs)
+            {
+                let _ = verify_candidate(
+                    home,
+                    &mut restored,
+                    &state_path,
+                    log_path.as_deref(),
+                    health_secs.max(10),
+                )
+                .await;
+            }
+            Err(err).context(
+                "replacement daemon failed readiness checks; rolled back and restarted previous binary",
+            )
+        }
+    }
+}
+
+/// Optional background update checker executed by `serve` only when `update-policy.json`
+/// explicitly sets `enabled: true`.
+pub async fn auto_check_loop(home: Home, mut stop_rx: tokio::sync::watch::Receiver<bool>) {
+    let Ok(policy) = UpdatePolicy::load(&home.0) else {
+        return;
+    };
+    if !policy.enabled {
+        return;
+    }
+    let interval = Duration::from_secs(policy.check_interval_secs);
+    loop {
+        tokio::select! {
+            _ = stop_rx.changed() => break,
+            _ = tokio::time::sleep(interval) => {}
+        }
+        if *stop_rx.borrow() {
+            break;
+        }
+        let Ok(current_policy) = UpdatePolicy::load(&home.0) else {
+            continue;
+        };
+        if !current_policy.enabled {
+            continue;
+        }
+        let Ok(report) = check_update(&home, None, None).await else {
+            continue;
+        };
+        if current_policy.auto_apply
+            && report["eligible"] == true
+            && report["previously_failed"] != true
+        {
+            let installed = home.path(&format!(
+                "bin/horon-network{}",
+                std::env::consts::EXE_SUFFIX
+            ));
+            if installed.is_file() {
+                let mut cmd = Command::new(installed);
+                cmd.arg("--home")
+                    .arg(&home.0)
+                    .arg("update")
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000).inherit_handles(false);
+                }
+                let _ = cmd.spawn();
+            }
+        }
+    }
+}
