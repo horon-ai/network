@@ -644,9 +644,12 @@ fn managed(home: &Path, relative: &str) -> Result<PathBuf> {
 
 fn lock(home: &Path) -> Result<File> {
     let path = home.join("setup.lock");
+    // Windows LockFileEx rejects an append-only handle.
     let file = File::options()
         .create(true)
-        .append(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
         .open(&path)
         .with_context(|| format!("cannot open {}", path.display()))?;
     file.lock()
