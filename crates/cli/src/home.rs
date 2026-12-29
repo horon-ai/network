@@ -501,7 +501,8 @@ impl Home {
         let tmp = tempfile::tempdir_in(&self.0)?;
         let p = tmp.path().join("snapshot");
         self.db()?.backup(&p)?;
-        let k = Zeroizing::new(derive(&self.storage()?, b"backup"));
+        let storage = self.storage()?;
+        let k = Zeroizing::new(derive(&storage, b"backup"));
         save(to, &seal(&k, b"snapshot-v1", &fs::read(p)?)?, false)?;
         Ok(json!({"backup":to,"keys_included":false}))
     }
