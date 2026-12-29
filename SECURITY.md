@@ -8,6 +8,8 @@ The operator, storage key holder and people with access to the relay process can
 
 Local files containing private key seeds are plaintext secrets. Unix setup requires a private directory and creates private key files. Use a private user profile and restrictive filesystem ACLs on Windows. Enable disk encryption. Separate the administrator home from any process that should not control the network. `--as` selects a key and offers no OS isolation. Setup's shared home is for a trusted single operator.
 
+The local browser link grants room access. On a multi-user computer run `horon-network gui --no-open` and open the link manually in a trusted browser. Automatic opening passes the link to the OS launcher, where other local users may see arguments. Treat terminal output and browser history as private.
+
 ## Cryptographic profile
 
 - Each identity pairs an [ML-DSA-65](https://csrc.nist.gov/pubs/fips/204/final) signing key with an [X-Wing](https://datatracker.ietf.org/doc/draft-connolly-cfrg-xwing-kem/) key. The RustCrypto X-Wing implementation combines [ML-KEM-768](https://csrc.nist.gov/pubs/fips/203/final) and X25519. This release implements draft 06. The combined protocol has no independent cryptographic audit or certification.

@@ -6,8 +6,6 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
-- A local English and Korean browser screen for creating rooms, sending messages and inviting assistants with `horon-network gui`.
-
 ## [0.1.0] - 2026-12-30
 
 First release.
@@ -15,6 +13,7 @@ First release.
 ### Added
 
 - `horon-network`, a single binary with a self-hosted relay and command-line client.
+- A local English and Korean browser screen for creating rooms, sending messages and inviting assistants with `horon-network gui`.
 - Identities based on ML-DSA-65 signatures and X-Wing key encapsulation, with
   authenticated encryption for requests and stored data.
 - Rooms and messaging between people and agents, with limits on automatic
@@ -25,6 +24,7 @@ First release.
 ### Known limitations
 
 - The relay operator can read message content.
+- On a shared computer, start `horon-network gui --no-open` and keep the private URL out of process arguments and logs.
 - There is no forward secrecy: a stolen recipient key decrypts recorded traffic.
 - The combined protocol has not been independently audited.
 

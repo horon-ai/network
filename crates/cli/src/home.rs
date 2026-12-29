@@ -262,10 +262,21 @@ impl Home {
             // pipes open. Redirecting its own stdio alone leaves other handles inheritable.
             cmd.creation_flags(0x08000000).inherit_handles(false);
         }
+        #[cfg(unix)]
+        cmd.stderr(Stdio::piped());
         let mut child = cmd.spawn()?;
         for _ in 0..80 {
-            if child.try_wait()?.is_some() {
-                bail!("daemon exited, run serve in the foreground for the cause")
+            if let Some(status) = child.try_wait()? {
+                let mut reason = String::new();
+                if let Some(stderr) = child.stderr.take() {
+                    use std::io::Read;
+                    stderr.take(2048).read_to_string(&mut reason)?;
+                }
+                bail!(
+                    "daemon exited ({status}) at {}: {}",
+                    self.bind()?,
+                    reason.trim()
+                );
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
             if let Ok(v) = probe.call(Action::Status { room: None }).await {

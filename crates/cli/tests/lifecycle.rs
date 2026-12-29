@@ -15,11 +15,20 @@ impl Node {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("node");
-        let addr = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .to_string();
+        // The child binds later, after writing its keys. Never lease the same
+        // port twice in this test process, even while another node restarts.
+        static PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+        let mut ports = PORTS.lock().unwrap();
+        let mut collisions = Vec::new();
+        let addr = loop {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let local = listener.local_addr().unwrap();
+            if !ports.contains(&local.port()) {
+                ports.push(local.port());
+                break local.to_string();
+            }
+            collisions.push(listener);
+        };
         Self {
             _temp: temp,
             home,
@@ -55,6 +64,21 @@ impl Drop for Node {
 fn decode(o: Output) -> Value {
     assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
     serde_json::from_slice(&o.stdout).unwrap()
+}
+#[test]
+fn occupied_port_identifies_the_address_and_preserves_the_running_node() {
+    let first = Node::new();
+    let second = Node::new();
+    first.setup();
+    let failed = second
+        .cmd()
+        .args(["setup", "--bind", &first.addr])
+        .output()
+        .unwrap();
+    assert!(!failed.status.success());
+    let error: Value = serde_json::from_slice(&failed.stderr).unwrap();
+    assert!(error["error"].as_str().unwrap().contains(&first.addr));
+    assert_eq!(first.ok(&["doctor"])["ok"], true);
 }
 #[test]
 fn recovery_preserves_unreadable_data_and_handles_missing_database() {
