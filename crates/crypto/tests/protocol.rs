@@ -88,6 +88,8 @@ fn malformed_input_is_an_error() {
         json!({ "kem": short, "sealed": "AAAA" }),
         json!({ "kem": ciphertext, "sealed": "" }),
         json!({ "kem": ciphertext, "sealed": "A".repeat(64) }),
+        // One byte shorter than nonce (12) + header (6477) + tag (16) = 6505 bytes.
+        json!({ "kem": ciphertext, "sealed": "A".repeat(8672) }),
     ] {
         let packet: Packet = serde_json::from_value(wire.clone()).unwrap();
         assert!(accept(&relay, packet).is_err(), "accepted {wire}");
