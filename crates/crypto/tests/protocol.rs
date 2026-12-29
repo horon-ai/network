@@ -1,5 +1,6 @@
 use horon_network_crypto::{
-    Identity, Packet, Public, accept, derive, open, random_key, request, seal,
+    Identity, Packet, Public, accept, derive, open, random_key, request, seal, sign_manifest,
+    verify_manifest,
 };
 use serde_json::{Value, json};
 
@@ -166,4 +167,21 @@ fn derived_storage_keys_are_stable() {
     ];
 
     assert_eq!(derive(&[7; 32], b"storage"), expected);
+}
+
+#[test]
+fn manifest_signature_verifies_only_for_exact_payload_and_pinned_signer() {
+    let release_key = Identity::generate();
+    let impostor = Identity::generate();
+    let payload = br#"{"schema_version":1,"version":"0.2.0"}"#;
+
+    let signature = sign_manifest(&release_key, payload).unwrap();
+    verify_manifest(&release_key.public(), payload, &signature).unwrap();
+
+    assert!(verify_manifest(&impostor.public(), payload, &signature).is_err());
+    assert!(verify_manifest(&release_key.public(), b"tampered", &signature).is_err());
+    let mut bad_sig = signature.clone();
+    bad_sig[0] ^= 1;
+    assert!(verify_manifest(&release_key.public(), payload, &bad_sig).is_err());
+    assert!(verify_manifest(&release_key.public(), payload, &[]).is_err());
 }

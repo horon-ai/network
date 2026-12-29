@@ -85,6 +85,7 @@ use zeroize::Zeroizing;
 mod tests;
 
 const SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/request";
+const MANIFEST_SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/release-manifest";
 const REQUEST_KEY_SALT: &[u8] = b"horon-network/v1/request-key";
 const REPLY_KEY_SALT: &[u8] = b"horon-network/v1/reply-key";
 const DERIVE_SALT: &[u8] = b"horon-network/v1/derive";
@@ -444,6 +445,50 @@ pub fn random_key() -> [u8; 32] {
 #[must_use]
 pub fn derive(key: &[u8; 32], label: &[u8]) -> [u8; 32] {
     *kdf(DERIVE_SALT, key, &[label])
+}
+
+/// Signs canonical release manifest bytes with ML-DSA-65 under a dedicated
+/// domain-separated context (`horon-network/v1/release-manifest`).
+pub fn sign_manifest(signer: &Identity, payload: &[u8]) -> Result<Vec<u8>> {
+    let mu = signer
+        .public
+        .signing
+        .compute_mu(
+            |hasher| {
+                hasher.update(payload);
+                Ok(())
+            },
+            MANIFEST_SIGNATURE_CONTEXT,
+        )
+        .map_err(|_| anyhow!("cannot hash manifest"))?;
+    let signature = signer
+        .signing
+        .expanded_key()
+        .sign_mu_randomized(&mu, &mut SysRng)
+        .map_err(|_| anyhow!("manifest signing failed"))?
+        .encode();
+    Ok(signature.to_vec())
+}
+
+/// Verifies an ML-DSA-65 release manifest signature created by [`sign_manifest`].
+pub fn verify_manifest(signer: &Public, payload: &[u8], signature: &[u8]) -> Result<()> {
+    let signature = Signature::<MlDsa65>::try_from(signature)
+        .map_err(|_| anyhow!("invalid manifest signature"))?;
+    let mu = signer
+        .signing
+        .compute_mu(
+            |hasher| {
+                hasher.update(payload);
+                Ok(())
+            },
+            MANIFEST_SIGNATURE_CONTEXT,
+        )
+        .map_err(|_| anyhow!("cannot hash manifest"))?;
+    ensure!(
+        signer.signing.verify_mu(&mu, &signature),
+        "invalid manifest signature"
+    );
+    Ok(())
 }
 
 fn hex_digest(bytes: &[u8; 32]) -> String {

@@ -33,6 +33,14 @@
 
 #![forbid(unsafe_code)]
 
+pub mod manifest;
+
+pub use manifest::{
+    ArtifactEntry, CURRENT_PROTOCOL_MAX, CURRENT_PROTOCOL_MIN, ProtocolRange, ReleaseManifest,
+    SignedReleaseManifest, UpdatePolicy, UpgradeAuditEvent, UpgradeEligibility, UpgradeRecord,
+    UpgradeState, append_upgrade_audit, current_target,
+};
+
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
@@ -118,7 +126,7 @@ struct Pending {
 pub fn install(home: &Path, executable: &Path, endpoint: &str) -> Result<Value> {
     check_endpoint(endpoint)?;
     let (home, home_text) = absolute_home(home)?;
-    fs::create_dir_all(&home).with_context(|| format!("cannot create {}", home.display()))?;
+    create_private_dir(&home)?;
     let _lock = lock(&home)?;
     let mut manifest = load_manifest(&home)?.unwrap_or_default();
 
@@ -182,9 +190,10 @@ pub fn install(home: &Path, executable: &Path, endpoint: &str) -> Result<Value> 
         let mut config = Value::Null;
         if let Some(relative) = host.config {
             let path = managed(&home, relative)?;
-            config = Value::String(text(&path));
+            let path_text = text(&path);
+            config = Value::String(path_text.clone());
             if !plan_entry(&mut manifest, relative, path, &server, &mut pending)? {
-                preserved.push(text(&managed(&home, relative)?));
+                preserved.push(path_text);
                 ready = false;
             }
         }
@@ -336,6 +345,17 @@ pub fn uninstall(home: &Path) -> Result<Value> {
 /// Fails without changing the binary if setup is not installed, the checksum differs, or the
 /// installed binary was modified by someone else.
 pub fn update(home: &Path, source: &Path, expected_sha256: &str) -> Result<Value> {
+    update_with_options(home, source, expected_sha256, false)
+}
+
+/// Like [`update`], but when `force` is `true` still records `setup/previous` and reports
+/// `updated: true` even when the staged binary matches the currently installed digest.
+pub fn update_with_options(
+    home: &Path,
+    source: &Path,
+    expected_sha256: &str,
+    force: bool,
+) -> Result<Value> {
     ensure!(
         expected_sha256.len() == 64 && expected_sha256.bytes().all(|b| b.is_ascii_hexdigit()),
         "expected_sha256 must be 64 hexadecimal characters"
@@ -363,7 +383,7 @@ pub fn update(home: &Path, source: &Path, expected_sha256: &str) -> Result<Value
         source.display()
     );
     let binary_text = text(&binary_path);
-    if current.as_deref() == Some(sha256.as_str()) {
+    if !force && current.as_deref() == Some(sha256.as_str()) {
         return Ok(json!({
             "updated": false,
             "binary": binary_text,
@@ -402,6 +422,50 @@ pub fn update(home: &Path, source: &Path, expected_sha256: &str) -> Result<Value
         "sha256": sha256,
         "previous": previous,
     }))
+}
+
+/// Returns the setup-managed rollback binary path and its verified SHA-256 digest, if present.
+pub fn previous_binary(home: &Path) -> Result<Option<(PathBuf, String)>> {
+    let (home, _) = absolute_home(home)?;
+    let Some(manifest) = load_manifest(&home)? else {
+        return Ok(None);
+    };
+    let relative = binary_name("setup/previous");
+    let path = managed(&home, &relative)?;
+    let Some(sha256) = digest(&path)? else {
+        return Ok(None);
+    };
+    ensure!(
+        manifest.owns_file(&relative, &sha256),
+        "{} was modified outside setup; refusing automatic rollback",
+        path.display()
+    );
+    Ok(Some((path, sha256)))
+}
+
+/// Acquires a non-blocking exclusive upgrade lock (`home/upgrade.lock`) to prevent concurrent
+/// upgrades or rollbacks.
+pub fn acquire_upgrade_lock(home: &Path) -> Result<File> {
+    let (home, _) = absolute_home(home)?;
+    create_private_dir(&home)?;
+    let path = home.join("upgrade.lock");
+    let file = File::options()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    file.try_lock()
+        .context("another upgrade or rollback is already in progress")?;
+    Ok(file)
+}
+
+/// Computes the lowercase hex SHA-256 digest of a regular file on disk.
+pub fn file_sha256(path: &Path) -> Result<String> {
+    digest(path)?
+        .filter(|value| !value.is_empty())
+        .with_context(|| format!("{} is not a regular file", path.display()))
 }
 
 fn hosts(home: &Path, home_text: &str, binary: &str) -> Result<[Host; 5]> {
@@ -586,12 +650,37 @@ fn check_endpoint(endpoint: &str) -> Result<()> {
         !endpoint.trim().is_empty() && !endpoint.chars().any(char::is_control),
         "endpoint must be a non-empty single line"
     );
-    if let Some((_, rest)) = endpoint.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or_default();
-        ensure!(
-            !authority.contains('@') && !rest.contains(['?', '#']),
-            "endpoint must not contain credentials, a query, or a fragment"
-        );
+    if let Some(socket) = endpoint.strip_prefix("unix:") {
+        ensure!(socket.starts_with('/'), "unix endpoint must be absolute");
+        return Ok(());
+    }
+    let Some((scheme, rest)) = endpoint.split_once("://") else {
+        bail!("endpoint must use http, https, ws, wss, or unix scheme");
+    };
+    ensure!(
+        matches!(scheme, "http" | "https" | "ws" | "wss"),
+        "endpoint must use http, https, ws, wss, or unix scheme"
+    );
+    let authority = rest.split('/').next().unwrap_or_default();
+    ensure!(
+        !authority.is_empty() && !authority.contains('@') && !rest.contains(['?', '#']),
+        "endpoint must not contain credentials, a query, or a fragment"
+    );
+    Ok(())
+}
+
+fn create_private_dir(path: &Path) -> Result<()> {
+    if !path.exists() {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(path)
+            .with_context(|| format!("cannot create {}", path.display()))?;
     }
     Ok(())
 }
@@ -616,7 +705,7 @@ fn binary_name(stem: &str) -> String {
 }
 
 /// Resolves a managed path, refusing symlinked directories that could lead outside `home`.
-fn managed(home: &Path, relative: &str) -> Result<PathBuf> {
+pub(crate) fn managed(home: &Path, relative: &str) -> Result<PathBuf> {
     let mut path = home.to_path_buf();
     let mut parts = Path::new(relative).components().peekable();
     while let Some(part) = parts.next() {
@@ -679,8 +768,14 @@ fn save_manifest(home: &Path, manifest: &Manifest) -> Result<()> {
     )
 }
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+pub(crate) fn hex(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Vec::with_capacity(bytes.len() * 2);
+    for &byte in bytes {
+        out.push(TABLE[(byte >> 4) as usize]);
+        out.push(TABLE[(byte & 0x0f) as usize]);
+    }
+    String::from_utf8(out).expect("hex bytes are valid UTF-8")
 }
 
 /// Copies `reader` into `writer` and returns the SHA-256 of the copied bytes.
@@ -774,7 +869,7 @@ fn remove(path: &Path) -> Result<Option<PathBuf>> {
 }
 
 /// Without `mode`, an existing file keeps its permissions and a new one is private.
-fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let context = || format!("cannot write {}", path.display());
     let mut staged = temporary_beside(path)?;
     staged.write_all(bytes).with_context(context)?;

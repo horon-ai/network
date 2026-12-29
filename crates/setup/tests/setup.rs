@@ -249,3 +249,81 @@ fn install_does_not_write_through_a_symlinked_directory() {
     assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     assert!(!binary(&home).exists());
 }
+
+#[test]
+fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
+    use horon_network_crypto::Identity;
+    use horon_network_setup::{
+        ArtifactEntry, ProtocolRange, ReleaseManifest, SignedReleaseManifest, UpdatePolicy,
+        UpgradeEligibility, acquire_upgrade_lock, current_target,
+    };
+    use std::collections::BTreeMap;
+
+    let release_signer = Identity::generate();
+    let other_signer = Identity::generate();
+    let mut artifacts = BTreeMap::new();
+    artifacts.insert(
+        current_target().to_owned(),
+        ArtifactEntry {
+            url: "https://github.com/horon-ai/network/releases/download/v0.2.0/horon-network"
+                .into(),
+            sha256: V2_SHA256.into(),
+            size: 1024,
+        },
+    );
+    let manifest = ReleaseManifest {
+        schema_version: 1,
+        version: "0.2.0".into(),
+        protocol: ProtocolRange::current(),
+        min_schema_version: 1,
+        published_at: "2026-12-30T00:00:00Z".into(),
+        notes_url: Some("https://github.com/horon-ai/network/releases/tag/v0.2.0".into()),
+        artifacts,
+    };
+
+    let signed = SignedReleaseManifest::sign(manifest.clone(), &release_signer).unwrap();
+    let wire = serde_json::to_vec(&signed).unwrap();
+    let parsed = SignedReleaseManifest::from_bytes(&wire).unwrap();
+    parsed.verify(&release_signer.public()).unwrap();
+    assert!(parsed.verify(&other_signer.public()).is_err());
+
+    // Tampering with any field invalidates the ML-DSA-65 signature.
+    let mut tampered = parsed.clone();
+    tampered.manifest.version = "0.2.1".into();
+    assert!(tampered.verify(&release_signer.public()).is_err());
+
+    assert_eq!(
+        parsed.manifest.check_eligibility("0.1.0", false).unwrap(),
+        UpgradeEligibility::Eligible
+    );
+    assert_eq!(
+        parsed.manifest.check_eligibility("0.2.0", false).unwrap(),
+        UpgradeEligibility::UpToDate
+    );
+    assert!(parsed.manifest.check_eligibility("0.3.0", false).is_err());
+    assert_eq!(
+        parsed.manifest.check_eligibility("0.3.0", true).unwrap(),
+        UpgradeEligibility::Eligible
+    );
+
+    // Incompatible protocol range is refused.
+    let mut incompatible = manifest;
+    incompatible.protocol = ProtocolRange { min: 9, max: 10 };
+    assert!(incompatible.check_eligibility("0.1.0", false).is_err());
+
+    // Update policy rejects enabled state without pinned signer and URL.
+    let mut policy = UpdatePolicy {
+        enabled: true,
+        ..UpdatePolicy::default()
+    };
+    assert!(policy.validate().is_err());
+    policy.manifest_url =
+        Some("https://github.com/horon-ai/network/releases/latest/download/manifest.json".into());
+    policy.signer = Some(release_signer.public());
+    policy.validate().unwrap();
+
+    // Upgrade lock prevents concurrent upgrade runs.
+    let temp = tempfile::tempdir().unwrap();
+    let _first = acquire_upgrade_lock(temp.path()).unwrap();
+    assert!(acquire_upgrade_lock(temp.path()).is_err());
+}
