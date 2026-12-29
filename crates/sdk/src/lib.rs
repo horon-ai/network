@@ -9,14 +9,22 @@ pub use relay::serve;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
-use tokio::time::timeout;
+use tokio::{
+    net::TcpStream,
+    sync::Mutex,
+    time::{Instant, timeout},
+};
 use tokio_tungstenite::{
-    connect_async_with_config,
+    MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
 
 pub const MAX_PACKET: usize = 256 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+const WS_IDLE_REUSE: Duration = Duration::from_secs(20);
+
 pub fn random_id() -> String {
     hex::encode(random_key())
 }
@@ -34,23 +42,52 @@ impl std::fmt::Display for Rejected {
 }
 impl std::error::Error for Rejected {}
 
+type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct WsConn {
+    stream: WsStream,
+    last_used: Instant,
+}
+
+enum Transport {
+    Http {
+        rpc_url: String,
+        http: reqwest::Client,
+    },
+    Ws {
+        ws_url: String,
+        conn: Mutex<Option<WsConn>>,
+    },
+}
+
 pub struct Client {
-    endpoint: Endpoint,
+    relay: Public,
     actor: String,
     identity: Identity,
-    http: reqwest::Client,
+    transport: Transport,
 }
 impl Client {
     pub fn new(endpoint: Endpoint, actor: String, identity: Identity) -> Result<Self> {
         horon_network_core::valid_id(&actor)?;
-        let builder = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none());
-        let builder = if let Some(socket) = endpoint.url.strip_prefix("unix:") {
+        let raw_url = endpoint.url.trim_end_matches('/');
+        let transport = if let Some(socket) = raw_url.strip_prefix("unix:") {
             #[cfg(unix)]
             {
-                ensure!(socket.starts_with('/'), "use an absolute socket path");
-                builder.unix_socket(std::path::PathBuf::from(socket))
+                ensure!(
+                    socket.starts_with('/') && !socket.chars().any(char::is_control),
+                    "use an absolute socket path"
+                );
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                    .unix_socket(std::path::PathBuf::from(socket))
+                    .build()?;
+                Transport::Http {
+                    rpc_url: "http://localhost/v1/rpc".to_owned(),
+                    http,
+                }
             }
             #[cfg(not(unix))]
             {
@@ -67,13 +104,30 @@ impl Client {
                     && url.fragment().is_none(),
                 "use a relay URL without credentials, query or fragment"
             );
-            builder
+            if matches!(url.scheme(), "ws" | "wss") {
+                Transport::Ws {
+                    ws_url: format!("{raw_url}/v1/ws"),
+                    conn: Mutex::new(None),
+                }
+            } else {
+                let http = reqwest::Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(CONNECT_TIMEOUT)
+                    .pool_idle_timeout(POOL_IDLE_TIMEOUT)
+                    .tcp_nodelay(true)
+                    .build()?;
+                Transport::Http {
+                    rpc_url: format!("{raw_url}/v1/rpc"),
+                    http,
+                }
+            }
         };
         Ok(Self {
-            endpoint,
+            relay: endpoint.relay,
             actor,
             identity,
-            http: builder.build()?,
+            transport,
         })
     }
     pub async fn call(&self, mut action: Action) -> Result<Value> {
@@ -86,7 +140,7 @@ impl Client {
             time: now(),
             action,
         })?;
-        let (packet, session) = request(&self.identity, &self.endpoint.relay, &plain)?;
+        let (packet, session) = request(&self.identity, &self.relay, &plain)?;
         let payload = serde_json::to_vec(&packet)?;
         ensure!(
             payload.len() <= MAX_PACKET,
@@ -103,44 +157,54 @@ impl Client {
         v.get("result").cloned().context("incomplete response")
     }
     async fn exchange(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
-        let url = self.endpoint.url.trim_end_matches('/');
-        if url.starts_with("ws:") || url.starts_with("wss:") {
-            let config = WebSocketConfig::default()
-                .max_frame_size(Some(MAX_REPLY))
-                .max_message_size(Some(MAX_REPLY));
-            let (mut ws, _) =
-                connect_async_with_config(format!("{url}/v1/ws"), Some(config), false).await?;
-            ws.send(Message::Binary(payload.into())).await?;
-            while let Some(m) = ws.next().await {
-                match m? {
-                    Message::Binary(bytes) => {
-                        ensure!(bytes.len() <= MAX_REPLY, "reply exceeds limit");
-                        return Ok(bytes.to_vec());
+        match &self.transport {
+            Transport::Ws { ws_url, conn } => {
+                let mut guard = conn.lock().await;
+                let mut ws = match guard.take() {
+                    Some(cached) if cached.last_used.elapsed() < WS_IDLE_REUSE => cached.stream,
+                    _ => {
+                        let config = WebSocketConfig::default()
+                            .max_frame_size(Some(MAX_REPLY))
+                            .max_message_size(Some(MAX_REPLY));
+                        let (ws, _) = connect_async_with_config(ws_url, Some(config), true).await?;
+                        ws
                     }
-                    Message::Ping(_) | Message::Pong(_) => continue,
-                    _ => bail!("expected sealed binary frame"),
+                };
+                ws.send(Message::Binary(payload.into())).await?;
+                while let Some(m) = ws.next().await {
+                    match m? {
+                        Message::Binary(bytes) => {
+                            ensure!(bytes.len() <= MAX_REPLY, "reply exceeds limit");
+                            *guard = Some(WsConn {
+                                stream: ws,
+                                last_used: Instant::now(),
+                            });
+                            return Ok(bytes.to_vec());
+                        }
+                        Message::Ping(_) | Message::Pong(_) => continue,
+                        _ => bail!("expected sealed binary frame"),
+                    }
                 }
+                bail!("connection closed before reply");
             }
-            bail!("connection closed before reply");
+            Transport::Http { rpc_url, http } => {
+                let mut res = http
+                    .post(rpc_url)
+                    .header("Content-Type", "application/json")
+                    .body(payload)
+                    .send()
+                    .await?
+                    .error_for_status()?;
+                let hint = res
+                    .content_length()
+                    .map_or(0, |len| (len as usize).min(MAX_REPLY));
+                let mut out = Vec::with_capacity(hint);
+                while let Some(chunk) = res.chunk().await? {
+                    ensure!(out.len() + chunk.len() <= MAX_REPLY, "reply exceeds limit");
+                    out.extend_from_slice(&chunk);
+                }
+                Ok(out)
+            }
         }
-        let url = if url.starts_with("unix:") {
-            "http://localhost"
-        } else {
-            url
-        };
-        let mut res = self
-            .http
-            .post(format!("{url}/v1/rpc"))
-            .header("Content-Type", "application/json")
-            .body(payload)
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut out = Vec::new();
-        while let Some(chunk) = res.chunk().await? {
-            ensure!(out.len() + chunk.len() <= MAX_REPLY, "reply exceeds limit");
-            out.extend_from_slice(&chunk);
-        }
-        Ok(out)
     }
 }

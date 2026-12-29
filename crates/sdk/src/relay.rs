@@ -2,13 +2,14 @@ use super::{Identity, MAX_PACKET, Request, Store, now};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes, to_bytes},
     extract::{
-        DefaultBodyLimit, State,
+        DefaultBodyLimit, Request as HttpRequest, State,
         ws::{Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, StatusCode},
-    response::IntoResponse,
+    http::{HeaderMap, HeaderValue, StatusCode, header},
+    middleware::{self, Next},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use horon_network_crypto::accept;
@@ -25,6 +26,8 @@ use tokio::{
     time::timeout,
 };
 
+const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 struct Relay {
     key: Identity,
     store: Mutex<Store>,
@@ -33,6 +36,25 @@ struct Relay {
     quit: watch::Sender<bool>,
 }
 type Shared = Arc<Relay>;
+
+fn is_browser_request(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::ORIGIN)
+        || headers.contains_key("sec-fetch-site")
+        || headers.contains_key("sec-fetch-mode")
+        || headers.contains_key("sec-fetch-dest")
+}
+
+async fn security_headers(req: HttpRequest, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    response
+}
+
 async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
     let slot = state
         .workers
@@ -51,12 +73,12 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
         let response = match result {
             Ok(v) if v["shutting_down"] == true => {
                 state.quit.send_replace(true);
-                json!({"result":v})
+                json!({"result": v})
             }
-            Ok(v) if v.get("error").is_some() => json!({"error":v}),
-            Ok(v) => json!({"result":v}),
+            Ok(v) if v.get("error").is_some() => json!({"error": v}),
+            Ok(v) => json!({"result": v}),
             Err(e) => {
-                json!({"error":e.to_string(),"retryable":e.is::<horon_network_core::Deferred>()})
+                json!({"error": e.to_string(), "retryable": e.is::<horon_network_core::Deferred>()})
             }
         };
         session.reply(&serde_json::to_vec(&response)?)
@@ -68,11 +90,15 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
 async fn rpc(
     State(state): State<Shared>,
     headers: HeaderMap,
-    bytes: Bytes,
+    body: Body,
 ) -> Result<Vec<u8>, StatusCode> {
-    if headers.contains_key("origin") {
+    if is_browser_request(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
+    let bytes = timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_PACKET))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
     process(state, bytes).await
 }
 async fn upgrade(
@@ -80,7 +106,7 @@ async fn upgrade(
     headers: HeaderMap,
     upgrade: WebSocketUpgrade,
 ) -> Result<impl IntoResponse, StatusCode> {
-    if headers.contains_key("origin") {
+    if is_browser_request(&headers) {
         return Err(StatusCode::FORBIDDEN);
     }
     let slot = state
@@ -99,10 +125,18 @@ async fn upgrade(
 async fn frames(state: Shared, mut socket: WebSocket) {
     let mut quit = state.quit.subscribe();
     loop {
-        let next = tokio::select! {_=quit.changed()=>break, msg=timeout(Duration::from_secs(30),socket.recv())=>msg};
+        let next = tokio::select! {
+            _ = quit.changed() => {
+                let _ = timeout(Duration::from_secs(2), socket.send(Message::Close(None))).await;
+                break;
+            }
+            msg = timeout(Duration::from_secs(30), socket.recv()) => msg,
+        };
         match next {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
                 let Ok(reply) = process(state.clone(), bytes).await else {
+                    let _ =
+                        timeout(Duration::from_secs(2), socket.send(Message::Close(None))).await;
                     break;
                 };
                 if !matches!(
@@ -125,7 +159,7 @@ async fn signal() {
     #[cfg(unix)]
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {
-        tokio::select! {_=term.recv()=>{},_=tokio::signal::ctrl_c()=>{}}
+        tokio::select! { _ = term.recv() => {}, _ = tokio::signal::ctrl_c() => {} }
         return;
     }
     let _ = tokio::signal::ctrl_c().await;
@@ -149,10 +183,11 @@ pub async fn serve(
         quit: quit.clone(),
     });
     let app = Router::new()
-        .route("/health", get(|| async { Json(json!({"ok":true})) }))
+        .route("/health", get(|| async { Json(json!({"ok": true})) }))
         .route("/v1/rpc", post(rpc))
         .route("/v1/ws", get(upgrade))
         .layer(DefaultBodyLimit::max(MAX_PACKET))
+        .layer(middleware::from_fn(security_headers))
         .with_state(state);
     #[cfg(not(unix))]
     ensure!(socket.is_none(), "Unix sockets require macOS or Linux");
@@ -183,7 +218,7 @@ pub async fn serve(
     };
     let result = axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            tokio::select! {_=signal()=>{},_=rx.changed()=>{}}
+            tokio::select! { _ = signal() => {}, _ = rx.changed() => {} }
         })
         .await;
     quit.send_replace(true);
