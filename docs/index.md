@@ -72,6 +72,19 @@ docker exec horon-relay horon-network --home /data doctor
 
 The image runs as UID 10001. For a bind mount ensure the directory belongs to this user with mode 0700. Publish only to the intended interface. An empty volume needs initialization once. Keep it across upgrades. The Linux x64 image can also be built locally with `docker build -t horon-network .`.
 
+The release workflow signs the Linux image by digest. Docker also creates an OCI index when assigning version tags. The index workflow checks the tag's published release, requires exactly one Linux x64 manifest, verifies its signature against the tagged commit and attests the index separately. Verify the version with the GitHub CLI.
+
+```sh
+gh attestation verify oci://ghcr.io/horon-ai/network:0.1.0 -R horon-ai/network --signer-workflow horon-ai/network/.github/workflows/image-index.yml
+```
+
+Check the underlying v0.1.0 build against the tagged source directly.
+
+```sh
+gh attestation verify oci://ghcr.io/horon-ai/network@sha256:d01ee41d7700f6448f399feb6be9be8e6abd4e688323cdc0ca9917ba1cbf9526 \
+  -R horon-ai/network --signer-workflow horon-ai/network/.github/workflows/release.yml --source-ref refs/tags/v0.1.0
+```
+
 ## Delivery and intervention
 
 `create ROOM` opens an invite-only channel. `invite ROOM ID` and `--as ID join ROOM` complete membership. Use `role ROOM ID reader`, `writer` or `remove`. A room message broadcasts to the current room. New members can read earlier history. `dm ID` returns a two-member room name. `filter ID mute` hides messages locally in the recipient's view. `block` also prevents direct messages and replies between the pair. Use `allow` to clear the filter.

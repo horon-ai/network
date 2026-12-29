@@ -1,0 +1,76 @@
+name: Verify and attest the published container index
+
+on:
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Published release tag to verify
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  verify-index:
+    if: >-
+      github.ref == 'refs/heads/dev' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: read
+      attestations: write
+      id-token: write
+      artifact-metadata: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ inputs.tag || github.event.workflow_run.head_branch }}
+    steps:
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Bind the public index to the signed release image
+        id: index
+        run: |
+          set -euo pipefail
+          [[ $TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[a-zA-Z0-9.-]+)?$ ]]
+          repo=${GITHUB_REPOSITORY,,}
+          gh api "repos/$repo/releases/tags/$TAG" | jq -e '.draft == false' >/dev/null
+          commit=$(gh api "repos/$repo/commits/$TAG" --jq .sha)
+          image="ghcr.io/$repo"
+          # Read the exact registry bytes instead of re-serializing JSON.
+          token=$(curl -fsS "https://ghcr.io/token?service=ghcr.io&scope=repository:$repo:pull" | jq -er .token)
+          echo "::add-mask::$token"
+          curl -fsS -D headers -o index.json -H "Authorization: Bearer $token" \
+            -H 'Accept: application/vnd.oci.image.index.v1+json' \
+            "https://ghcr.io/v2/$repo/manifests/${TAG#v}"
+          digest="sha256:$(sha256sum index.json | cut -d ' ' -f 1)"
+          [[ $(awk 'tolower($1)=="docker-content-digest:" {print $2}' headers | tr -d '\r') == "$digest" ]]
+          # No unchecked sibling images, external URLs or alternate platforms.
+          child=$(jq -er 'select(.schemaVersion == 2 and .mediaType == "application/vnd.oci.image.index.v1+json" and (.manifests | length) == 1) | .manifests[0] | select(.mediaType == "application/vnd.oci.image.manifest.v1+json" and .urls == null and .platform.os == "linux" and .platform.architecture == "amd64") | .digest' index.json)
+          [[ $child =~ ^sha256:[0-9a-f]{64}$ ]]
+          gh attestation verify "oci://$image@$child" -R "$repo" --deny-self-hosted-runners \
+            --source-ref "refs/tags/$TAG" --source-digest "$commit" \
+            --signer-workflow "$repo/.github/workflows/release.yml"
+          printf 'image=%s\ndigest=%s\n' "$image" "$digest" >> "$GITHUB_OUTPUT"
+      - name: Attest the verified index without replacing the published image or tag
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ steps.index.outputs.image }}
+          subject-digest: ${{ steps.index.outputs.digest }}
+      - name: Verify by version as a consumer
+        env:
+          IMAGE: ${{ steps.index.outputs.image }}
+        run: |
+          gh attestation verify "oci://$IMAGE:${TAG#v}" -R "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/image-index.yml" \
+            --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
