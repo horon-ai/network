@@ -1,10 +1,10 @@
 //! The browser never sees an identity key or the relay's general RPC surface.
 use crate::home::Home;
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Request, State},
-    http::{HeaderValue, StatusCode, header},
+    http::{HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{Html, Response},
     routing::{get, post},
@@ -14,11 +14,27 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{process::Command, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
+use zeroize::Zeroizing;
+
+const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+const PERMISSIONS_HEADER: HeaderName = HeaderName::from_static("permissions-policy");
 
 struct Local {
     client: Client,
-    host: String,
-    token: String,
+    host_header: HeaderValue,
+    origin_header: HeaderValue,
+    token: Zeroizing<String>,
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
 }
 
 #[derive(Deserialize)]
@@ -86,15 +102,20 @@ async fn guard(
     next: Next,
 ) -> Result<Response, StatusCode> {
     let fields = req.headers();
-    if fields.get(header::HOST) != Some(&HeaderValue::from_str(&local.host).unwrap()) {
+    if fields.get(header::HOST) != Some(&local.host_header) {
         return Err(StatusCode::FORBIDDEN);
     }
     if req.uri().path() == "/api" {
-        let origin = format!("http://{}", local.host);
-        if fields.get(header::ORIGIN).and_then(|v| v.to_str().ok()) != Some(origin.as_str())
-            || fields.get("x-horon-session").and_then(|v| v.to_str().ok())
-                != Some(local.token.as_str())
+        if let Some(site) = fields.get("sec-fetch-site")
+            && site != "same-origin"
         {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let origin_ok = fields.get(header::ORIGIN) == Some(&local.origin_header);
+        let token_ok = fields
+            .get("x-horon-session")
+            .is_some_and(|v| constant_time_eq(v.as_bytes(), local.token.as_bytes()));
+        if !origin_ok || !token_ok {
             return Err(StatusCode::FORBIDDEN);
         }
     }
@@ -109,9 +130,18 @@ async fn guard(
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
-    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(
-        "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
-    ));
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(CORP_HEADER, HeaderValue::from_static("same-origin"));
+    headers.insert(
+        PERMISSIONS_HEADER,
+        HeaderValue::from_static("camera=(), microphone=(), geolocation=(), interest-cohort=()"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+        ),
+    );
     Ok(response)
 }
 
@@ -125,7 +155,7 @@ fn app(local: Arc<Local>) -> Router {
             "/app.css",
             get(|| async {
                 (
-                    [(header::CONTENT_TYPE, "text/css")],
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
                     include_str!("../gui/app.css"),
                 )
             }),
@@ -134,7 +164,7 @@ fn app(local: Arc<Local>) -> Router {
             "/app.js",
             get(|| async {
                 (
-                    [(header::CONTENT_TYPE, "text/javascript")],
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
                     include_str!("../gui/app.js"),
                 )
             }),
@@ -164,6 +194,23 @@ fn open(url: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = term.recv() => (),
+            _ = tokio::signal::ctrl_c() => (),
+            _ = tokio::time::sleep(Duration::from_secs(8 * 60 * 60)) => (),
+        }
+        return;
+    }
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => (),
+        _ = tokio::time::sleep(Duration::from_secs(8 * 60 * 60)) => (),
+    }
+}
+
 pub async fn serve(home: &Home, no_open: bool) -> Result<Value> {
     ensure!(
         std::env::var_os("HORON_NETWORK_URL").is_none(),
@@ -181,12 +228,18 @@ pub async fn serve(home: &Home, no_open: bool) -> Result<Value> {
         home.setup(None, false).await?;
     }
     let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let host = listener.local_addr()?.to_string();
+    let host_header = HeaderValue::from_str(&host).context("invalid loopback host header")?;
+    let origin_header =
+        HeaderValue::from_str(&format!("http://{host}")).context("invalid loopback origin")?;
+    let token = Zeroizing::new(random_id());
+    let url = format!("http://{host}/#{}", token.as_str());
     let local = Arc::new(Local {
         client: home.client("admin")?,
-        host: listener.local_addr()?.to_string(),
-        token: random_id(),
+        host_header,
+        origin_header,
+        token,
     });
-    let url = format!("http://{}/#{}", local.host, local.token);
     eprintln!(
         "Open this private link on this computer. Keep it to yourself.\n{url}\nCtrl+C closes this screen. The relay stays on."
     );
@@ -194,12 +247,7 @@ pub async fn serve(home: &Home, no_open: bool) -> Result<Value> {
         eprintln!("Could not open the browser ({err}). Use the link above.");
     }
     axum::serve(listener, app(local))
-        .with_graceful_shutdown(async {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => (),
-                _ = tokio::time::sleep(Duration::from_secs(8 * 60 * 60)) => (),
-            }
-        })
+        .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(json!({"gui":"closed"}))
 }

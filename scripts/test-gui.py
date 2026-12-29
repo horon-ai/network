@@ -25,10 +25,12 @@ def test_gui(binary, home):
             raise RuntimeError('GUI did not start on a private loopback port')
         origin, token = link.groups()
 
-        def call(op, expected=200, source=origin, key=token, **fields):
+        def call(op, expected=200, source=origin, key=token, extra_headers=None, **fields):
+            headers = {'Origin': source, 'x-horon-session': key, 'Content-Type': 'application/json'}
+            if extra_headers:
+                headers.update(extra_headers)
             request = Request(origin + '/api', data=json.dumps(dict(op=op, **fields)).encode(),
-                              headers={'Origin': source, 'x-horon-session': key,
-                                       'Content-Type': 'application/json'})
+                              headers=headers)
             try:
                 with urlopen(request, timeout=10) as reply:
                     assert reply.status == expected, (op, reply.status)
@@ -36,8 +38,20 @@ def test_gui(binary, home):
             except HTTPError as exc:
                 assert exc.code == expected, (op, exc.code)
 
+        with urlopen(origin + '/', timeout=10) as index:
+            assert index.headers.get('X-Frame-Options') == 'DENY'
+            assert index.headers.get('Cross-Origin-Resource-Policy') == 'same-origin'
+            assert index.headers.get('X-Content-Type-Options') == 'nosniff'
+            assert index.headers.get('Cache-Control') == 'no-store'
+            assert index.headers.get('Referrer-Policy') == 'no-referrer'
+            assert 'camera=()' in (index.headers.get('Permissions-Policy') or '')
+        with urlopen(origin + '/app.js', timeout=10) as script:
+            assert 'charset=utf-8' in (script.headers.get('Content-Type') or '').lower()
+
         call('rooms', 403, source='https://example.org')
         call('rooms', 403, key='')
+        call('rooms', 403, extra_headers={'Sec-Fetch-Site': 'cross-site'})
+        call('rooms', 200, extra_headers={'Sec-Fetch-Site': 'same-origin'})
         call('shutdown', 422)
         call('create', room='hello')
         call('create', 409, room='hello')
