@@ -1,0 +1,20 @@
+[package]
+name = "horon-network-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Durable room, identity and bounded conversation policy for Horon Network"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+hex = "0.4"
+horon-network-crypto = { path = "../crypto", version = "0.1.0" }
+horon-network-adapters = { path = "../adapters", version = "0.1.0" }
+rusqlite = { version = "0.44", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

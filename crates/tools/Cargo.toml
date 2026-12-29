@@ -1,0 +1,24 @@
+[package]
+name = "horon-network-tools"
+description = "Bidirectional MCP bridge for Horon Network: a stdio server and an allow-listed stdio client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[[test]]
+name = "stdio"
+harness = false

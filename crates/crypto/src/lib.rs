@@ -1,0 +1,485 @@
+//! Identities, one-round sealed request/reply and storage encryption.
+//!
+//! # Protocol
+//!
+//! An [`Identity`] is an ML-DSA-65 signing key plus an X-Wing (ML-KEM-768 +
+//! X25519, draft-06) decapsulation key. Its [`Public`] half is what peers pin,
+//! usually by comparing [`Public::fingerprint`].
+//!
+//! 1. [`request`] encapsulates to the pinned recipient, signs the message with
+//!    the sender's ML-DSA key and encrypts sender identity, signature and
+//!    message together.
+//! 2. [`accept`] decrypts, verifies the signature and returns the sender's
+//!    [`Public`], the message and a [`Session`].
+//! 3. [`Session::reply`] encrypts one answer that only the [`Session`] returned
+//!    by the originating [`request`] can [`Session::open`].
+//!
+//! # Guarantees
+//!
+//! - The message and the sender identity are hidden from anyone who does not
+//!   hold the recipient's decapsulation key.
+//! - An accepted request was signed by the returned identity for this very
+//!   recipient and this very encapsulation, so neither an observer nor the
+//!   recipient can retarget it to a third party.
+//! - A reply that opens was produced by a holder of the pinned recipient's
+//!   decapsulation key in answer to exactly that request. The reply is not
+//!   signed, so it proves nothing to third parties.
+//! - Request and reply use independent keys derived with HKDF-SHA256.
+//!
+//! # Limits
+//!
+//! - **Replay:** [`accept`] is stateless and accepts the same packet again.
+//!   Callers must check the sender against their allow list and put a timestamp
+//!   and a persistently recorded unique nonce inside `plain`.
+//! - **No forward secrecy:** whoever obtains the recipient's secret key can
+//!   decrypt recorded requests and replies.
+//! - **No size limit:** bound the encoded [`Packet`] at the transport before
+//!   parsing it. [`accept`] decapsulates and decrypts before it can know who
+//!   sent a packet, so unauthenticated traffic needs rate limiting.
+//! - Lengths are not padded.
+//! - [`seal`] uses random 96-bit nonces; rotate a key well before 2^32 messages.
+//! - Secret keys are zeroized on drop on a best-effort basis. Serialized
+//!   identities are **plaintext secrets**; serializer buffers are not wiped.
+//!   Store them with restrictive permissions or wrap them with [`seal`].
+//! - The underlying RustCrypto crates have not all been independently audited,
+//!   and the combined protocol has not been audited.
+//!
+//! # Formats
+//!
+//! JSON values are objects whose byte fields are padded standard base64.
+//!
+//! | Type | Fields (decoded length in bytes) |
+//! |---|---|
+//! | [`Identity`] | `signing_seed` (32), `kem_seed` (32) |
+//! | [`Public`] | `signing` (1952), `kem` (1216) |
+//! | [`Packet`] | `kem` (1120), `sealed` (6505 + message) |
+//!
+//! Sealed bytes ([`seal`], [`Session::reply`], `Packet.sealed`) are
+//! `nonce (12) || ChaCha20-Poly1305 ciphertext || tag (16)`. The decrypted
+//! `Packet.sealed` is `Public.signing || Public.kem || signature (3309) ||
+//! message`. The signature is ML-DSA-65 with context
+//! `horon-network/v1/request` over `recipient fingerprint (32 raw bytes) ||
+//! Packet.kem || sender signing key || sender KEM key || message`. The
+//! fingerprint is `SHA-256("horon-network/v1/fingerprint" || signing || kem)`.
+
+#![forbid(unsafe_code)]
+#![warn(missing_docs)]
+
+use std::fmt::{self, Write as _};
+
+use anyhow::{Context as _, Result, anyhow, ensure};
+use base64ct::{Base64, Encoding as _};
+use chacha20poly1305::{AeadInOut as _, ChaCha20Poly1305, KeyInit as _, Nonce, Tag};
+use getrandom::SysRng;
+use hkdf::Hkdf;
+use ml_dsa::{B32, MlDsa65, Signature, SigningKey, VerifyingKey, signature::digest::Update as _};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as _};
+use sha2::{Digest as _, Sha256};
+use x_wing::{
+    Ciphertext, DecapsulationKeyRejectNonContrib, Decapsulator as _, Encapsulate as _,
+    EncapsulationKey, KeyExport as _, TryDecapsulate as _,
+};
+use zeroize::Zeroizing;
+
+#[cfg(test)]
+mod tests;
+
+const SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/request";
+const REQUEST_KEY_SALT: &[u8] = b"horon-network/v1/request-key";
+const REPLY_KEY_SALT: &[u8] = b"horon-network/v1/reply-key";
+const DERIVE_SALT: &[u8] = b"horon-network/v1/derive";
+const FINGERPRINT_LABEL: &[u8] = b"horon-network/v1/fingerprint";
+
+const SIGNING_PUBLIC_LEN: usize = 1952;
+const KEM_PUBLIC_LEN: usize = x_wing::ENCAPSULATION_KEY_SIZE;
+const SIGNATURE_LEN: usize = 3309;
+/// Bytes in front of the message inside a decrypted request.
+const HEADER_LEN: usize = SIGNING_PUBLIC_LEN + KEM_PUBLIC_LEN + SIGNATURE_LEN;
+const NONCE_LEN: usize = 12;
+const TAG_LEN: usize = 16;
+
+/// Secret signing and decapsulation keys of one peer.
+///
+/// Serializes to the two 32-byte seeds, which are secrets in plain text.
+pub struct Identity {
+    signing: SigningKey<MlDsa65>,
+    kem: DecapsulationKeyRejectNonContrib,
+    public: Public,
+}
+
+impl Identity {
+    /// Creates a new identity from operating system randomness.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the operating system cannot provide randomness.
+    #[must_use]
+    pub fn generate() -> Self {
+        let signing = Zeroizing::new(random_key());
+        let kem = Zeroizing::new(random_key());
+        Self::from_seeds(&signing, &kem)
+    }
+
+    /// Returns the public half to hand to peers.
+    #[must_use]
+    pub fn public(&self) -> Public {
+        self.public.clone()
+    }
+
+    fn from_seeds(signing: &[u8; 32], kem: &[u8; 32]) -> Self {
+        let signing = SigningKey::<MlDsa65>::from_seed(<&B32>::from(signing));
+        let kem = DecapsulationKeyRejectNonContrib::new(kem.into());
+        let public = Public::new(signing.as_ref().clone(), kem.encapsulation_key().clone());
+        Self {
+            signing,
+            kem,
+            public,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct IdentityWire {
+    #[serde(with = "base64_bytes")]
+    signing_seed: Zeroizing<Vec<u8>>,
+    #[serde(with = "base64_bytes")]
+    kem_seed: Zeroizing<Vec<u8>>,
+}
+
+impl Serialize for Identity {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let kem = Zeroizing::new(self.kem.to_bytes());
+        IdentityWire {
+            signing_seed: Zeroizing::new(self.signing.as_seed().to_vec()),
+            kem_seed: Zeroizing::new(kem.to_vec()),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl<'de> Deserialize<'de> for Identity {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let wire = IdentityWire::deserialize(deserializer)?;
+        let seed = |bytes: &[u8]| -> Result<Zeroizing<[u8; 32]>, D::Error> {
+            <[u8; 32]>::try_from(bytes)
+                .map(Zeroizing::new)
+                .map_err(|_| D::Error::custom("identity seeds must be 32 bytes"))
+        };
+        Ok(Self::from_seeds(
+            &*seed(&wire.signing_seed)?,
+            &*seed(&wire.kem_seed)?,
+        ))
+    }
+}
+
+/// Public verification and encapsulation keys of one peer.
+#[derive(Clone, Deserialize)]
+#[serde(try_from = "PublicWire")]
+pub struct Public {
+    signing: VerifyingKey<MlDsa65>,
+    kem: EncapsulationKey,
+    digest: [u8; 32],
+}
+
+impl Public {
+    /// Lowercase hex SHA-256 over both public keys, stable across processes and
+    /// releases of protocol version 1.
+    #[must_use]
+    pub fn fingerprint(&self) -> String {
+        let mut hex = String::with_capacity(2 * self.digest.len());
+        for byte in self.digest {
+            // Writing to a `String` cannot fail.
+            let _ = write!(hex, "{byte:02x}");
+        }
+        hex
+    }
+
+    fn new(signing: VerifyingKey<MlDsa65>, kem: EncapsulationKey) -> Self {
+        let digest = Sha256::new()
+            .chain_update(FINGERPRINT_LABEL)
+            .chain_update(signing.encode())
+            .chain_update(kem.to_bytes())
+            .finalize()
+            .into();
+        Self {
+            signing,
+            kem,
+            digest,
+        }
+    }
+
+    fn from_bytes(signing: &[u8], kem: &[u8]) -> Result<Self> {
+        let signing = VerifyingKey::<MlDsa65>::new_from_slice(signing)
+            .map_err(|_| anyhow!("signing key must be {SIGNING_PUBLIC_LEN} bytes"))?;
+        let kem = EncapsulationKey::try_from(kem).map_err(|_| anyhow!("invalid KEM public key"))?;
+        Ok(Self::new(signing, kem))
+    }
+}
+
+impl PartialEq for Public {
+    fn eq(&self, other: &Self) -> bool {
+        self.digest == other.digest
+    }
+}
+
+impl Eq for Public {}
+
+impl fmt::Debug for Public {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Public").field(&self.fingerprint()).finish()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PublicWire {
+    #[serde(with = "base64_bytes")]
+    signing: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    kem: Vec<u8>,
+}
+
+impl Serialize for Public {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        PublicWire {
+            signing: self.signing.encode().to_vec(),
+            kem: self.kem.to_bytes().to_vec(),
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<PublicWire> for Public {
+    type Error = anyhow::Error;
+
+    fn try_from(wire: PublicWire) -> Result<Self> {
+        Self::from_bytes(&wire.signing, &wire.kem)
+    }
+}
+
+/// One encrypted and signed request as sent over the wire.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Packet {
+    #[serde(with = "base64_bytes")]
+    kem: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    sealed: Vec<u8>,
+}
+
+/// Key for the single reply that belongs to one request.
+pub struct Session {
+    reply_key: Zeroizing<[u8; 32]>,
+}
+
+impl Session {
+    fn new(shared: &[u8], recipient: &Public, kem: &[u8], sealed: &[u8]) -> Self {
+        // Every field before `sealed` has a fixed length, so the transcript is unambiguous.
+        let transcript = Sha256::new()
+            .chain_update(recipient.digest)
+            .chain_update(kem)
+            .chain_update(sealed)
+            .finalize();
+        Self {
+            reply_key: kdf(REPLY_KEY_SALT, shared, &[&transcript]),
+        }
+    }
+
+    /// Encrypts the answer to the accepted request.
+    pub fn reply(self, plain: &[u8]) -> Result<Vec<u8>> {
+        seal(&self.reply_key, &[], plain)
+    }
+
+    /// Decrypts and authenticates the answer to the sent request.
+    pub fn open(self, sealed: &[u8]) -> Result<Vec<u8>> {
+        open(&self.reply_key, &[], sealed).context("reply does not belong to this request")
+    }
+}
+
+/// Signs `plain` as `sender` and encrypts it for the pinned `relay` identity.
+pub fn request(sender: &Identity, relay: &Public, plain: &[u8]) -> Result<(Packet, Session)> {
+    let (kem, shared) = relay.kem.encapsulate();
+    let shared = Zeroizing::new(shared);
+
+    let signing = sender.public.signing.encode();
+    let kem_public = sender.public.kem.to_bytes();
+    let mu = signed_digest(&sender.public, relay, &kem, &signing, &kem_public, plain)?;
+    let signature = sender
+        .signing
+        .expanded_key()
+        .sign_mu_randomized(&mu, &mut SysRng)
+        .map_err(|_| anyhow!("signing failed"))?
+        .encode();
+
+    let key = request_key(&shared, relay, &kem);
+    let sealed = seal_parts(&key, &[], &[&signing, &kem_public, &signature, plain])?;
+    let session = Session::new(&shared, relay, &kem, &sealed);
+    let packet = Packet {
+        kem: kem.to_vec(),
+        sealed,
+    };
+    Ok((packet, session))
+}
+
+/// Decrypts a packet addressed to `relay` and verifies who sent it.
+///
+/// Returns the authenticated sender, the message and the reply session. The
+/// caller still has to authorize the sender and reject replays.
+pub fn accept(relay: &Identity, packet: Packet) -> Result<(Public, Vec<u8>, Session)> {
+    let Packet { kem, mut sealed } = packet;
+    let ciphertext =
+        Ciphertext::try_from(kem.as_slice()).context("invalid KEM ciphertext length")?;
+    let shared = Zeroizing::new(
+        relay
+            .kem
+            .try_decapsulate(&ciphertext)
+            .map_err(|_| anyhow!("decapsulation failed"))?,
+    );
+    let session = Session::new(&shared, &relay.public, &kem, &sealed);
+
+    let key = request_key(&shared, &relay.public, &kem);
+    open_in_place(&key, &[], &mut sealed)?;
+    let (header, plain) = sealed
+        .split_at_checked(HEADER_LEN)
+        .context("request is too short")?;
+    let (signing, rest) = header.split_at(SIGNING_PUBLIC_LEN);
+    let (kem_public, signature) = rest.split_at(KEM_PUBLIC_LEN);
+
+    let sender = Public::from_bytes(signing, kem_public)?;
+    let signature = Signature::<MlDsa65>::try_from(signature)
+        .map_err(|_| anyhow!("invalid sender signature"))?;
+    let mu = signed_digest(&sender, &relay.public, &kem, signing, kem_public, plain)?;
+    ensure!(
+        sender.signing.verify_mu(&mu, &signature),
+        "invalid sender signature"
+    );
+
+    sealed.drain(..HEADER_LEN);
+    Ok((sender, sealed, session))
+}
+
+/// Encrypts `plain` with `key`, authenticating `aad` without storing it.
+pub fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
+    seal_parts(key, aad, &[plain])
+}
+
+/// Decrypts output of [`seal`], failing if the key, `aad` or any byte differs.
+pub fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Result<Vec<u8>> {
+    let mut buffer = sealed.to_vec();
+    open_in_place(key, aad, &mut buffer)?;
+    Ok(buffer)
+}
+
+/// Returns 32 bytes of operating system randomness. The caller should wipe it.
+///
+/// # Panics
+///
+/// Panics if the operating system cannot provide randomness.
+#[must_use]
+pub fn random_key() -> [u8; 32] {
+    let mut key = [0; 32];
+    getrandom::fill(&mut key).expect("operating system randomness is unavailable");
+    key
+}
+
+/// Derives an independent subkey of `key` for the purpose named by `label`
+/// with HKDF-SHA256. The caller should wipe the result.
+#[must_use]
+pub fn derive(key: &[u8; 32], label: &[u8]) -> [u8; 32] {
+    *kdf(DERIVE_SALT, key, &[label])
+}
+
+fn kdf(salt: &[u8], secret: &[u8], info: &[&[u8]]) -> Zeroizing<[u8; 32]> {
+    let mut key = Zeroizing::new([0; 32]);
+    Hkdf::<Sha256>::new(Some(salt), secret)
+        .expand_multi_info(info, key.as_mut_slice())
+        .expect("32 bytes is a valid HKDF-SHA256 output length");
+    key
+}
+
+fn request_key(shared: &[u8], recipient: &Public, kem: &[u8]) -> Zeroizing<[u8; 32]> {
+    kdf(REQUEST_KEY_SALT, shared, &[&recipient.digest, kem])
+}
+
+/// The ML-DSA message representative of a request (FIPS 204 external µ), so
+/// that the message is hashed without first being copied into one buffer.
+fn signed_digest(
+    sender: &Public,
+    recipient: &Public,
+    kem: &[u8],
+    signing: &[u8],
+    kem_public: &[u8],
+    plain: &[u8],
+) -> Result<ml_dsa::common::array::Array<u8, ml_dsa::common::typenum::U64>> {
+    sender
+        .signing
+        .compute_mu(
+            |hasher| {
+                for part in [&recipient.digest[..], kem, signing, kem_public, plain] {
+                    hasher.update(part);
+                }
+                Ok(())
+            },
+            SIGNATURE_CONTEXT,
+        )
+        .map_err(|_| anyhow!("cannot hash request"))
+}
+
+/// Encrypts the concatenation of `parts` into `nonce || ciphertext || tag`.
+fn seal_parts(key: &[u8; 32], aad: &[u8], parts: &[&[u8]]) -> Result<Vec<u8>> {
+    let mut nonce = [0; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|error| anyhow!("randomness unavailable: {error}"))?;
+
+    let length: usize = parts.iter().map(|part| part.len()).sum();
+    let mut sealed = Vec::with_capacity(NONCE_LEN + length + TAG_LEN);
+    sealed.extend_from_slice(&nonce);
+    for part in parts {
+        sealed.extend_from_slice(part);
+    }
+    let tag = ChaCha20Poly1305::new(key.into())
+        .encrypt_inout_detached(&Nonce::from(nonce), aad, (&mut sealed[NONCE_LEN..]).into())
+        .map_err(|_| anyhow!("encryption failed"))?;
+    sealed.extend_from_slice(&tag);
+    Ok(sealed)
+}
+
+/// Replaces `nonce || ciphertext || tag` in `buffer` with the plaintext.
+fn open_in_place(key: &[u8; 32], aad: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
+    let end = buffer
+        .len()
+        .checked_sub(TAG_LEN)
+        .filter(|end| *end >= NONCE_LEN)
+        .context("sealed data is too short")?;
+    let (body, tag) = buffer.split_at_mut(end);
+    let (nonce, body) = body.split_at_mut(NONCE_LEN);
+    ChaCha20Poly1305::new(key.into())
+        .decrypt_inout_detached(
+            <&Nonce>::try_from(&*nonce)?,
+            aad,
+            body.into(),
+            <&Tag>::try_from(&*tag)?,
+        )
+        .map_err(|_| anyhow!("authentication failed"))?;
+    buffer.truncate(end);
+    buffer.drain(..NONCE_LEN);
+    Ok(())
+}
+
+mod base64_bytes {
+    use super::*;
+
+    pub fn serialize<S: Serializer>(
+        bytes: &impl AsRef<[u8]>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        // Zeroized because the same encoding is used for identity seeds.
+        serializer.serialize_str(&Zeroizing::new(Base64::encode_string(bytes.as_ref())))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: From<Vec<u8>>>(
+        deserializer: D,
+    ) -> Result<T, D::Error> {
+        let text = Zeroizing::new(String::deserialize(deserializer)?);
+        Base64::decode_vec(&text)
+            .map(T::from)
+            .map_err(D::Error::custom)
+    }
+}

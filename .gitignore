@@ -1,0 +1,8 @@
+.hyper/
+/target/
+/.horon/
+*.key
+*.pem
+*.db*
+.env*
+.DS_Store

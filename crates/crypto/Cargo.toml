@@ -1,0 +1,25 @@
+[package]
+name = "horon-network-crypto"
+description = "Hybrid post-quantum identities, sealed requests and storage encryption for Horon Network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "horon_network_crypto"
+
+[dependencies]
+anyhow = "1"
+base64ct = { version = "1.8", features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+getrandom = { version = "0.4", features = ["sys_rng"] }
+hkdf = "0.13"
+ml-dsa = { version = "0.1.3", default-features = false, features = ["alloc", "rand_core", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
+sha2 = { version = "0.11", features = ["zeroize"] }
+x-wing = { version = "0.1.1", features = ["getrandom", "zeroize"] }
+zeroize = "1.8"
+
+[dev-dependencies]
+serde_json = "1"

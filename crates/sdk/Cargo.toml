@@ -1,0 +1,20 @@
+[package]
+name = "horon-network-sdk"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Authenticated RPC client and embeddable relay for Horon Network"
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", features = ["ws"] }
+hex = "0.4"
+horon-network-core = { path = "../core", version = "0.1.0" }
+horon-network-crypto = { path = "../crypto", version = "0.1.0" }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+futures-util = "0.3"

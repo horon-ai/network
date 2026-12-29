@@ -1,0 +1,250 @@
+use horon_network_setup::{install, uninstall, update};
+use serde_json::{Value, json};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use tempfile::TempDir;
+
+const ENDPOINT: &str = "http://127.0.0.1:7777";
+const V1_SHA256: &str = "3bfc269594ef649228e9a74bab00f042efc91d5acc6fbee31a382e80d42388fe";
+const V2_SHA256: &str = "fb04dcb6970e4c3d1873de51fd5a50d7bb46b3383113602665c350ec40b5f990";
+
+/// A temporary directory holding a `v1` executable and a home whose path needs quoting.
+fn fixture() -> (TempDir, PathBuf, PathBuf) {
+    let temp = tempfile::tempdir().unwrap();
+    let executable = temp.path().join("download");
+    fs::write(&executable, "v1").unwrap();
+    let home = temp.path().join("O'Brien 네트워크 home");
+    (temp, executable, home)
+}
+
+fn read_json(path: &Path) -> Value {
+    serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+}
+
+fn binary(home: &Path) -> PathBuf {
+    home.join("bin")
+        .join(format!("horon-network{}", std::env::consts::EXE_SUFFIX))
+}
+
+fn launcher(home: &Path, id: &str) -> PathBuf {
+    let extension = if cfg!(windows) { ".cmd" } else { "" };
+    home.join("bin")
+        .join(format!("horon-network-{id}{extension}"))
+}
+
+#[cfg(unix)]
+#[test]
+fn each_launcher_starts_its_client_with_the_mcp_server_for_that_id() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+
+    let (temp, executable, home) = fixture();
+    install(&home, &executable, ENDPOINT).unwrap();
+    let clients = temp.path().join("clients");
+    fs::create_dir(&clients).unwrap();
+    for program in ["omp", "horon-agent", "claude", "codex", "oh-my-opencode"] {
+        let path = clients.join(program);
+        fs::write(
+            &path,
+            "#!/bin/sh\nprintf '%s\\n' \"HORON_HOME=$HORON_HOME\" \"OMO=$OPENCODE_CONFIG\" \"$@\"\n",
+        )
+        .unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let run = |id: &str| -> Vec<String> {
+        let output = Command::new(launcher(&home, id))
+            .args(["chat", "two words"])
+            .env("PATH", format!("{}:/usr/bin:/bin", clients.display()))
+            .env_remove("HORON_HOME")
+            .env_remove("OPENCODE_CONFIG")
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{id}: {output:?}");
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        stdout.lines().map(str::to_owned).collect()
+    };
+    let home_text = home.to_str().unwrap();
+    let binary = binary(&home);
+    let assert_server = |config: PathBuf, id: &str| {
+        assert_eq!(
+            read_json(&config)["mcpServers"]["horon-network"],
+            json!({"command": binary, "args": ["--home", home_text, "--as", id, "mcp"]})
+        );
+    };
+
+    let plugin = home.join("hosts/omp");
+    assert_eq!(
+        run("omp")[2..],
+        [
+            "--plugin-dir",
+            plugin.to_str().unwrap(),
+            "chat",
+            "two words"
+        ]
+    );
+    assert_eq!(
+        read_json(&plugin.join(".claude-plugin/plugin.json"))["name"],
+        "horon-network"
+    );
+    assert_server(plugin.join(".mcp.json"), "omp");
+
+    let horon = home.join("hosts/horon");
+    let output = run("horon");
+    assert_eq!(output[0], format!("HORON_HOME={}", horon.display()));
+    assert_eq!(output[2..], ["chat", "two words"]);
+    assert_server(horon.join("mcp.json"), "horon");
+
+    let claude = home.join("hosts/claude/mcp.json");
+    assert_eq!(
+        run("claude")[2..],
+        [
+            format!("--mcp-config={}", claude.display()).as_str(),
+            "chat",
+            "two words"
+        ]
+    );
+    assert_server(claude, "claude");
+
+    assert_eq!(
+        run("codex")[2..],
+        [
+            "-c",
+            format!(
+                "mcp_servers.horon-network.command='''{}'''",
+                binary.display()
+            )
+            .as_str(),
+            "-c",
+            format!(
+                "mcp_servers.horon-network.args=['''--home''', '''{home_text}''', '''--as''', '''codex''', '''mcp''']"
+            )
+            .as_str(),
+            "chat",
+            "two words"
+        ]
+    );
+
+    let omo = home.join("hosts/omo/opencode.json");
+    let output = run("omo");
+    assert_eq!(output[1], format!("OMO={}", omo.display()));
+    assert_eq!(output[2..], ["chat", "two words"]);
+    assert_eq!(
+        read_json(&omo)["mcp"]["horon-network"]["command"],
+        json!([binary, "--home", home_text, "--as", "omo", "mcp"])
+    );
+}
+
+#[test]
+fn reinstall_and_uninstall_touch_only_what_setup_still_owns() {
+    let (_temp, executable, home) = fixture();
+    install(&home, &executable, ENDPOINT).unwrap();
+    let again = install(&home, &executable, ENDPOINT).unwrap();
+    assert_eq!(again["preserved"], json!([]));
+
+    // A user adds a server to one client, rewrites our entry in another, edits a launcher, and
+    // the caller stores its own configuration in the same home.
+    let shared = home.join("hosts/horon/mcp.json");
+    let mut config = read_json(&shared);
+    config["mcpServers"]["mine"] = json!({"command": "mine"});
+    fs::write(&shared, config.to_string()).unwrap();
+    let rewritten = home.join("hosts/omo/opencode.json");
+    let custom = json!({"mcpServers": {"horon-network": {"command": "custom"}}});
+    fs::write(&rewritten, custom.to_string()).unwrap();
+    let edited = launcher(&home, "codex");
+    fs::write(&edited, "edited").unwrap();
+    fs::write(home.join("config.json"), "caller").unwrap();
+
+    let result = install(&home, &executable, ENDPOINT).unwrap();
+    assert_eq!(result["preserved"], json!([edited, rewritten]));
+    assert_eq!(result["hosts"]["codex"]["status"], "preserved");
+    assert_eq!(result["hosts"]["omo"]["status"], "preserved");
+    assert_eq!(result["hosts"]["horon"]["status"], "ready");
+    assert_eq!(read_json(&shared)["mcpServers"]["mine"]["command"], "mine");
+
+    uninstall(&home).unwrap();
+    assert_eq!(fs::read_to_string(&edited).unwrap(), "edited");
+    assert_eq!(read_json(&rewritten), custom);
+    assert_eq!(
+        read_json(&shared),
+        json!({"mcpServers": {"mine": {"command": "mine"}}})
+    );
+    assert_eq!(
+        fs::read_to_string(home.join("config.json")).unwrap(),
+        "caller"
+    );
+    assert!(!binary(&home).exists());
+    assert!(!launcher(&home, "omp").exists());
+    assert!(!home.join("hosts/omp").exists());
+    assert!(!home.join("hosts/claude").exists());
+    assert_eq!(uninstall(&home).unwrap()["removed"], json!([]));
+}
+
+#[test]
+fn install_refuses_to_replace_an_unrelated_binary() {
+    let (_temp, executable, home) = fixture();
+    fs::create_dir_all(home.join("bin")).unwrap();
+    fs::write(binary(&home), "someone else's").unwrap();
+
+    install(&home, &executable, ENDPOINT).unwrap_err();
+
+    assert_eq!(fs::read_to_string(binary(&home)).unwrap(), "someone else's");
+    assert!(!launcher(&home, "omp").exists());
+    assert!(!home.join("hosts").exists());
+}
+
+#[test]
+fn update_installs_only_a_matching_file_and_can_be_rolled_back() {
+    let (temp, executable, home) = fixture();
+    let next = temp.path().join("next");
+    fs::write(&next, "v2").unwrap();
+    update(&home, &next, V2_SHA256).unwrap_err();
+    install(&home, &executable, ENDPOINT).unwrap();
+
+    update(&home, &next, V1_SHA256).unwrap_err();
+    assert_eq!(fs::read_to_string(binary(&home)).unwrap(), "v1");
+
+    let result = update(&home, &next, &V2_SHA256.to_uppercase()).unwrap();
+    assert_eq!(result["updated"], true);
+    assert_eq!(fs::read_to_string(binary(&home)).unwrap(), "v2");
+    assert_eq!(update(&home, &next, V2_SHA256).unwrap()["updated"], false);
+
+    let previous = PathBuf::from(result["previous"]["path"].as_str().unwrap());
+    update(&home, &previous, V1_SHA256).unwrap();
+    assert_eq!(fs::read_to_string(binary(&home)).unwrap(), "v1");
+
+    fs::write(binary(&home), "patched by user").unwrap();
+    update(&home, &next, V2_SHA256).unwrap_err();
+    assert_eq!(
+        fs::read_to_string(binary(&home)).unwrap(),
+        "patched by user"
+    );
+}
+
+#[test]
+fn endpoint_secrets_are_rejected_without_being_echoed() {
+    let (_temp, executable, home) = fixture();
+    for endpoint in [
+        "https://user:hunter2@relay.example",
+        "wss://relay.example/ws?token=hunter2",
+    ] {
+        let error = install(&home, &executable, endpoint).unwrap_err();
+        assert!(!format!("{error:#}").contains("hunter2"));
+    }
+    assert!(!home.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn install_does_not_write_through_a_symlinked_directory() {
+    let (temp, executable, home) = fixture();
+    let outside = temp.path().join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    std::os::unix::fs::symlink(&outside, home.join("hosts")).unwrap();
+
+    install(&home, &executable, ENDPOINT).unwrap_err();
+
+    assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+    assert!(!binary(&home).exists());
+}

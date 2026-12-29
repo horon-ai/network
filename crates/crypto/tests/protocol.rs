@@ -1,0 +1,167 @@
+use horon_network_crypto::{
+    Identity, Packet, Public, accept, derive, open, random_key, request, seal,
+};
+use serde_json::{Value, json};
+
+/// Changes one base64 character of `field`, which changes the decoded bytes.
+fn tamper(packet: &Packet, field: &str, at: usize) -> Packet {
+    let mut wire = serde_json::to_value(packet).unwrap();
+    let mut text = wire[field].as_str().unwrap().to_owned();
+    let other = if &text[at..=at] == "A" { "B" } else { "A" };
+    text.replace_range(at..=at, other);
+    wire[field] = Value::String(text);
+    serde_json::from_value(wire).unwrap()
+}
+
+#[test]
+fn request_and_reply_round_trip_over_json() {
+    let client = Identity::generate();
+    let relay = Identity::generate();
+
+    let (packet, waiting) = request(&client, &relay.public(), b"ping").unwrap();
+    let wire = serde_json::to_string(&packet).unwrap();
+    let (sender, plain, answering) = accept(&relay, serde_json::from_str(&wire).unwrap()).unwrap();
+
+    assert_eq!(sender, client.public());
+    assert_eq!(plain, b"ping");
+    let reply = answering.reply(b"pong").unwrap();
+    assert_eq!(waiting.open(&reply).unwrap(), b"pong");
+}
+
+#[test]
+fn only_the_pinned_recipient_can_accept() {
+    let client = Identity::generate();
+    let relay = Identity::generate();
+    let other = Identity::generate();
+
+    let (packet, _) = request(&client, &relay.public(), b"ping").unwrap();
+
+    assert!(accept(&other, packet).is_err());
+}
+
+#[test]
+fn altered_requests_are_rejected() {
+    let client = Identity::generate();
+    let relay = Identity::generate();
+    let (packet, _) = request(&client, &relay.public(), &[7; 300]).unwrap();
+    let sealed_chars = serde_json::to_value(&packet).unwrap()["sealed"]
+        .as_str()
+        .unwrap()
+        .len();
+
+    // KEM ciphertext, then nonce, body and tag of the sealed content.
+    for (field, at) in [
+        ("kem", 10),
+        ("sealed", 2),
+        ("sealed", sealed_chars / 2),
+        ("sealed", sealed_chars - 8),
+    ] {
+        assert!(
+            accept(&relay, tamper(&packet, field, at)).is_err(),
+            "{field} altered at {at} was accepted"
+        );
+    }
+    assert!(accept(&relay, packet).is_ok());
+}
+
+#[test]
+fn a_reply_opens_only_for_its_own_untouched_request() {
+    let client = Identity::generate();
+    let relay = Identity::generate();
+    let (first, first_waiting) = request(&client, &relay.public(), b"same").unwrap();
+    let (_, second_waiting) = request(&client, &relay.public(), b"same").unwrap();
+    let mut reply = accept(&relay, first).unwrap().2.reply(b"answer").unwrap();
+
+    assert!(second_waiting.open(&reply).is_err());
+    *reply.last_mut().unwrap() ^= 1;
+    assert!(first_waiting.open(&reply).is_err());
+}
+
+#[test]
+fn malformed_input_is_an_error() {
+    let relay = Identity::generate();
+    let short = "A".repeat(1492); // 1119 bytes, one short
+    let ciphertext = "A".repeat(1492) + "AA=="; // 1120 bytes
+
+    for wire in [
+        json!({ "kem": "", "sealed": "" }),
+        json!({ "kem": short, "sealed": "AAAA" }),
+        json!({ "kem": ciphertext, "sealed": "" }),
+        json!({ "kem": ciphertext, "sealed": "A".repeat(64) }),
+    ] {
+        let packet: Packet = serde_json::from_value(wire.clone()).unwrap();
+        assert!(accept(&relay, packet).is_err(), "accepted {wire}");
+    }
+
+    assert!(serde_json::from_value::<Packet>(json!({ "kem": "!!", "sealed": "" })).is_err());
+    assert!(serde_json::from_value::<Public>(json!({ "signing": "AAAA", "kem": "AAAA" })).is_err());
+    assert!(
+        serde_json::from_value::<Identity>(json!({ "signing_seed": "AAAA", "kem_seed": "AAAA" }))
+            .is_err()
+    );
+}
+
+#[test]
+fn a_persisted_identity_is_the_same_peer() {
+    let original = Identity::generate();
+    let other = Identity::generate();
+    let stored = serde_json::to_string(&original).unwrap();
+    let restored: Identity = serde_json::from_str(&stored).unwrap();
+
+    let (packet, _) = request(&other, &original.public(), b"to the old key").unwrap();
+    assert_eq!(accept(&restored, packet).unwrap().1, b"to the old key");
+
+    let (packet, _) = request(&restored, &other.public(), b"from the old key").unwrap();
+    assert_eq!(accept(&other, packet).unwrap().0, original.public());
+
+    let pinned: Public =
+        serde_json::from_str(&serde_json::to_string(&original.public()).unwrap()).unwrap();
+    assert_eq!(pinned, restored.public());
+    assert_ne!(pinned, other.public());
+}
+
+#[test]
+fn fingerprint_format_is_stable() {
+    // All-zero keys; expected value computed independently with SHA-256.
+    let public: Public = serde_json::from_value(json!({
+        "signing": "A".repeat(2603) + "=",
+        "kem": "A".repeat(1622) + "==",
+    }))
+    .unwrap();
+
+    assert_eq!(
+        public.fingerprint(),
+        "c547667c61d7e87504f6ebd3d80681c04b5b4c4c35bdde88fac8d8cbc5464cd9"
+    );
+}
+
+#[test]
+fn sealed_storage_opens_only_with_the_same_key_and_context() {
+    let key = random_key();
+    let sealed = seal(&key, b"table:row", b"secret").unwrap();
+
+    assert_eq!(open(&key, b"table:row", &sealed).unwrap(), b"secret");
+    assert_ne!(seal(&key, b"table:row", b"secret").unwrap(), sealed);
+    assert!(open(&random_key(), b"table:row", &sealed).is_err());
+    assert!(open(&key, b"table:other", &sealed).is_err());
+    for at in [0, 12, sealed.len() - 1] {
+        let mut altered = sealed.clone();
+        altered[at] ^= 1;
+        assert!(open(&key, b"table:row", &altered).is_err());
+    }
+    for length in [0, 11, 27] {
+        assert!(open(&key, b"table:row", &sealed[..length]).is_err());
+    }
+}
+
+#[test]
+fn derived_storage_keys_are_stable() {
+    // HKDF-SHA256 computed independently; changing it would orphan stored data.
+    let expected = [
+        0x81, 0xf9, 0x0e, 0xe4, 0xd3, 0x9c, 0xa2, 0x31, 0x48, 0x7f, 0xf9, 0x87, 0xff, 0xec, 0x2c,
+        0x34, 0xc5, 0xef, 0xf6, 0x97, 0xd7, 0xc8, 0x34, 0xb9, 0x01, 0x57, 0x91, 0x10, 0xc2, 0x8b,
+        0x18, 0x44,
+    ];
+
+    assert_eq!(derive(&[7; 32], b"storage"), expected);
+}

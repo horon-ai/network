@@ -1,0 +1,254 @@
+use horon_network_core::{Action, Request, Store};
+use horon_network_crypto::random_key;
+use serde_json::{Value, json};
+use std::{
+    sync::{Arc, Barrier},
+    time::Instant,
+};
+
+fn key(actor: &str) -> String {
+    hex::encode(horon_network_crypto::derive(&[41; 32], actor.as_bytes()))
+}
+fn call(store: &mut Store, actor: &str, t: i64, action: Value) -> anyhow::Result<Value> {
+    let r = Request {
+        actor: actor.into(),
+        nonce: hex::encode(random_key()),
+        time: t,
+        action: serde_json::from_value(action)?,
+    };
+    let result = store.apply(&key(actor), r, t)?;
+    anyhow::ensure!(result.get("error").is_none(), "{result}");
+    Ok(result)
+}
+fn room(n: usize) -> (tempfile::TempDir, Store) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("relay"), [17; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for i in 0..n {
+        let who = format!("bot{i}");
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":who,"fingerprint":key(&who),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":who}),
+        )
+        .unwrap();
+        assert!(call(&mut db, &who, 100, json!({"op":"history","room":"r"})).is_err());
+        call(&mut db, &who, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+    call(&mut db,"admin",100,json!({"op":"send","room":"r","text":"Please summarize the design in one line","id":"start"})).unwrap();
+    (dir, db)
+}
+fn approve() -> Value {
+    json!({"op":"approve","room":"r","root":1,"turns":8,"depth":4,"ttl":300,"tokens":32768,"micros":80000})
+}
+fn claim(parent: i64) -> Value {
+    json!({"op":"claim","room":"r","parent":parent,"kind":"reply"})
+}
+fn reply(parent: i64, lease: &Value, text: &str) -> Value {
+    json!({"op":"send","room":"r","parent":parent,"text":text,"permit":lease["permit"],"id":"ans"})
+}
+#[test]
+fn approval_cannot_be_forged_or_replenish_spending() {
+    let (_dir, mut db) = room(2);
+    for op in [
+        approve(),
+        json!({"op":"invite","room":"r","peer":"bot1"}),
+        json!({"op":"rekey","id":"admin","fingerprint":key("x")}),
+        json!({"op":"send","room":"r","text":"new root","id":"reset"}),
+        json!({"op":"create","room":"reset"}),
+        json!({"op":"shutdown"}),
+    ] {
+        assert!(call(&mut db, "bot0", 100, op).is_err());
+    }
+    let p = call(&mut db, "bot0", 100, claim(1)).unwrap();
+    let reply = reply(1, &p, "Use one relay");
+    assert_eq!(call(&mut db, "bot0", 100, reply.clone()).unwrap()["seq"], 2);
+    assert_eq!(
+        call(&mut db, "bot0", 101, reply).unwrap()["duplicate"],
+        true
+    );
+    assert!(call(&mut db, "bot1", 102, claim(2)).is_err());
+    let mut limit = approve();
+    limit["turns"] = json!(1);
+    call(&mut db, "admin", 102, limit).unwrap();
+    call(&mut db, "admin", 103, approve()).unwrap();
+    assert!(
+        call(&mut db, "bot1", 103, claim(2))
+            .unwrap_err()
+            .to_string()
+            .contains("budget")
+    );
+}
+#[test]
+fn concurrent_broadcast_reserves_only_four_calls_and_escalates() {
+    let (dir, db) = room(16);
+    drop(db);
+    let gate = Arc::new(Barrier::new(16));
+    let workers: Vec<_> = (0..16)
+        .map(|i| {
+            let path = dir.path().join("relay");
+            let gate = gate.clone();
+            std::thread::spawn(move || {
+                let mut db = Store::load(&path, [17; 32]).unwrap();
+                gate.wait();
+                call(&mut db, &format!("bot{i}"), 101, claim(1)).is_ok()
+            })
+        })
+        .collect();
+    let accepted = workers
+        .into_iter()
+        .map(|w| w.join().unwrap() as usize)
+        .sum::<usize>();
+    assert_eq!(accepted, 4);
+    let mut db = Store::load(&dir.path().join("relay"), [17; 32]).unwrap();
+    let status = call(&mut db, "admin", 102, json!({"op":"status","room":"r"})).unwrap();
+    assert_eq!(status[0]["alert"], "sender or fan-out limit");
+}
+#[test]
+fn replay_restart_and_restore_fail_closed() {
+    let (dir, mut db) = room(2);
+    let path = dir.path().join("relay");
+    let req = || Request {
+        actor: "admin".into(),
+        nonce: key("nonce"),
+        time: 100,
+        action: Action::Rooms,
+    };
+    assert!(db.apply(&key("bot0"), req(), 100).is_err());
+    assert!(
+        db.apply(&key("admin"), req(), 191)
+            .unwrap_err()
+            .is::<horon_network_core::Deferred>()
+    );
+    db.apply(&key("admin"), req(), 100).unwrap();
+    let back = dir.path().join("backup");
+    db.backup(&back).unwrap();
+    let mut limit = approve();
+    limit["micros"] = json!(10000);
+    call(&mut db, "admin", 100, limit).unwrap();
+    call(&mut db, "bot0", 101, claim(1)).unwrap();
+    drop(db);
+    let mut db = Store::load(&path, [17; 32]).unwrap();
+    assert!(db.apply(&key("admin"), req(), 105).is_err());
+    assert!(call(&mut db, "bot1", 105, claim(1)).is_err());
+    let mut db = Store::load(&back, [17; 32]).unwrap();
+    db.quarantine(&key("admin")).unwrap();
+    assert!(db.apply(&key("admin"), req(), 106).is_err());
+    call(
+        &mut db,
+        "admin",
+        106,
+        json!({"op":"rekey","id":"bot0","fingerprint":key("bot0")}),
+    )
+    .unwrap();
+    assert!(call(&mut db, "bot0", 107, claim(1)).is_err());
+}
+#[test]
+fn echo_ttl_tokens_depth_cooldown_and_circuit_are_terminal_or_bounded() {
+    for (field, limit, reason) in [
+        ("ttl", 1, "expired"),
+        ("tokens", 4095, "budget"),
+        ("micros", 9999, "budget"),
+    ] {
+        let (_dir, mut db) = room(1);
+        let mut a = approve();
+        a[field] = json!(limit);
+        call(&mut db, "admin", 100, a).unwrap();
+        assert!(
+            call(&mut db, "bot0", 101, claim(1))
+                .unwrap_err()
+                .to_string()
+                .contains(reason)
+        );
+    }
+    let (_dir, mut db) = room(2);
+    let p = call(&mut db, "bot0", 101, claim(1)).unwrap();
+    assert!(
+        call(
+            &mut db,
+            "bot0",
+            101,
+            reply(1, &p, "Please summarize the DESIGN in one line! 2")
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("echo")
+    );
+    assert!(call(&mut db, "bot1", 104, claim(1)).is_err());
+    let (_dir, mut db) = room(2);
+    let mut a = approve();
+    a["depth"] = json!(1);
+    call(&mut db, "admin", 100, a).unwrap();
+    let p = call(&mut db, "bot0", 101, claim(1)).unwrap();
+    call(&mut db, "bot0", 101, reply(1, &p, "Isolated storage")).unwrap();
+    assert!(
+        call(&mut db, "bot1", 102, claim(2))
+            .unwrap_err()
+            .to_string()
+            .contains("hop")
+    );
+    let (_dir, mut db) = room(3);
+    for i in 0..2 {
+        let who = format!("bot{i}");
+        let p = call(&mut db, &who, 101, claim(1)).unwrap();
+        assert!(
+            call(&mut db, &who, 101, claim(1))
+                .unwrap_err()
+                .to_string()
+                .contains("cooldown")
+        );
+        let result = call(
+            &mut db,
+            &who,
+            101,
+            json!({"op":"finish","permit":p["permit"],"failed":true}),
+        );
+        assert_eq!(result.is_ok(), i == 0);
+    }
+    assert!(call(&mut db, "bot2", 102, claim(1)).is_err());
+}
+#[test]
+fn ordered_pages_survive_a_burst_and_rate_limit() {
+    let (_dir, mut db) = room(1);
+    let start = Instant::now();
+    for i in 0..1000 {
+        let t = 200 + i / 200 * 61;
+        let v = call(
+            &mut db,
+            "admin",
+            t,
+            json!({"op":"send","room":"r","text":"load","id":i.to_string()}),
+        )
+        .unwrap();
+        assert_eq!(v["seq"], i + 2);
+    }
+    eprintln!("1000 durable room inserts in {:?}", start.elapsed());
+    let mut cursor = 0;
+    while cursor < 1001 {
+        let page = call(
+            &mut db,
+            "bot0",
+            600,
+            json!({"op":"history","room":"r","after":cursor}),
+        )
+        .unwrap();
+        let rows = page.as_array().unwrap();
+        assert!(!rows.is_empty());
+        for row in rows {
+            cursor += 1;
+            assert_eq!(row["seq"], cursor);
+        }
+    }
+    for _ in 0..240 {
+        call(&mut db, "admin", 650, json!({"op":"rooms"})).unwrap();
+    }
+    assert!(call(&mut db, "admin", 650, json!({"op":"rooms"})).is_err());
+}

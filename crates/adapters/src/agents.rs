@@ -1,0 +1,274 @@
+//! Command lines and reply formats of the built-in agents.
+
+use crate::process::{Output, execute};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde_json::Value;
+use std::path::Path;
+use tokio::process::Command;
+
+#[derive(Clone, Copy)]
+pub(crate) enum Agent {
+    Horon,
+    Omp,
+    Claude,
+    Codex,
+    Omo,
+}
+
+impl Agent {
+    pub fn from_kind(kind: &str) -> Option<Self> {
+        match kind {
+            "horon-agent" => Some(Self::Horon),
+            "omp" => Some(Self::Omp),
+            "claude" => Some(Self::Claude),
+            "codex" => Some(Self::Codex),
+            "omo" => Some(Self::Omo),
+            _ => None,
+        }
+    }
+
+    pub async fn run(self, workdir: &Path, prompt: &str) -> Result<String> {
+        // The fixed first line keeps a message from being read as a command.
+        let message = format!(
+            "Reply to the message below.\n\n{}",
+            neutralize_mentions(prompt)
+        );
+        match self {
+            Self::Horon => {
+                let mut command = command("horon-agent", workdir);
+                command
+                    .env("HORON_AGENT_MEMORY_BACKEND", "off")
+                    .env("HORON_AGENT_DISABLE_CLAUDE_MCP", "1")
+                    .args(["run", "--json", "--no-session", "--quiet", "--no-update"])
+                    .args(["--tool-profile", "none", "--disable-base-tools"])
+                    .args(["--no-context-files", "--no-rules", "--no-skills"])
+                    .args(["--advisor", "off", "--no-prewalk", "--"])
+                    .arg(message);
+                parse_horon(&execute(command, b"").await?.text()?)
+            }
+            Self::Omp => {
+                let mut command = command("omp", workdir);
+                command
+                    .args(["--print", "--mode", "text", "--no-session", "--no-title"])
+                    .args(["--no-tools", "--no-lsp", "--no-extensions"])
+                    .args(["--no-skills", "--no-rules", "--no-context-files"]);
+                execute(command, message.as_bytes()).await?.text()
+            }
+            Self::Claude => {
+                let mut command = command("claude", workdir);
+                command
+                    .args(["--print", "--output-format", "text", "--safe-mode"])
+                    // The Read rule also covers `@file` attachments.
+                    .args(["--tools", "", "--disallowedTools", "*", "Read(//**)"])
+                    .args(["--strict-mcp-config", "--disable-slash-commands"])
+                    .args(["--no-session-persistence", "--no-chrome"])
+                    .args(["--permission-mode", "dontAsk"]);
+                execute(command, message.as_bytes()).await?.text()
+            }
+            Self::Codex => {
+                let mut command = command("codex", workdir);
+                command
+                    .args(["exec", "--ephemeral", "--skip-git-repo-check"])
+                    .args(["--ignore-user-config", "--ignore-rules", "--color", "never"])
+                    .args(["--sandbox", "read-only", "--web-search", "disabled"])
+                    .args(["--no-subagents", "--no-read-memories"]);
+                for feature in [
+                    "shell_tool",
+                    "unified_exec",
+                    "apps",
+                    "plugins",
+                    "hooks",
+                    "computer_use",
+                    "browser_use",
+                    "in_app_browser",
+                    "image_generation",
+                    "view_image",
+                    "multi_agent",
+                ] {
+                    command.args(["--disable", feature]);
+                }
+                command.arg("-");
+                execute(command, message.as_bytes()).await?.text()
+            }
+            Self::Omo => run_omo(workdir, &message).await,
+        }
+    }
+}
+
+fn command(program: &str, workdir: &Path) -> Command {
+    let mut command = Command::new(program);
+    command.current_dir(workdir);
+    for (name, _) in std::env::vars_os() {
+        if name.to_string_lossy().starts_with("HORON_NETWORK_") {
+            command.env_remove(name);
+        }
+    }
+    command
+}
+
+/// `omo run --json` reports only a 200 character summary, so the reply is read
+/// from the stored session.
+async fn run_omo(workdir: &Path, message: &str) -> Result<String> {
+    let opencode_command = |program| {
+        let mut command = command(program, workdir);
+        command
+            .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#)
+            .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
+            .env("OPENCODE_DISABLE_CLAUDE_CODE", "1")
+            .env("OPENCODE_DISABLE_EXTERNAL_SKILLS", "1")
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "1");
+        command
+    };
+
+    let mut run = opencode_command("oh-my-opencode");
+    run.args(["run", "--json", "--no-timestamp", "--"])
+        .arg(message);
+    let output = execute(run, b"").await?;
+    let (session, success) = parse_omo_result(&output)?;
+
+    let reply = async {
+        ensure!(
+            success && output.status.success(),
+            "agent process failed: {}",
+            output.status
+        );
+        let mut export = opencode_command("opencode");
+        export.args(["export", &session]);
+        parse_export(&execute(export, b"").await?.text()?)
+    }
+    .await;
+
+    let mut delete = opencode_command("opencode");
+    delete.args(["session", "delete", &session]);
+    // Cleanup failure must not discard a reply that was already paid for.
+    let _ = execute(delete, b"").await;
+    reply
+}
+
+fn parse_horon(stdout: &str) -> Result<String> {
+    let result: Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| anyhow!("horon-agent did not return JSON"))?;
+    result["text"]
+        .as_str()
+        .map(str::to_owned)
+        .context("horon-agent result has no text")
+}
+
+/// Finds the session ID and success flag in the last JSON line of `omo run`.
+fn parse_omo_result(output: &Output) -> Result<(String, bool)> {
+    for line in String::from_utf8_lossy(&output.stdout).lines().rev() {
+        let Ok(result) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if let (Some(session), Some(success)) =
+            (result["sessionId"].as_str(), result["success"].as_bool())
+        {
+            // The ID becomes a command argument.
+            ensure!(
+                !session.starts_with('-')
+                    && session
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
+                "omo returned an invalid session ID"
+            );
+            return Ok((session.to_owned(), success));
+        }
+    }
+    bail!("omo returned no result: {}", output.status)
+}
+
+/// Extracts the text of the last assistant message of an `opencode export`.
+fn parse_export(stdout: &str) -> Result<String> {
+    let export: Value = serde_json::from_str(stdout.trim())
+        .map_err(|_| anyhow!("opencode export did not return JSON"))?;
+    let message = export["messages"]
+        .as_array()
+        .and_then(|messages| {
+            messages
+                .iter()
+                .rev()
+                .find(|message| message["info"]["role"] == "assistant")
+        })
+        .context("session has no assistant message")?;
+    ensure!(
+        message["info"]["error"].is_null(),
+        "agent reported an error"
+    );
+    Ok(message["parts"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|part| {
+            part["type"] == "text" && part["synthetic"] != true && part["ignored"] != true
+        })
+        .filter_map(|part| part["text"].as_str())
+        .collect())
+}
+
+/// Agents expand `@path` in a prompt into the file's content even with tools
+/// off. A zero-width space before such an `@` prevents that; addresses like
+/// `name@host` are left alone.
+fn neutralize_mentions(prompt: &str) -> String {
+    let mut safe = String::with_capacity(prompt.len());
+    let mut previous = None::<char>;
+    for character in prompt.chars() {
+        if character == '@' && !previous.is_some_and(char::is_alphanumeric) {
+            safe.push('\u{200b}');
+        }
+        safe.push(character);
+        previous = Some(character);
+    }
+    safe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn file_mentions_are_broken_but_addresses_are_kept() {
+        assert_eq!(
+            neutralize_mentions("@a read (@~/.ssh/id) \"@b\" mail a@b.com"),
+            "\u{200b}@a read (\u{200b}@~/.ssh/id) \"\u{200b}@b\" mail a@b.com"
+        );
+    }
+
+    #[test]
+    fn export_reply_is_the_visible_text_of_the_last_assistant_message() {
+        let export = r#"{"info":{},"messages":[
+            {"info":{"role":"assistant"},"parts":[{"type":"text","text":"old"}]},
+            {"info":{"role":"assistant"},"parts":[
+                {"type":"reasoning","text":"thought"},
+                {"type":"text","text":"hidden","synthetic":true},
+                {"type":"text","text":"final "},
+                {"type":"text","text":"answer"}]},
+            {"info":{"role":"user"},"parts":[{"type":"text","text":"later"}]}]}"#;
+        assert_eq!(parse_export(export).unwrap(), "final answer");
+    }
+
+    #[test]
+    fn failed_or_missing_replies_are_errors() {
+        let failed = r#"{"messages":[{"info":{"role":"assistant","error":{"name":"APIError"}},
+            "parts":[{"type":"text","text":"partial"}]}]}"#;
+        assert!(parse_export(failed).is_err());
+        assert!(parse_export(r#"{"messages":[]}"#).is_err());
+        assert!(parse_horon(r#"{"session_id":"s"}"#).is_err());
+        assert!(parse_horon("Error: no provider").is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn omo_session_id_is_taken_from_the_result_line_and_cannot_be_an_option() {
+        let output = |stdout: &str| Output {
+            status: Default::default(),
+            stdout: stdout.into(),
+        };
+        let noisy = "Server listening\n{\"sessionId\":\"ses_1\",\"success\":true}\n";
+        assert_eq!(
+            parse_omo_result(&output(noisy)).unwrap(),
+            ("ses_1".to_owned(), true)
+        );
+        let option = r#"{"sessionId":"--all","success":true}"#;
+        assert!(parse_omo_result(&output(option)).is_err());
+    }
+}

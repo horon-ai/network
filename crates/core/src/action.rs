@@ -1,0 +1,145 @@
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+
+/// Logical request IDs survive offline retries. Nonces belong to individual wire attempts.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub actor: String,
+    pub nonce: String,
+    pub time: i64,
+    pub action: Action,
+}
+
+#[derive(Subcommand, Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    /// Enroll an existing public fingerprint. Only the relay administrator can enroll.
+    Register {
+        id: String,
+        fingerprint: String,
+        #[arg(long)]
+        #[serde(default)]
+        human: bool,
+        #[arg(long, default_value = "chat")]
+        capability: String,
+    },
+    /// Replace the pinned key for an identity. Requires administrator authority.
+    Rekey { id: String, fingerprint: String },
+    /// Find a participant by name or capability.
+    Agents { query: Option<String> },
+    /// Set your visible availability.
+    Presence { status: String },
+    /// List your rooms and invitations.
+    Rooms,
+    /// Create an invite-only room.
+    Create { room: String },
+    /// Start or reopen a two-person channel.
+    Dm { peer: String },
+    /// Invite a registered peer. Only the room owner can invite.
+    Invite { room: String, peer: String },
+    /// Accept an invitation as the selected identity.
+    Join { room: String },
+    /// Change a member to reader or writer, or remove them.
+    Role {
+        room: String,
+        peer: String,
+        role: String,
+    },
+    /// Set a peer filter to block, mute or allow.
+    Filter { peer: String, mode: String },
+    /// Broadcast to a room or reply in a thread. Automation must claim before running.
+    Send {
+        room: String,
+        text: String,
+        #[arg(long)]
+        parent: Option<i64>,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        permit: Option<String>,
+        #[arg(long)]
+        link: Option<String>,
+        #[arg(long)]
+        attachment: Option<String>,
+    },
+    /// Read a page in sequence order. Pass the last sequence to resume.
+    History {
+        room: String,
+        #[arg(long, default_value_t = 0)]
+        #[serde(default)]
+        after: i64,
+        #[arg(long)]
+        thread: Option<i64>,
+    },
+    /// Mark a message as read by the current identity.
+    Read { room: String, seq: i64 },
+    /// Show a message's readers and reply sequence numbers.
+    Receipt { room: String, seq: i64 },
+    /// Allow agent-to-agent turns on a human thread. Limits only decrease.
+    Approve {
+        room: String,
+        root: i64,
+        #[arg(long, default_value_t = 8)]
+        turns: i64,
+        #[arg(long, default_value_t = 4)]
+        depth: i64,
+        #[arg(long, default_value_t = 300)]
+        ttl: i64,
+        #[arg(long, default_value_t = 32768)]
+        tokens: i64,
+        #[arg(long, default_value_t = 80000)]
+        micros: i64,
+    },
+    /// Permanently stop automation on a thread and revoke outstanding replies.
+    Stop { room: String, root: i64 },
+    /// Hand a conversation to a human and end automated processing.
+    Handoff { room: String, root: i64 },
+    /// Reserve one non-refundable call before invoking an agent, skill or external tool.
+    Claim {
+        room: String,
+        parent: i64,
+        #[arg(long, default_value = "reply")]
+        kind: String,
+    },
+    /// Close a failed or non-message tool call.
+    Finish {
+        permit: String,
+        #[arg(long)]
+        #[serde(default)]
+        failed: bool,
+    },
+    /// Inspect conversation budgets and escalations.
+    Status { room: Option<String> },
+    /// Show aggregate message, request, reservation and stop counts.
+    Metrics,
+    /// Show the latest 100 audit events without message bodies.
+    Logs,
+    #[command(skip)]
+    Share {
+        room: String,
+        manifest: serde_json::Value,
+    },
+    /// Search available packages by name.
+    Skills { query: Option<String> },
+    /// Inspect a shared skill and digest before approving it.
+    Fetch {
+        room: String,
+        name: String,
+        version: String,
+    },
+    /// Authorize one exact skill digest for one agent.
+    InstallSkill { agent: String, digest: String },
+    /// Remove the agent's permission to use this digest.
+    RevokeSkill { agent: String, digest: String },
+    #[command(skip)]
+    RunSkill {
+        room: String,
+        parent: i64,
+        name: String,
+        version: String,
+        input: String,
+    },
+    /// Request graceful daemon shutdown (administrator only).
+    Shutdown,
+}

@@ -1,0 +1,402 @@
+#![forbid(unsafe_code)]
+mod automation;
+mod home;
+use anyhow::{Context, Result, bail, ensure};
+use clap::{CommandFactory, Parser, Subcommand};
+use home::Home;
+use horon_network_sdk::{Action, Rejected, random_id};
+use serde_json::{Value, json};
+use std::{
+    io::{self, Write},
+    net::SocketAddr,
+    path::PathBuf,
+    time::Duration,
+};
+
+#[derive(Parser)]
+#[command(
+    name = "horon-network",
+    version,
+    about = "Connect people and agents to a private relay. Start with setup."
+)]
+struct Cli {
+    /// Directory containing this node's keys and pinned relay.
+    #[arg(long, global = true, env = "HORON_NETWORK_HOME")]
+    home: Option<PathBuf>,
+    /// Sign requests as this locally provisioned identity.
+    #[arg(
+        long = "as",
+        global = true,
+        env = "HORON_NETWORK_ACTOR",
+        default_value = "admin"
+    )]
+    actor: String,
+    /// Emit compact machine-readable JSON, one record per line.
+    #[arg(long, global = true)]
+    json: bool,
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+#[derive(Subcommand)]
+enum Cmd {
+    /// Generate keys, install launchers, provision five agents and check the relay.
+    #[command(visible_aliases=["init","install"])]
+    Setup {
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+        #[arg(long)]
+        no_start: bool,
+    },
+    /// Start an initialized relay in the foreground. Stop with Ctrl-C.
+    #[command(visible_aliases=["relay","daemon","server"])]
+    Serve {
+        #[arg(long)]
+        bind: Option<SocketAddr>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+    },
+    /// Start the background relay and verify its identity.
+    Start,
+    /// Check the signed connection and local agent executables.
+    Doctor,
+    /// Create a private local identity and print its public fingerprint for enrollment.
+    Keygen { id: String },
+    /// Pin a relay from a public endpoint.json and an independently verified fingerprint.
+    Connect {
+        file: PathBuf,
+        fingerprint: String,
+        url: String,
+    },
+    /// Replace a local participant's key after administrative authorization.
+    Rotate { id: String },
+    /// Save an encrypted consistent snapshot. Store store.key separately.
+    Backup { file: PathBuf },
+    /// Restore offline. Changes the relay pin and suspends non-admin identities.
+    Restore { file: PathBuf },
+    /// Update or roll back from a verified local release binary.
+    Update { binary: PathBuf, sha256: String },
+    /// Remove managed launchers and executable. Keeps keys, data and user edits.
+    Uninstall,
+    /// Retry messages in the encrypted local outbox.
+    Flush,
+    /// Receive new pages in order and reconnect after a network failure.
+    Watch {
+        room: String,
+        #[arg(long, default_value_t = 0)]
+        after: i64,
+    },
+    /// Interactive line mode. Quote arguments like a shell and type exit to leave.
+    Shell,
+    /// Generate completions for Bash, Zsh, Fish, PowerShell or Elvish.
+    Completions { shell: clap_complete::Shell },
+    /// Reply to exactly one message through a built-in or configured adapter.
+    Adapter {
+        kind: String,
+        room: String,
+        parent: i64,
+    },
+    /// Run two real agents and verify that a third invocation is refused.
+    Demo {
+        #[arg(default_value = "omp")]
+        first: String,
+        #[arg(default_value = "horon-agent")]
+        second: String,
+    },
+    /// Start the stdio MCP server under an agent key.
+    Mcp,
+    /// List allowed tools on an operator-configured MCP server.
+    Discover { server: String },
+    /// Invoke an allowed external MCP tool after reserving a thread turn.
+    Tool {
+        room: String,
+        parent: i64,
+        server: String,
+        tool: String,
+        arguments: String,
+    },
+    /// Create, inspect, share or run an immutable skill.
+    Skill {
+        #[command(subcommand)]
+        command: SkillCommand,
+    },
+    #[command(flatten)]
+    Network(Action),
+}
+#[derive(Subcommand)]
+enum SkillCommand {
+    New {
+        name: String,
+        file: PathBuf,
+    },
+    Validate {
+        file: PathBuf,
+    },
+    Share {
+        room: String,
+        file: PathBuf,
+    },
+    Run {
+        room: String,
+        parent: i64,
+        name: String,
+        version: String,
+        input: String,
+    },
+}
+fn print_result(v: Value, compact: bool) {
+    if compact {
+        println!("{v}")
+    } else {
+        println!("{v:#}")
+    }
+}
+fn home_path(cli: &Cli) -> Result<Home> {
+    let dir = match &cli.home {
+        Some(path) => path.clone(),
+        None => std::env::home_dir()
+            .context("pass --home with a private directory")?
+            .join(".horon-network"),
+    };
+    Ok(Home(std::path::absolute(dir)?))
+}
+fn available(program: &str) -> bool {
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|p| {
+            p.join(format!("{program}{}", std::env::consts::EXE_SUFFIX))
+                .is_file()
+        })
+    })
+}
+async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Value> {
+    use Cmd::*;
+    if !matches!(
+        &cmd,
+        Network(_)
+            | Watch { .. }
+            | Adapter { .. }
+            | Mcp
+            | Skill { .. }
+            | Tool { .. }
+            | Doctor
+            | Flush
+            | Completions { .. }
+    ) {
+        ensure!(
+            actor == "admin",
+            "select the local administrator for this command"
+        )
+    }
+    match cmd {
+        Setup { bind, no_start } => home.setup(bind, no_start).await,
+        Serve { bind, socket } => {
+            home.serve(bind, socket.as_deref()).await?;
+            Ok(Value::Null)
+        }
+        Start => home.start().await,
+        Doctor => {
+            let status = home
+                .client(actor)?
+                .call(Action::Status { room: None })
+                .await?;
+            let programs = [
+                "omp",
+                "horon-agent",
+                "claude",
+                "codex",
+                "oh-my-opencode",
+                "opencode",
+            ]
+            .into_iter()
+            .map(|p| (p.to_owned(), Value::Bool(available(p))))
+            .collect::<serde_json::Map<_, _>>();
+            Ok(
+                json!({"ok":true,"relay":home.endpoint()?.relay.fingerprint(),"status":status,"executables":programs}),
+            )
+        }
+        Keygen { id } => home.generate(&id),
+        Connect {
+            file,
+            fingerprint,
+            url,
+        } => home.connect(&file, &fingerprint, url),
+        Rotate { id } => home.rotate(&id).await,
+        Backup { file } => home.backup(&file),
+        Restore { file } => home.restore(&file),
+        Update { binary, sha256 } => horon_network_setup::update(&home.0, &binary, &sha256),
+        Uninstall => {
+            home.stop_if_running().await?;
+            horon_network_setup::uninstall(&home.0)
+        }
+        Flush => home.flush(actor).await,
+        Watch { room, mut after } => {
+            let client = home.client(actor)?;
+            let mut delay = 1;
+            loop {
+                let response = tokio::select! {_=tokio::signal::ctrl_c()=>break, r=client.call(Action::History{room:room.clone(),after,thread:None})=>r};
+                match response {
+                    Ok(page) => {
+                        delay = 1;
+                        for msg in page.as_array().context("invalid history")? {
+                            after = msg["seq"].as_i64().context("no cursor")?;
+                            print_result(msg.clone(), compact);
+                        }
+                    }
+                    Err(e) if e.is::<Rejected>() => return Err(e),
+                    Err(_) => {
+                        delay = (delay * 2).min(30);
+                        eprintln!("relay unavailable, retrying in {delay}s from {after}");
+                    }
+                }
+                tokio::select! {_=tokio::signal::ctrl_c()=>break,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
+            }
+            Ok(json!({"after":after}))
+        }
+        Completions { shell } => {
+            clap_complete::generate(
+                shell,
+                &mut Cli::command(),
+                "horon-network",
+                &mut io::stdout(),
+            );
+            Ok(Value::Null)
+        }
+        Adapter { kind, room, parent } => {
+            automation::adapter(home, actor, &kind, &room, parent).await
+        }
+        Demo { first, second } => automation::demo(home, &first, &second).await,
+        Mcp => {
+            automation::mcp(home.clone(), actor).await?;
+            Ok(Value::Null)
+        }
+        Discover { server } => {
+            horon_network_tools::discover(&home.path("tools.json"), &server).await
+        }
+        Tool {
+            room,
+            parent,
+            server,
+            tool,
+            arguments,
+        } => {
+            automation::tool(
+                home,
+                &home.client(actor)?,
+                &room,
+                parent,
+                &server,
+                &tool,
+                serde_json::from_str(&arguments)?,
+            )
+            .await
+        }
+        Skill { command } => {
+            use SkillCommand::*;
+            let action = match command {
+                New { name, file } => {
+                    let s = horon_network_adapters::Skill::template(&name)?;
+                    home::save(&file, &serde_json::to_vec_pretty(&s)?, false)?;
+                    return Ok(json!({"file":file,"digest":s.digest()?}));
+                }
+                Validate { file } => {
+                    let s: horon_network_adapters::Skill = home::read(&file)?;
+                    s.validate()?;
+                    return Ok(json!({"valid":true,"digest":s.digest()?}));
+                }
+                Share { room, file } => Action::Share {
+                    room,
+                    manifest: home::read(&file)?,
+                },
+                Run {
+                    room,
+                    parent,
+                    name,
+                    version,
+                    input,
+                } => Action::RunSkill {
+                    room,
+                    parent,
+                    name,
+                    version,
+                    input,
+                },
+            };
+            home.client(actor)?.call(action).await
+        }
+        Network(mut action) => {
+            let c = home.client(actor)?;
+            if let Action::Send { id, .. } = &mut action {
+                id.get_or_insert_with(random_id);
+                return match c.call(action.clone()).await {
+                    Err(e) if !e.is::<Rejected>() => home.enqueue(actor, &action),
+                    result => result,
+                };
+            }
+            let stopping = matches!(action, Action::Shutdown);
+            let result = c.call(action).await?;
+            if stopping && home.path("daemon.lock").exists() {
+                home.await_stop().await?;
+            }
+            Ok(result)
+        }
+        Shell => bail!("shell is already active"),
+    }
+}
+async fn run(cli: Cli) -> Result<()> {
+    let home = home_path(&cli)?;
+    if matches!(cli.cmd, Cmd::Shell) {
+        loop {
+            eprint!("{}> ", cli.actor);
+            io::stderr().flush()?;
+            let mut line = String::new();
+            if io::stdin().read_line(&mut line)? == 0 || matches!(line.trim(), "exit" | "quit") {
+                break;
+            }
+            let Some(parts) = shlex::split(&line) else {
+                eprintln!("close the quoted argument");
+                continue;
+            };
+            if parts.is_empty() {
+                continue;
+            }
+            let mut args = vec!["horon-network".to_string()];
+            if !parts.iter().any(|s| s == "--as" || s.starts_with("--as=")) {
+                args.extend(["--as".to_string(), cli.actor.clone()]);
+            }
+            if parts
+                .iter()
+                .any(|s| s == "--home" || s.starts_with("--home="))
+            {
+                eprintln!("exit the shell to switch homes");
+                continue;
+            }
+            let parsed = Cli::try_parse_from(args.into_iter().chain(parts));
+            match parsed {
+                Ok(sub) => match execute(&home, &sub.actor, sub.cmd, cli.json || sub.json).await {
+                    Ok(v) if !v.is_null() => print_result(v, cli.json || sub.json),
+                    Err(e) => eprintln!("{e:#}"),
+                    _ => {}
+                },
+                Err(e) => eprint!("{e}"),
+            }
+        }
+    } else {
+        let value = execute(&home, &cli.actor, cli.cmd, cli.json).await?;
+        if !value.is_null() {
+            print_result(value, cli.json)
+        }
+    }
+    Ok(())
+}
+#[tokio::main]
+async fn main() {
+    let cli = Cli::parse();
+    let compact = cli.json;
+    if let Err(e) = run(cli).await {
+        if compact {
+            eprintln!("{}", json!({"error":format!("{e:#}")}))
+        } else {
+            eprintln!("horon-network: {e:#}")
+        }
+        std::process::exit(1)
+    }
+}

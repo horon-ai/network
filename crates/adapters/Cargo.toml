@@ -1,0 +1,23 @@
+[package]
+name = "horon-network-adapters"
+description = "Bounded subprocess adapters for coding agents and NDJSON plugins, plus declarative skills"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+hex = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["full"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["process"] }
+
+[[example]]
+name = "plugin-fixture"
+path = "tests/fixtures/plugin.rs"

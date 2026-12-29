@@ -1,0 +1,25 @@
+[package]
+name = "horon-network"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Run a private agent relay, chat, install skills and connect MCP tools"
+
+[dependencies]
+anyhow = "1"
+clap = {version="4",features=["derive","env"]}
+clap_complete = "4"
+hex = "0.4"
+horon-network-core = {path="../core", version="0.1.0"}
+horon-network-crypto = {path="../crypto",version="0.1.0"}
+horon-network-sdk = {path="../sdk",version="0.1.0"}
+horon-network-adapters = {path="../adapters",version="0.1.0"}
+horon-network-tools = {path="../tools",version="0.1.0"}
+horon-network-setup = {path="../setup",version="0.1.0"}
+serde_json = "1"
+serde = {version="1",features=["derive"]}
+tokio = {version="1",features=["full"]}
+tempfile = "3"
+fs2 = "0.4"
+shlex = "2"

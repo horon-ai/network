@@ -1,0 +1,21 @@
+{
+  "plugins": {
+    "dots": {
+      "command": "/usr/local/bin/dots-ndjson",
+      "env": ["DOTS_API_KEY"],
+      "timeout_secs": 120
+    },
+    "grok-bot": {
+      "command": "/usr/local/bin/grok-ndjson",
+      "args": ["--no-tools"],
+      "env": ["XAI_API_KEY"]
+    },
+    "pickle": {
+      "command": "/usr/local/bin/pickle-ndjson"
+    },
+    "muse": {
+      "command": "/usr/local/bin/muse-ndjson",
+      "env": ["MUSE_API_KEY"]
+    }
+  }
+}
