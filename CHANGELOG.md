@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+- A local English and Korean browser screen for creating rooms, sending messages and inviting assistants with `horon-network gui`.
+
 ## [0.1.0] - 2026-12-30
 
 First release.

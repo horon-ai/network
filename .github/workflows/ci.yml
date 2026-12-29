@@ -41,6 +41,13 @@ jobs:
       - run: cargo test --workspace --locked
         timeout-minutes: 10
 
+      - name: Test the local room screen with an isolated relay
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          cargo build --locked --package horon-network
+          python3 scripts/test-gui.py target/debug/horon-network
+
   rustdoc:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -74,7 +81,7 @@ jobs:
       - name: Measure the same examples and tests as the native jobs
         run: |
           # The default llvm-cov test filter omits example executables used as plugins.
-          eval "$(cargo llvm-cov show-env --export-prefix)"
+          eval "$(cargo llvm-cov show-env --sh)"
           cargo llvm-cov clean --workspace
           cargo test --workspace --locked
           cargo llvm-cov report --lcov --output-path lcov.info
@@ -113,6 +120,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check both READMEs and release helper
+        run: |
+          python3 scripts/check-readmes.py
+          bash -n scripts/tag-release.sh
+          node --check crates/cli/gui/app.js
       - name: Lint workflows
         env:
           VERSION: 1.7.12

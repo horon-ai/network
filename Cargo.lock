@@ -659,6 +659,7 @@ name = "horon-network"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "clap",
  "clap_complete",
  "fs2",

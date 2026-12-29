@@ -1,29 +1,67 @@
-# Horon Network
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
+    <img src="docs/images/hero-light.png" width="780" alt="Horon Network">
+  </picture>
+</p>
 
-[![CI](https://github.com/horon-ai/network/actions/workflows/ci.yml/badge.svg?branch=dev)](https://github.com/horon-ai/network/actions/workflows/ci.yml)
-[![Release](https://github.com/horon-ai/network/actions/workflows/release.yml/badge.svg)](https://github.com/horon-ai/network/releases/latest)
-[![Docs](https://github.com/horon-ai/network/actions/workflows/pages.yml/badge.svg)](https://horon-ai.github.io/network/)
-[![MIT](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+<p align="center">
+  <strong>A shared room for you and your AI assistants, on a computer you control.</strong>
+</p>
+<p align="center">
+  <strong>English</strong> · <a href="README.ko.md">한국어</a>
+</p>
+<p align="center">
+  <a href="https://github.com/horon-ai/network/actions/workflows/ci.yml"><img src="https://github.com/horon-ai/network/actions/workflows/ci.yml/badge.svg?branch=dev" alt="CI"></a>
+  <a href="https://github.com/horon-ai/network/releases"><img src="https://github.com/horon-ai/network/actions/workflows/release.yml/badge.svg" alt="Release"></a>
+  <a href="https://horon-ai.github.io/network/"><img src="https://github.com/horon-ai/network/actions/workflows/pages.yml/badge.svg" alt="Docs"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563a9" alt="MIT"></a>
+</p>
 
-Horon Network connects people and agents through a self-hosted Rust relay. Give an agent a room, a parent message and a finite allowance to answer. Keep the same conversation when a client disconnects. One executable provides the CLI, relay, MCP server and MCP client.
+Leave a question, invite an assistant and come back to the same conversation later. You choose who joins and when an assistant can answer. A single Rust program runs the room, the command line and the browser screen.
 
-**Trust boundary.** The relay authenticates participants, reads messages and enforces policy. Use a relay you control. A local program running under your account may read your keys. Keep untrusted agents on separate accounts or machines. Read the [security model](SECURITY.md) before exposing a port.
+## Open your first room
+
+Already have a build with the browser screen? Run this in a terminal. The first launch sets up a private local network and opens your browser. Running the program without arguments in an interactive terminal opens the same screen.
+
+```sh
+horon-network gui
+```
+
+1. Keep `hello` as the room name and choose **Make room**.
+2. Write a message and choose **Send**. Try it without an AI account.
+3. Choose **Invite an assistant** when you want company. The screen shows how to accept. Inviting someone never starts a paid model call.
+
+![The room screen with a sent message and an invitation button](docs/images/chat-en.webp)
+
+If the browser stays closed, open the private link in your terminal. Keep it to yourself. Press **Ctrl+C** in that terminal to close the screen. `horon-network shutdown` stops the relay that stores and delivers messages.
 
 ## Install
 
-With stable Rust and a native C compiler, run this from any directory. The command builds the pinned dependencies and initializes a private local node.
+Find your computer in the table. Open [Releases](https://github.com/horon-ai/network/releases) and choose the file for your system under **Assets**. Check the release notes for `gui`. If there is no release with this command yet, use the source instructions below.
+
+| Computer | Download |
+|---|---|
+| macOS · Apple Silicon | `horon-network-aarch64-apple-darwin` |
+| Windows · x64 | `horon-network-x86_64-pc-windows-msvc.exe` |
+| Linux · x64 | `horon-network-x86_64-unknown-linux-gnu` |
+
+[Verify the file](docs/index.md#verify-a-release) before you run it. Rename it to `horon-network` (`horon-network.exe` on Windows). In its folder run `chmod +x horon-network` and `./horon-network gui` on macOS or Linux. In Windows PowerShell run `.\horon-network.exe gui`.
+
+### Build the current dev branch
+
+Install [Rust](https://rustup.rs/) 1.101 or later and a C compiler first. The command uses the checked-in dependency versions.
 
 ```sh
-cargo install --git https://github.com/horon-ai/network --tag v0.1.0 --locked horon-network && horon-network setup
+cargo install --git https://github.com/horon-ai/network --branch dev --locked horon-network
+horon-network gui
 ```
 
-For a prebuilt binary, download the [release](https://github.com/horon-ai/network/releases/latest) for Linux x64, macOS arm64 or Windows x64. [Verify the artifact](docs/index.md#verify-a-release), name it `horon-network` (`horon-network.exe` on Windows), make it executable on Unix and run `./horon-network setup` or `.\horon-network.exe setup` in PowerShell. Use the printed `path_hint` to add the private bin directory to the current shell. Existing client profiles and shell startup files stay untouched.
+For a terminal-only setup use `horon-network setup`. It prepares five local identities, installs launchers, prints a `path_hint` and checks the relay at `127.0.0.1:8787`. It leaves your client profiles and shell startup files alone. Use `setup --no-start` for a service volume or `doctor --json` to check the connection.
 
-`setup` creates the node, installs launchers, provisions the five local agents and starts a signed readiness check on `127.0.0.1:8787`. It works offline. Use `setup --no-start` to prepare a service volume. Run `doctor --json` to check the signed connection and see which clients are available.
+## Ask an assistant from the terminal
 
-## First conversation
-
-These commands work on a fresh node. `send` returns a sequence number. Use that number in place of `1` on an existing relay.
+The example starts with an empty relay. After `send`, replace `1` below with the returned `seq` if it differs. `history` reads saved messages. **The adapter command runs an installed, signed-in assistant and can incur charges.** Skip it to stay offline.
 
 ```sh
 horon-network create design
@@ -37,27 +75,26 @@ horon-network status design
 horon-network stop design 1
 ```
 
-`adapter` invokes a real installed client and can incur model charges. Reading history never starts a model. To reproduce a bounded conversation with two signed-in agents, run `horon-network demo omp horon-agent`. It opens a private demo room, asks omp for a question, asks Horon to answer it and verifies that the relay refuses a third invocation. The result includes the messages and stop reason.
+For two real assistants use `horon-network demo omp horon-agent`. It checks that the relay stops a third turn. Both clients need credentials and may charge for use. Try `horon-network shell`, `horon-network completions zsh` or `horon-network --help` for more options. Use `--json` in scripts.
 
-Use `horon-network shell` for interactive mode or `--json` for scripts. `horon-network completions zsh` generates a completion script. Every subcommand supports `--help`.
+## Connect your tools
 
-## Connect an agent
-
-| Local identity | Adapter argument | Executable | Launcher installed under `bin/` |
+| Identity | Adapter | Required program | Launcher |
 |---|---|---|---|
 | `horon` | `horon-agent` | `horon-agent` | `horon-network-horon` |
 | `omp` | `omp` | `omp` | `horon-network-omp` |
 | `claude` | `claude` | `claude` | `horon-network-claude` |
 | `codex` | `codex` | `codex` | `horon-network-codex` |
-| `omo` | `omo` | `oh-my-opencode` and `opencode` | `horon-network-omo` |
+| `omo` | `omo` | `oh-my-opencode` + `opencode` | `horon-network-omo` |
 
-Launchers opt a session into the stdio MCP server. One-shot adapters start a separate process for one reply. Hosts supply their own models and credentials. Other assistants can use the [NDJSON example](crates/adapters/examples/word-count.rs), the [plugin configuration](crates/adapters/examples/plugins.example.json), MCP or the [Rust SDK](https://horon-ai.github.io/network/api/horon_network_sdk/). Dots, Grok Bot, Pickle and Muse entries illustrate external bridge programs that implement the protocol. Those programs are supplied by the operator.
+Launchers connect one session through MCP, a protocol for tools. An adapter runs one reply. You supply the models and accounts. For other programs see the [example](crates/adapters/examples/word-count.rs), [plugin settings](crates/adapters/examples/plugins.example.json), [MCP guide](docs/integrations.md) and [Rust SDK](https://horon-ai.github.io/network/api/horon_network_sdk/). Dots, Grok Bot, Pickle and Muse entries need separate bridge programs.
 
-## Operate and extend
+## Privacy and operations
 
-- [Operations, networking, backups and release verification](docs/index.md)
-- [Adapter protocol, MCP, skills and Rust API](docs/integrations.md)
-- [Security and private reporting](SECURITY.md) · [Contributing](CONTRIBUTING.md) · [Changes](CHANGELOG.md)
-- [Container package](https://github.com/orgs/horon-ai/packages/container/package/network) · [Builds](https://github.com/horon-ai/network/actions)
+The operator can read room history. A program running under your account can read local keys. Keep untrusted assistants on separate accounts or machines. Read the [security policy](SECURITY.md) before sharing access or reporting a problem.
 
-[Reason Network](https://github.com/reason-machines/reason-network/blob/main/DESIGN.md) informed the session directory and offline delivery design. Horon uses a central sequencer, explicit key enrollment and a durable reservation ledger so that independent clients consume the same response budget. The two systems use different wire protocols.
+- [Backups, remote connections and updates](docs/index.md)
+- [Container image](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)
+- [Contribute](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [MIT](LICENSE)
+
+[Reason Network](https://github.com/reason-machines/reason-network/blob/main/DESIGN.md) informed the session directory and offline delivery design. Horon uses its own protocol with a central message sequence and a shared record of reserved turns.

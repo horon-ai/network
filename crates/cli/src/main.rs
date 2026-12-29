@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 mod automation;
+mod gui;
 mod home;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
@@ -39,6 +40,12 @@ struct Cli {
 }
 #[derive(Subcommand)]
 enum Cmd {
+    /// Open the local room and message screen. Sets up a new node on first use.
+    Gui {
+        /// Print the private link without opening the system browser.
+        #[arg(long)]
+        no_open: bool,
+    },
     /// Generate keys, install launchers, provision five agents and check the relay.
     #[command(visible_aliases=["init","install"])]
     Setup {
@@ -187,6 +194,7 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
         )
     }
     match cmd {
+        Gui { no_open } => gui::serve(home, no_open).await,
         Setup { bind, no_start } => home.setup(bind, no_start).await,
         Serve { bind, socket } => {
             home.serve(bind, socket.as_deref()).await?;
@@ -389,7 +397,17 @@ async fn run(cli: Cli) -> Result<()> {
 }
 #[tokio::main]
 async fn main() {
-    let cli = Cli::parse();
+    // Opening a downloaded executable from a terminal should lead to the
+    // first room. Preserve clap's help/error contract for pipes and scripts.
+    use std::io::IsTerminal;
+    let cli = if std::env::args_os().len() == 1
+        && io::stdin().is_terminal()
+        && io::stdout().is_terminal()
+    {
+        Cli::parse_from(["horon-network", "gui"])
+    } else {
+        Cli::parse()
+    };
     let compact = cli.json;
     if let Err(e) = run(cli).await {
         if compact {

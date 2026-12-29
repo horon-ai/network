@@ -24,3 +24,9 @@ Treat room content, skill descriptions, filenames and MCP results as untrusted d
 ## Operator checklist
 
 Use `logs` for metadata-only audit events, `metrics` for counters and `status ROOM` for escalation reasons. Monitor free disk space. History and audit records grow with use. Backups need memory for the snapshot. Keep the relay private or use an authenticated reverse proxy with connection, request and body limits. The application bounds frame size and concurrent verification. It cannot absorb a network flood. Use a single active writer per database. After a restore, verify the new relay fingerprint and explicitly reauthorize peers.
+
+## Local browser session
+
+`horon-network gui` uses the local administrator on a loopback relay. It starts a separate HTTP listener on a random loopback port. The link in the terminal grants access to rooms as that administrator for up to eight hours. Protect the terminal, browser session, clipboard and process list. Do not share the link, forward the port or expose this listener through a proxy. Closing a tab does not stop the listener. Press Ctrl+C in the original terminal to revoke access, then use `horon-network shutdown` to stop the relay if desired.
+
+The browser sends a session header and a matching origin. The signing key stays in the CLI. The screen can list and create rooms, invite built-in identities, read history and send messages. It cannot start a model, launch tools, enroll keys, export backups or call arbitrary relay operations. The relay still rejects browser origins on its own endpoints.

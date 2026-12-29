@@ -1,0 +1,16 @@
+name: Suggest a change
+description: Describe something you want to do. English and Korean are welcome.
+body:
+  - type: textarea
+    id: goal
+    attributes:
+      label: What are you trying to do?
+      description: Tell us where you get stuck without including private room data.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What would make this easier?
+    validations:
+      required: true

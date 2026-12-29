@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security issue privately
+    url: https://github.com/horon-ai/network/security/advisories/new
+    about: Never post private links, keys or room messages in a public issue.
+  - name: Setup and operations guide
+    url: https://horon-ai.github.io/network/
+    about: Check downloads, connect a client, back up or restore a node.

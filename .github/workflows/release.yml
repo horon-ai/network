@@ -21,6 +21,9 @@ env:
 
 jobs:
   metadata:
+    permissions:
+      contents: read
+      actions: read
     name: Check version and changelog
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -34,6 +37,8 @@ jobs:
         with:
           toolchain: stable
       - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           metadata=$(cargo metadata --format-version 1 --no-deps --locked)
@@ -43,6 +48,14 @@ jobs:
           if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != "v$version" ]]; then
             echo "::error::tag $GITHUB_REF_NAME does not match package version $version"
             exit 1
+          fi
+          if [[ $GITHUB_EVENT_NAME == push ]]; then
+            # A version string alone cannot identify a reviewed build.
+            for job in ci.yml:push release.yml:workflow_dispatch; do
+              result=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow "${job%:*}" --branch dev \
+                --commit "$GITHUB_SHA" --event "${job#*:}" --limit 1 --json conclusion --jq '.[0].conclusion')
+              [[ $result == success ]] || { echo "::error::Missing successful $job at $GITHUB_SHA"; exit 1; }
+            done
           fi
           # The release notes are the CHANGELOG.md section for this version.
           awk -v heading="## [$version]" '
@@ -297,7 +310,7 @@ jobs:
             [[ $draft == true ]] || { echo "::error::$GITHUB_REF_NAME is already published"; exit 1; }
             gh release upload "$GITHUB_REF_NAME" dist/* --clobber
           else
-            flags=(--draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md)
+            flags=(--draft --verify-tag --title "Horon Network $GITHUB_REF_NAME" --notes-file release-notes.md)
             [[ $VERSION == *-* ]] && flags+=(--prerelease)
             gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}"
           fi
