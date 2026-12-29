@@ -16,6 +16,7 @@ const copy = {
     empty: 'Your room is ready. Write your first message below.',
     say: 'Write a message',
     send: 'Send',
+    shortcut: 'Ctrl/Cmd+Enter to send',
     more: 'Show more messages',
     refresh: 'Refresh',
     invite: 'Invite an assistant',
@@ -24,6 +25,8 @@ const copy = {
     cost: 'An invitation does not run an AI or cost money. The assistant must join before it can read the room.',
     confirmRoom: 'Choose who can join “%s” and read its messages.',
     invited: 'Invitation sent. To join from that assistant’s account, run',
+    copy: 'Copy command',
+    copied: 'Command copied to clipboard.',
     help: 'Who can see my messages?',
     guide:
       'People and assistants who join this room can see its history. The person running this network can also read it. Keep passwords and private links out of chat.',
@@ -40,6 +43,9 @@ const copy = {
     you: 'You',
     history: 'Messages',
     assistant: 'Assistant',
+    replyTo: 'Reply to #%s',
+    linkLabel: 'Link:',
+    attachmentLabel: 'File:',
   },
   ko: {
     title: '어떤 이야기를 나눌까요?',
@@ -57,6 +63,7 @@ const copy = {
     empty: '방이 열렸어요. 아래에 첫 글을 남겨 보세요.',
     say: '여기에 글을 써 주세요',
     send: '보내기',
+    shortcut: 'Ctrl/Cmd+Enter로 바로 보내기',
     more: '다음 글 보기',
     refresh: '새 글 보기',
     invite: '도우미 초대',
@@ -65,6 +72,8 @@ const copy = {
     cost: '초대만 해도 돈이 들까요? 아니요. 도우미는 초대를 받고 방에 들어와야 글을 읽을 수 있어요.',
     confirmRoom: '‘%s’ 방의 글을 함께 볼 도우미를 골라 주세요.',
     invited: '초대를 보냈어요. 도우미가 방에 들어오려면 다음 명령을 실행해 주세요.',
+    copy: '명령 복사',
+    copied: '명령을 클립보드에 복사했어요.',
     help: '내 글은 누가 볼 수 있나요?',
     guide:
       '방에 들어온 사람과 도우미가 이전 글도 읽을 수 있어요. 네트워크를 관리하는 사람도 볼 수 있어요. 비밀번호나 나만 보는 링크는 쓰지 마세요.',
@@ -81,17 +90,28 @@ const copy = {
     you: '나',
     history: '대화 내용',
     assistant: '도우미',
+    replyTo: '#%s 답글',
+    linkLabel: '링크:',
+    attachmentLabel: '파일:',
   },
 };
 const $ = (id) => document.getElementById(id);
 const dialog = document.querySelector('dialog');
+const encoder = new TextEncoder();
 const key = 'horon-session';
+const langKey = 'horon-lang';
 if (location.hash.length > 1) {
   sessionStorage.setItem(key, location.hash.slice(1));
   history.replaceState(null, '', '/');
 }
 const token = sessionStorage.getItem(key);
-let lang = navigator.language.startsWith('ko') ? 'ko' : 'en';
+let savedLang = null;
+try {
+  savedLang = localStorage.getItem(langKey);
+} catch {
+  savedLang = null;
+}
+let lang = savedLang === 'ko' || savedLang === 'en' ? savedLang : navigator.language.startsWith('ko') ? 'ko' : 'en';
 let rooms = [],
   room = '',
   items = [],
@@ -99,16 +119,30 @@ let rooms = [],
   busy = false,
   connection = 'wait',
   notice = '',
-  join = '';
+  join = '',
+  forceScrollBottom = true;
 const drafts = new Map();
 const t = (name) => copy[lang][name];
+function updateByteCount() {
+  const bytes = encoder.encode($('message').value).length;
+  $('byte-count').textContent = bytes ? `${bytes} / 8192 B` : '';
+  $('byte-count').classList.toggle('over', bytes > 8192);
+}
 function show(message = '') {
   notice = message;
+  const isInfo = message === 'invited' || message === 'copied';
   $('notice').hidden = !notice;
-  $('notice').textContent = message ? t(message) + (message === 'invited' ? ` ${join}` : '') : '';
+  $('notice').setAttribute('role', isInfo ? 'status' : 'alert');
+  $('notice').classList.toggle('ok', isInfo);
+  $('notice-text').textContent = message ? t(message) + (message === 'invited' ? ` ${join}` : '') : '';
+  $('copy-invite').hidden = message !== 'invited' || !join;
   $('retry').hidden = connection !== 'offline';
 }
 function render() {
+  const box = $('messages');
+  const nearBottom = forceScrollBottom || box.scrollHeight - box.scrollTop - box.clientHeight < 48;
+  const prevTop = box.scrollTop;
+
   document.documentElement.lang = lang;
   $('language').lang = lang === 'en' ? 'ko' : 'en';
   $('language').textContent = lang === 'en' ? '한국어' : 'English';
@@ -119,16 +153,16 @@ function render() {
   $('connection').textContent = t(busy ? 'wait' : connection);
   $('connection').classList.toggle('ready', !busy && connection === 'ready');
   $('room').ariaLabel = t('rooms');
-  $('messages').ariaLabel = t('history');
+  box.ariaLabel = t('history');
   $('peer').ariaLabel = t('assistant');
   $('confirm').textContent = t('confirmRoom').replace('%s', room);
   $('message').placeholder = $('message').ariaLabel = t('say');
-  $('messages').replaceChildren();
+  box.replaceChildren();
   if (!items.length) {
     const p = document.createElement('p');
     p.className = 'empty';
     p.textContent = t('empty');
-    $('messages').append(p);
+    box.append(p);
   }
   for (const entry of items) {
     const article = document.createElement('article');
@@ -137,9 +171,36 @@ function render() {
     const body = document.createElement('p');
     body.textContent = entry.untrusted.text;
     article.append(header, body);
-    $('messages').append(article);
+    const hasMeta = entry.parent || entry.untrusted.link || entry.untrusted.attachment;
+    if (hasMeta) {
+      const meta = document.createElement('div');
+      meta.className = 'meta';
+      if (entry.parent) {
+        const chip = document.createElement('span');
+        chip.className = 'meta-tag';
+        chip.textContent = t('replyTo').replace('%s', String(entry.parent));
+        meta.append(chip);
+      }
+      if (entry.untrusted.attachment) {
+        const chip = document.createElement('span');
+        chip.className = 'meta-tag';
+        chip.textContent = `${t('attachmentLabel')} ${entry.untrusted.attachment}`;
+        meta.append(chip);
+      }
+      if (entry.untrusted.link) {
+        const chip = document.createElement('code');
+        chip.className = 'meta-tag';
+        chip.textContent = `${t('linkLabel')} ${entry.untrusted.link}`;
+        meta.append(chip);
+      }
+      article.append(meta);
+    }
+    box.append(article);
   }
   show(notice);
+  updateByteCount();
+  box.scrollTop = nearBottom ? box.scrollHeight : prevTop;
+  forceScrollBottom = false;
 }
 async function call(op, args = {}) {
   if (!token) throw Error('expired');
@@ -178,7 +239,6 @@ async function run(work) {
       node.disabled = false;
     });
     render();
-    $('messages').scrollTop = $('messages').scrollHeight;
   }
 }
 async function readMessages() {
@@ -192,7 +252,9 @@ async function selectRoom(name) {
   $('room').value = name;
   items = [];
   pending = undefined;
+  forceScrollBottom = true;
   $('message').value = drafts.get(room) || '';
+  updateByteCount();
   $('new-room').hidden = true;
   $('chat').hidden = false;
   const selected = rooms.find((r) => r.room === name);
@@ -216,6 +278,11 @@ async function load(selected) {
 }
 $('language').onclick = () => {
   lang = lang === 'ko' ? 'en' : 'ko';
+  try {
+    localStorage.setItem(langKey, lang);
+  } catch {
+    // Ignore storage restrictions.
+  }
   render();
 };
 $('retry').onclick = () => run(() => load(room));
@@ -225,6 +292,22 @@ $('back').onclick = () => {
   $('chat').hidden = false;
   $('new-room').hidden = true;
   show();
+};
+$('message').oninput = updateByteCount;
+$('message').onkeydown = (event) => {
+  if ((event.ctrlKey || event.metaKey) && event.key === 'Enter') {
+    event.preventDefault();
+    $('compose').requestSubmit();
+  }
+};
+$('copy-invite').onclick = async () => {
+  if (!join || !navigator.clipboard) return;
+  try {
+    await navigator.clipboard.writeText(join);
+    show('copied');
+  } catch {
+    // Leave command visible for manual copy.
+  }
 };
 $('new-room').onsubmit = async (event) => {
   event.preventDefault();
@@ -242,7 +325,7 @@ $('new-room').onsubmit = async (event) => {
 $('compose').onsubmit = async (event) => {
   event.preventDefault();
   const text = $('message').value.trim();
-  if (!text || new TextEncoder().encode(text).length > 8192) {
+  if (!text || encoder.encode(text).length > 8192) {
     show('badMessage');
     return;
   }
@@ -250,7 +333,9 @@ $('compose').onsubmit = async (event) => {
   await run(async () => {
     await call('send', pending);
     pending = undefined;
+    drafts.delete(room);
     $('message').value = '';
+    forceScrollBottom = true;
     await readMessages();
   });
   $('message').focus();
