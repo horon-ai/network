@@ -297,7 +297,7 @@ fn bench_core() -> Result<Vec<Metric>> {
     })?);
 
     // Grow room to 500+ messages for realistic history/receipt/metrics scans.
-    for i in 0..300 {
+    for i in 0usize..300 {
         let at = clock.tick();
         apply_ok(
             &mut store,
