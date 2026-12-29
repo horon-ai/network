@@ -15,20 +15,25 @@ impl Node {
     fn new() -> Self {
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("node");
-        // The child binds later, after writing its keys. Never lease the same
-        // port twice in this test process, even while another node restarts.
+        // The child binds later, after writing its keys. Pick a port outside OS
+        // ephemeral client port ranges (macOS/Windows 49152..65535, Linux
+        // 32768..60999) so outbound test HTTP sockets cannot claim the port
+        // while keys are being generated.
         static PORTS: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
         let mut ports = PORTS.lock().unwrap();
-        let mut collisions = Vec::new();
-        let addr = loop {
-            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-            let local = listener.local_addr().unwrap();
-            if !ports.contains(&local.port()) {
+        let base = 18000u16 + (std::process::id() as u16 % 4000);
+        let addr = (0u16..2000)
+            .find_map(|offset| {
+                let port = base + offset;
+                if ports.contains(&port) {
+                    return None;
+                }
+                let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
+                let local = listener.local_addr().ok()?;
                 ports.push(local.port());
-                break local.to_string();
-            }
-            collisions.push(listener);
-        };
+                Some(local.to_string())
+            })
+            .expect("free loopback test port in 18000..24000");
         Self {
             _temp: temp,
             home,
