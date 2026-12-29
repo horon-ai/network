@@ -1,4 +1,4 @@
-use std::{collections::HashMap, future::Future, time::Duration};
+use std::{collections::HashMap, future::Future, sync::LazyLock, time::Duration};
 
 use anyhow::Result;
 use futures_util::{
@@ -140,6 +140,9 @@ const TOOLS: [Tool; 8] = [
         ],
     },
 ];
+
+static TOOL_DEFINITIONS: LazyLock<Vec<Value>> =
+    LazyLock::new(|| TOOLS.iter().map(Tool::definition).collect());
 
 impl Tool {
     fn definition(&self) -> Value {
@@ -392,8 +395,7 @@ impl State {
                 if params.contains_key("cursor") {
                     return Step::Reply(request.error(INVALID_PARAMS, "unknown cursor"));
                 }
-                let tools: Vec<Value> = TOOLS.iter().map(Tool::definition).collect();
-                let mut result = json!({"tools": tools});
+                let mut result = json!({"tools": TOOL_DEFINITIONS.as_slice()});
                 if request.modern {
                     result["ttlMs"] = json!(3_600_000);
                     result["cacheScope"] = json!("private");

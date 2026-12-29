@@ -25,6 +25,7 @@ const MAX_REQUEST: usize = 512 * 1024;
 const MAX_MESSAGE: usize = 1024 * 1024;
 const MAX_SESSION: usize = 4 * 1024 * 1024;
 const MAX_PAGES: usize = 16;
+const MAX_UNSOLICITED_PER_REQUEST: usize = 256;
 const MAX_TIMEOUT: u64 = 300;
 /// Longest wait for `server/discover` before assuming a legacy server.
 const PROBE: Duration = Duration::from_secs(10);
@@ -378,13 +379,14 @@ impl Session {
         }
         self.send(&json!({"jsonrpc": "2.0", "id": self.id, "method": method, "params": params}))
             .await?;
+        let mut unsolicited = 0usize;
         loop {
             let line = match self.stdout.next().await? {
                 Some(Frame::Line(line)) => line,
                 Some(Frame::TooLong) => bail!("MCP server message exceeds 1 MiB"),
                 None => bail!("the MCP server exited without answering"),
             };
-            self.received += line.len();
+            self.received = self.received.saturating_add(line.len().saturating_add(1));
             ensure!(
                 self.received <= MAX_SESSION,
                 "MCP server output exceeds 4 MiB"
@@ -392,6 +394,11 @@ impl Session {
             let mut message: Value =
                 serde_json::from_slice(&line).context("the MCP server sent invalid JSON")?;
             if let Some(theirs) = message.get("method") {
+                unsolicited += 1;
+                ensure!(
+                    unsolicited <= MAX_UNSOLICITED_PER_REQUEST,
+                    "MCP server sent too many unsolicited messages"
+                );
                 // Legacy servers may send requests; only `ping` is supported.
                 if let Some(id) = message.get("id") {
                     let reply = if theirs == "ping" {
@@ -405,6 +412,11 @@ impl Session {
                 continue;
             }
             if message["id"] != self.id {
+                unsolicited += 1;
+                ensure!(
+                    unsolicited <= MAX_UNSOLICITED_PER_REQUEST,
+                    "MCP server sent too many unsolicited messages"
+                );
                 continue;
             }
             if let Some(failure) = message.get_mut("error") {
