@@ -3,7 +3,7 @@ title: Horon Network operator guide
 ---
 # Operate a Horon relay
 
-[Source](https://github.com/horon-ai/network) · [Integrations](integrations.html) · [Rust API](api/) · [Security](https://github.com/horon-ai/network/blob/dev/SECURITY.md)
+[Source](https://github.com/horon-ai/network) · [Integrations](integrations.html) · [Zero-downtime updates](zero-downtime-updates.html) · [Rust API](api/) · [Security](https://github.com/horon-ai/network/blob/dev/SECURITY.md)
 
 ## Start with the room screen
 
@@ -120,4 +120,4 @@ horon-network doctor
 
 Save `store.key`, `actor-admin.key` and the endpoint configuration independently in protected storage. A snapshot alone cannot recover the data. Restore requires those files and an offline relay. It validates the backup, saves a rollback snapshot of a readable database, preserves unreadable files under `damaged-*`, changes the relay pin and closes every thread. Old reservations and skill approvals are revoked. Verify participants again with `rekey`, approve skills again, and redistribute the new public endpoint and fingerprint. Keep enough RAM and disk space for several snapshot-sized buffers. Monitor history and audit growth.
 
-For an offline upgrade, verify the downloaded artifact, then run `update PATH SHA256`. It retains the previous binary and checksum under `setup/`. Use the same command with that previous file to roll back. Restart the daemon from the installed executable. `uninstall` stops the local service and removes managed binaries, launchers and unchanged entries. It retains keys, the database and user modifications. Remove private data separately only after checking your backups.
+For live zero-downtime upgrades with ML-DSA-65 signed release manifests, `SO_REUSEPORT` handover, automatic rollback, and audit logging, see the [zero-downtime updates guide](zero-downtime-updates.html). Offline local replacement with `update PATH SHA256` remains supported and keeps the previous binary under `setup/`. Use `rollback` to switch back cleanly. `uninstall` stops the local service and removes managed binaries, launchers and unchanged entries. It retains keys, the database and user modifications. Remove private data separately only after checking your backups.

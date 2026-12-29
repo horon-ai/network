@@ -6,6 +6,17 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Zero-downtime updates and rollback: ML-DSA-65 domain-separated signed release manifests (`manifest-sign`, `update-check`, `update-status`, `update-policy`, `update`/`upgrade`, `rollback`), Unix `SO_REUSEPORT` listener handover with atomic Unix socket swap, Windows fast cutover, graceful WebSocket `1012` drain, automatic rollback on failed health/signed probes, `upgrade.lock` concurrency guard, anti-loop `failed_versions` tracking, and `setup/upgrade-audit.jsonl` logging.
+- Release benchmark suite (`crates/cli/examples/bench.rs`) and CI release binary size tracking.
+- Release workflow manifest generation (`release-manifest.unsigned.json`, and signed `release-manifest.json` when `HORON_RELEASE_SIGNING_KEY` is configured).
+
+### Changed
+
+- Hardened relay and local key security: 300s replay nonce retention, stricter input validation, early browser `Origin`/`Sec-Fetch-*` rejection, slowloris body-read timeout, security response headers, regular-file/`0600`/`Zeroizing` local key verification, and removal of unmaintained `fs2`/`winapi` dependencies.
+- Accelerated SQLite storage, post-quantum request/accept hot paths, persistent WebSocket connection reuse, interactive `shell` client caching, and release binary optimization (`codegen-units = 1`).
+
 ## [0.1.0] - 2026-12-30
 
 First release.

@@ -140,9 +140,11 @@ jobs:
 
   sign:
     name: Checksum, sign and verify files
-    needs: build
+    needs: [metadata, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 15
+    env:
+      VERSION: ${{ needs.metadata.outputs.version }}
     permissions:
       contents: read
       id-token: write
@@ -158,6 +160,56 @@ jobs:
         run: |
           sha256sum horon-network-* > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
+      - name: Generate and optionally sign release manifest
+        working-directory: dist
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.HORON_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          tag="v$VERSION"
+          base_url="https://github.com/$GITHUB_REPOSITORY/releases/download/$tag"
+          published_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+          linux_bin="horon-network-x86_64-unknown-linux-gnu"
+          macos_bin="horon-network-aarch64-apple-darwin"
+          win_bin="horon-network-x86_64-pc-windows-msvc.exe"
+          jq -n \
+            --arg version "$VERSION" \
+            --arg published_at "$published_at" \
+            --arg notes_url "https://github.com/$GITHUB_REPOSITORY/releases/tag/$tag" \
+            --arg linux_url "$base_url/$linux_bin" \
+            --arg linux_sha "$(sha256sum "$linux_bin" | awk '{print $1}')" \
+            --argjson linux_size "$(stat --format=%s "$linux_bin")" \
+            --arg macos_url "$base_url/$macos_bin" \
+            --arg macos_sha "$(sha256sum "$macos_bin" | awk '{print $1}')" \
+            --argjson macos_size "$(stat --format=%s "$macos_bin")" \
+            --arg win_url "$base_url/$win_bin" \
+            --arg win_sha "$(sha256sum "$win_bin" | awk '{print $1}')" \
+            --argjson win_size "$(stat --format=%s "$win_bin")" \
+            '{
+              schema_version: 1,
+              version: $version,
+              protocol: {min: 1, max: 1},
+              min_schema_version: 1,
+              published_at: $published_at,
+              notes_url: $notes_url,
+              artifacts: {
+                "x86_64-unknown-linux-gnu": {url: $linux_url, sha256: $linux_sha, size: $linux_size},
+                "aarch64-apple-darwin": {url: $macos_url, sha256: $macos_sha, size: $macos_size},
+                "x86_64-pc-windows-msvc": {url: $win_url, sha256: $win_sha, size: $win_size}
+              }
+            }' > release-manifest.unsigned.json
+          if [[ -n "$RELEASE_SIGNING_KEY" ]]; then
+            key_file=$(mktemp)
+            chmod 600 "$key_file"
+            trap 'rm -f "$key_file"' EXIT
+            printf '%s' "$RELEASE_SIGNING_KEY" > "$key_file"
+            chmod +x "./$linux_bin"
+            "./$linux_bin" manifest-sign release-manifest.unsigned.json \
+              --key "$key_file" \
+              --output release-manifest.json \
+              --public-out release-signing-key.pub.json
+            rm -f "$key_file"
+          fi
       - name: Attest build provenance
         id: provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
@@ -320,7 +372,8 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --dir uploaded
           cd uploaded
           sha256sum --check --strict SHA256SUMS
-          for file in SHA256SUMS horon-network-*; do
+          for file in SHA256SUMS release-manifest*.json horon-network-*; do
+            [[ -e "$file" ]] || continue
             gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
               --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
