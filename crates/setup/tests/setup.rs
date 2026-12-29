@@ -156,7 +156,8 @@ fn reinstall_and_uninstall_touch_only_what_setup_still_owns() {
     fs::write(home.join("config.json"), "caller").unwrap();
 
     let result = install(&home, &executable, ENDPOINT).unwrap();
-    assert_eq!(result["preserved"], json!([edited, rewritten]));
+    let preserved: Vec<PathBuf> = serde_json::from_value(result["preserved"].clone()).unwrap();
+    assert_eq!(preserved, [edited.clone(), rewritten.clone()]);
     assert_eq!(result["hosts"]["codex"]["status"], "preserved");
     assert_eq!(result["hosts"]["omo"]["status"], "preserved");
     assert_eq!(result["hosts"]["horon"]["status"], "ready");
