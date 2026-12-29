@@ -4,14 +4,16 @@ mod gui;
 mod home;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
-use home::Home;
-use horon_network_sdk::{Action, Rejected, random_id};
+use home::{Home, LocalServeConfig};
+use horon_network_sdk::{Action, Client, Rejected, random_id};
 use serde_json::{Value, json};
 use std::{
+    collections::HashMap,
     io::{self, Write},
     net::SocketAddr,
     path::PathBuf,
-    time::Duration,
+    sync::Arc,
+    time::{Duration, Instant},
 };
 
 #[derive(Parser)]
@@ -61,6 +63,18 @@ enum Cmd {
         bind: Option<SocketAddr>,
         #[arg(long)]
         socket: Option<PathBuf>,
+        /// Bind alongside an existing Unix listener during an authorized zero-downtime handover.
+        #[arg(long, hide = true)]
+        handover: bool,
+        /// Loopback address for the private readiness and drain control listener.
+        #[arg(long, hide = true)]
+        control_bind: Option<SocketAddr>,
+        /// Write live readiness metadata JSON to this path once bound.
+        #[arg(long, hide = true)]
+        ready_file: Option<PathBuf>,
+        /// Maximum seconds to drain active requests and WebSocket sessions on shutdown.
+        #[arg(long)]
+        drain_secs: Option<u64>,
     },
     /// Start the background relay and verify its identity.
     Start,
@@ -174,7 +188,28 @@ fn available(program: &str) -> bool {
         })
     })
 }
-async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Value> {
+fn cached_client(
+    home: &Home,
+    actor: &str,
+    cache: &mut Option<HashMap<String, Arc<Client>>>,
+) -> Result<Arc<Client>> {
+    if let Some(map) = cache.as_mut() {
+        if let Some(existing) = map.get(actor) {
+            return Ok(Arc::clone(existing));
+        }
+        let client = Arc::new(home.client(actor)?);
+        map.insert(actor.to_owned(), Arc::clone(&client));
+        return Ok(client);
+    }
+    Ok(Arc::new(home.client(actor)?))
+}
+async fn execute(
+    home: &Home,
+    actor: &str,
+    cmd: Cmd,
+    compact: bool,
+    cache: &mut Option<HashMap<String, Arc<Client>>>,
+) -> Result<Value> {
     use Cmd::*;
     if !matches!(
         &cmd,
@@ -193,19 +228,42 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
             "select the local administrator for this command"
         )
     }
+    if matches!(
+        &cmd,
+        Setup { .. } | Connect { .. } | Rotate { .. } | Restore { .. } | Keygen { .. }
+    ) && let Some(map) = cache.as_mut()
+    {
+        map.clear();
+    }
     match cmd {
         Gui { no_open } => gui::serve(home, no_open).await,
         Setup { bind, no_start } => home.setup(bind, no_start).await,
-        Serve { bind, socket } => {
-            home.serve(bind, socket.as_deref()).await?;
+        Serve {
+            bind,
+            socket,
+            handover,
+            control_bind,
+            ready_file,
+            drain_secs,
+        } => {
+            home.serve_with_options(LocalServeConfig {
+                bind,
+                socket: socket.as_deref(),
+                handover,
+                control_bind,
+                ready_file,
+                drain_secs,
+            })
+            .await?;
             Ok(Value::Null)
         }
         Start => home.start().await,
         Doctor => {
-            let status = home
-                .client(actor)?
+            let started = Instant::now();
+            let status = cached_client(home, actor, cache)?
                 .call(Action::Status { room: None })
                 .await?;
+            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
             let programs = [
                 "omp",
                 "horon-agent",
@@ -217,9 +275,15 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
             .into_iter()
             .map(|p| (p.to_owned(), Value::Bool(available(p))))
             .collect::<serde_json::Map<_, _>>();
-            Ok(
-                json!({"ok":true,"relay":home.endpoint()?.relay.fingerprint(),"status":status,"executables":programs}),
-            )
+            Ok(json!({
+                "ok": true,
+                "version": env!("CARGO_PKG_VERSION"),
+                "relay": home.endpoint()?.relay.fingerprint(),
+                "latency_ms": (latency_ms * 100.0).round() / 100.0,
+                "outbox_pending": home.outbox_pending(actor),
+                "status": status,
+                "executables": programs,
+            }))
         }
         Keygen { id } => home.generate(&id),
         Connect {
@@ -237,14 +301,17 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
         }
         Flush => home.flush(actor).await,
         Watch { room, mut after } => {
-            let client = home.client(actor)?;
+            let client = cached_client(home, actor, cache)?;
             let mut delay = 1;
             loop {
                 let response = tokio::select! {_=tokio::signal::ctrl_c()=>break, r=client.call(Action::History{room:room.clone(),after,thread:None})=>r};
+                let mut full_page = false;
                 match response {
                     Ok(page) => {
                         delay = 1;
-                        for msg in page.as_array().context("invalid history")? {
+                        let rows = page.as_array().context("invalid history")?;
+                        full_page = rows.len() >= 32;
+                        for msg in rows {
                             after = msg["seq"].as_i64().context("no cursor")?;
                             print_result(msg.clone(), compact);
                         }
@@ -254,6 +321,9 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
                         delay = (delay * 2).min(30);
                         eprintln!("relay unavailable, retrying in {delay}s from {after}");
                     }
+                }
+                if full_page {
+                    continue;
                 }
                 tokio::select! {_=tokio::signal::ctrl_c()=>break,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
             }
@@ -286,9 +356,10 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
             tool,
             arguments,
         } => {
+            let client = cached_client(home, actor, cache)?;
             automation::tool(
                 home,
-                &home.client(actor)?,
+                &client,
                 &room,
                 parent,
                 &server,
@@ -328,10 +399,10 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
                     input,
                 },
             };
-            home.client(actor)?.call(action).await
+            cached_client(home, actor, cache)?.call(action).await
         }
         Network(mut action) => {
-            let c = home.client(actor)?;
+            let c = cached_client(home, actor, cache)?;
             if let Action::Send { id, .. } = &mut action {
                 id.get_or_insert_with(random_id);
                 return match c.call(action.clone()).await {
@@ -352,6 +423,7 @@ async fn execute(home: &Home, actor: &str, cmd: Cmd, compact: bool) -> Result<Va
 async fn run(cli: Cli) -> Result<()> {
     let home = home_path(&cli)?;
     if matches!(cli.cmd, Cmd::Shell) {
+        let mut cache = Some(HashMap::new());
         loop {
             eprint!("{}> ", cli.actor);
             io::stderr().flush()?;
@@ -379,16 +451,21 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let parsed = Cli::try_parse_from(args.into_iter().chain(parts));
             match parsed {
-                Ok(sub) => match execute(&home, &sub.actor, sub.cmd, cli.json || sub.json).await {
-                    Ok(v) if !v.is_null() => print_result(v, cli.json || sub.json),
-                    Err(e) => eprintln!("{e:#}"),
-                    _ => {}
-                },
+                Ok(sub) => {
+                    match execute(&home, &sub.actor, sub.cmd, cli.json || sub.json, &mut cache)
+                        .await
+                    {
+                        Ok(v) if !v.is_null() => print_result(v, cli.json || sub.json),
+                        Err(e) => eprintln!("{e:#}"),
+                        _ => {}
+                    }
+                }
                 Err(e) => eprint!("{e}"),
             }
         }
     } else {
-        let value = execute(&home, &cli.actor, cli.cmd, cli.json).await?;
+        let mut cache = None;
+        let value = execute(&home, &cli.actor, cli.cmd, cli.json, &mut cache).await?;
         if !value.is_null() {
             print_result(value, cli.json)
         }

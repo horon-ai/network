@@ -12,7 +12,7 @@ use axum::{
 use horon_network_sdk::{Action, Client, random_id};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{net::SocketAddr, process::Command, sync::Arc, time::Duration};
+use std::{process::Command, sync::Arc, time::Duration};
 use tokio::net::TcpListener;
 
 struct Local {
@@ -171,8 +171,7 @@ pub async fn serve(home: &Home, no_open: bool) -> Result<Value> {
     );
     home.prepare()?;
     if home.path("endpoint.json").try_exists()? {
-        let ep = home.endpoint()?;
-        let address: SocketAddr = ep.url.trim_start_matches("http://").parse()?;
+        let address = home.local_addr()?;
         ensure!(
             address.ip().is_loopback() && home.path("relay.key").is_file(),
             "gui needs a local relay on this computer"

@@ -1,8 +1,9 @@
 use anyhow::{Context, Result, bail, ensure};
-use fs2::FileExt;
 use horon_network_core::valid_id;
 use horon_network_crypto::{derive, open, random_key, seal};
-use horon_network_sdk::{Action, Client, Endpoint, Identity, Request, Store, now, random_id};
+use horon_network_sdk::{
+    Action, Client, Endpoint, Identity, Request, ServeOptions, Store, now, random_id,
+};
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
@@ -11,14 +12,41 @@ use std::{
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::{Arc, Mutex},
     time::Duration,
 };
+use zeroize::Zeroizing;
 
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(
         &fs::read(path).with_context(|| format!("cannot open {}", path.display()))?,
     )
     .context("invalid local file")
+}
+fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "secret file must be a regular file, not a symlink: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "secret file must be private (chmod 600): {}",
+            path.display()
+        );
+    }
+    Ok(Zeroizing::new(fs::read(path).with_context(|| {
+        format!("cannot open {}", path.display())
+    })?))
+}
+fn read_secret<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    let bytes = read_secret_bytes(path)?;
+    serde_json::from_slice(&bytes).context("invalid local secret file")
 }
 pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     let dir = path
@@ -36,7 +64,8 @@ pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     Ok(())
 }
 fn write<T: Serialize>(path: &Path, value: &T, replace: bool) -> Result<()> {
-    save(path, &serde_json::to_vec(value)?, replace)
+    let bytes = Zeroizing::new(serde_json::to_vec(value)?);
+    save(path, &bytes, replace)
 }
 fn private(path: &Path) -> Result<()> {
     if !path.exists() {
@@ -65,15 +94,28 @@ fn secret(path: &Path) -> Result<Identity> {
     if !path.exists() {
         write(path, &Identity::generate(), false)?;
     }
-    read(path)
+    read_secret(path)
 }
-fn key(path: &Path) -> Result<[u8; 32]> {
+fn key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
     if !path.exists() {
-        save(path, &random_key(), false)?;
+        let raw = Zeroizing::new(random_key());
+        save(path, raw.as_slice(), false)?;
     }
-    fs::read(path)?
+    let bytes = read_secret_bytes(path)?;
+    let arr: [u8; 32] = bytes
+        .as_slice()
         .try_into()
-        .map_err(|_| anyhow::anyhow!("invalid storage key"))
+        .map_err(|_| anyhow::anyhow!("invalid storage key"))?;
+    Ok(Zeroizing::new(arr))
+}
+
+pub struct LocalServeConfig<'a> {
+    pub bind: Option<SocketAddr>,
+    pub socket: Option<&'a Path>,
+    pub handover: bool,
+    pub control_bind: Option<SocketAddr>,
+    pub ready_file: Option<PathBuf>,
+    pub drain_secs: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -90,7 +132,7 @@ impl Home {
         Ok(self.path(&format!("actor-{id}.key")))
     }
     pub fn identity(&self, id: &str) -> Result<Identity> {
-        read(&self.identity_path(id)?).context("run keygen or setup first")
+        read_secret(&self.identity_path(id)?).context("run keygen or setup first")
     }
     pub fn generate(&self, id: &str) -> Result<Value> {
         self.prepare()?;
@@ -124,22 +166,28 @@ impl Home {
         Ok(json!({"pinned":fingerprint}))
     }
     fn exclusive(&self, name: &str) -> Result<File> {
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(self.path(name))?;
-        FileExt::try_lock_exclusive(&file)
+        let mut options = OpenOptions::new();
+        options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options.open(self.path(name))?;
+        file.try_lock()
             .context("another operation holds the lock, stop the daemon before restoring")?;
         Ok(file)
     }
-    fn storage(&self) -> Result<[u8; 32]> {
-        fs::read(self.path("store.key"))?
+    fn storage(&self) -> Result<Zeroizing<[u8; 32]>> {
+        let bytes = read_secret_bytes(&self.path("store.key"))?;
+        let arr: [u8; 32] = bytes
+            .as_slice()
             .try_into()
-            .map_err(|_| anyhow::anyhow!("invalid storage key"))
+            .map_err(|_| anyhow::anyhow!("invalid storage key"))?;
+        Ok(Zeroizing::new(arr))
     }
     fn db(&self) -> Result<Store> {
-        Store::load(&self.path("network.db"), self.storage()?)
+        Store::load(&self.path("network.db"), *self.storage()?)
     }
     pub async fn setup(&self, bind: Option<SocketAddr>, no_start: bool) -> Result<Value> {
         self.prepare()?;
@@ -164,7 +212,7 @@ impl Home {
         let admin = secret(&self.identity_path("admin")?)?;
         let mut store = Store::init(
             &db_path,
-            key(&self.path("store.key"))?,
+            *key(&self.path("store.key"))?,
             &admin.public().fingerprint(),
         )?;
         let address = if let Some(addr) = bind {
@@ -231,21 +279,147 @@ impl Home {
             json!({"home":self.0,"relay":ep.relay.fingerprint(),"url":ep.url,"install":installed,"ready":!no_start}),
         )
     }
-    fn bind(&self) -> Result<SocketAddr> {
-        Ok(self.endpoint()?.url.trim_start_matches("http://").parse()?)
+    pub fn local_addr(&self) -> Result<SocketAddr> {
+        let ep = self.endpoint()?;
+        let rest = ep
+            .url
+            .strip_prefix("http://")
+            .or_else(|| ep.url.strip_prefix("ws://"))
+            .context("local relay endpoint must use http:// or ws://")?;
+        let host_port = rest.trim_end_matches('/');
+        ensure!(
+            !host_port.contains('/'),
+            "local relay endpoint must not contain a path"
+        );
+        host_port
+            .parse()
+            .with_context(|| format!("invalid local relay address `{host_port}`"))
     }
-    pub async fn serve(&self, bind: Option<SocketAddr>, socket: Option<&Path>) -> Result<()> {
-        let _lock = self.exclusive("daemon.lock")?;
-        let relay: Identity = read(&self.path("relay.key"))?;
+    fn bind(&self) -> Result<SocketAddr> {
+        self.local_addr()
+    }
+    pub fn daemon_state_path(&self) -> PathBuf {
+        self.path("daemon-state.json")
+    }
+    fn remove_state_if_owned(&self) {
+        let path = self.daemon_state_path();
+        let Ok(bytes) = fs::read(&path) else {
+            return;
+        };
+        let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+            return;
+        };
+        if value["pid"].as_u64() == Some(u64::from(std::process::id())) {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    pub async fn serve_with_options(&self, config: LocalServeConfig<'_>) -> Result<()> {
+        let mut options = ServeOptions::new(config.bind.unwrap_or(self.bind()?));
+        options.socket = config.socket.map(Path::to_path_buf);
+        options.handover = config.handover;
+        options.control_bind = Some(
+            config
+                .control_bind
+                .unwrap_or_else(|| ([127, 0, 0, 1], 0).into()),
+        );
+        if let Some(secs) = config.drain_secs {
+            ensure!(
+                (1..=300).contains(&secs),
+                "drain timeout must be between 1 and 300 seconds"
+            );
+            options.drain_timeout = Duration::from_secs(secs);
+        }
+        if !config.handover {
+            let _lock = self.exclusive("daemon.lock")?;
+            let relay: Identity = read_secret(&self.path("relay.key"))?;
+            ensure!(
+                relay.public() == self.endpoint()?.relay,
+                "mismatched local relay pin"
+            );
+            options.ready_file = Some(
+                config
+                    .ready_file
+                    .unwrap_or_else(|| self.daemon_state_path()),
+            );
+            return horon_network_sdk::serve_with_options(self.db()?, relay, options).await;
+        }
+        ensure!(
+            cfg!(unix),
+            "SO_REUSEPORT handover is only supported on macOS and Linux"
+        );
+        let handover_lock = self.exclusive("daemon-handover.lock")?;
+        let relay: Identity = read_secret(&self.path("relay.key"))?;
         ensure!(
             relay.public() == self.endpoint()?.relay,
             "mismatched local relay pin"
         );
-        horon_network_sdk::serve(self.db()?, relay, bind.unwrap_or(self.bind()?), socket).await
+        let probe_ready = config
+            .ready_file
+            .unwrap_or_else(|| self.path(&format!(".handover-ready-{}.json", std::process::id())));
+        options.ready_file = Some(probe_ready.clone());
+
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let promoted_lock: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
+        let promoted_slot = promoted_lock.clone();
+        let home_clone = self.clone();
+        let probe_copy = probe_ready.clone();
+        let promoter = tokio::spawn(async move {
+            let mut held_handover = Some(handover_lock);
+            loop {
+                if *stop_rx.borrow() {
+                    break;
+                }
+                if let Ok(primary) = home_clone.exclusive("daemon.lock") {
+                    if let Ok(mut guard) = promoted_slot.lock() {
+                        *guard = Some(primary);
+                    }
+                    drop(held_handover.take());
+                    // Wait briefly for ready metadata written by serve_with_options, then publish
+                    // it as the canonical daemon-state.json now that we own daemon.lock.
+                    for _ in 0..40 {
+                        if let Ok(bytes) = fs::read(&probe_copy) {
+                            let _ = save(&home_clone.daemon_state_path(), &bytes, true);
+                            break;
+                        }
+                        if *stop_rx.borrow() {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    break;
+                }
+                tokio::select! {
+                    _ = stop_rx.changed() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+                }
+            }
+        });
+
+        let result = horon_network_sdk::serve_with_options(self.db()?, relay, options).await;
+        stop_tx.send_replace(true);
+        let _ = promoter.await;
+        self.remove_state_if_owned();
+        drop(promoted_lock);
+        result
+    }
+    async fn endpoint_reachable(&self) -> bool {
+        let Ok(addr) = self.local_addr() else {
+            return true;
+        };
+        matches!(
+            tokio::time::timeout(
+                Duration::from_millis(80),
+                tokio::net::TcpStream::connect(addr)
+            )
+            .await,
+            Ok(Ok(_))
+        )
     }
     pub async fn start(&self) -> Result<Value> {
         let probe = Client::new(self.endpoint()?, "admin".into(), self.identity("admin")?)?;
-        if let Ok(v) = probe.call(Action::Status { room: None }).await {
+        if self.endpoint_reachable().await
+            && let Ok(v) = probe.call(Action::Status { room: None }).await
+        {
             return Ok(v);
         }
         let mut cmd = Command::new(std::env::current_exe()?);
@@ -263,23 +437,39 @@ impl Home {
             cmd.creation_flags(0x08000000).inherit_handles(false);
         }
         #[cfg(unix)]
-        cmd.stderr(Stdio::piped());
+        let log_path = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let path = self.path("daemon-start.log");
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&path)?;
+            cmd.stderr(Stdio::from(file));
+            path
+        };
         let mut child = cmd.spawn()?;
-        for _ in 0..80 {
+        for _ in 0..160 {
             if let Some(status) = child.try_wait()? {
-                let mut reason = String::new();
-                if let Some(stderr) = child.stderr.take() {
-                    use std::io::Read;
-                    stderr.take(2048).read_to_string(&mut reason)?;
-                }
+                #[cfg(unix)]
+                let reason = fs::read_to_string(&log_path)
+                    .unwrap_or_default()
+                    .chars()
+                    .take(2048)
+                    .collect::<String>();
+                #[cfg(not(unix))]
+                let reason = String::new();
                 bail!(
                     "daemon exited ({status}) at {}: {}",
                     self.bind()?,
                     reason.trim()
                 );
             }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            if let Ok(v) = probe.call(Action::Status { room: None }).await {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if self.endpoint_reachable().await
+                && let Ok(v) = probe.call(Action::Status { room: None }).await
+            {
                 return Ok(v);
             }
         }
@@ -287,8 +477,11 @@ impl Home {
         let _ = child.wait();
         bail!("daemon failed its signed readiness check")
     }
+    fn is_daemon_stopped(&self) -> bool {
+        self.exclusive("daemon.lock").is_ok() && self.exclusive("daemon-handover.lock").is_ok()
+    }
     pub async fn stop_if_running(&self) -> Result<()> {
-        if self.exclusive("daemon.lock").is_ok() {
+        if self.is_daemon_stopped() {
             return Ok(());
         }
         let local = Client::new(self.endpoint()?, "admin".into(), self.identity("admin")?)?;
@@ -296,8 +489,8 @@ impl Home {
         self.await_stop().await
     }
     pub async fn await_stop(&self) -> Result<()> {
-        for _ in 0..60 {
-            if self.exclusive("daemon.lock").is_ok() {
+        for _ in 0..120 {
+            if self.is_daemon_stopped() {
                 return Ok(());
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
@@ -308,22 +501,24 @@ impl Home {
         let tmp = tempfile::tempdir_in(&self.0)?;
         let p = tmp.path().join("snapshot");
         self.db()?.backup(&p)?;
-        let k = derive(&self.storage()?, b"backup");
+        let k = Zeroizing::new(derive(&self.storage()?, b"backup"));
         save(to, &seal(&k, b"snapshot-v1", &fs::read(p)?)?, false)?;
         Ok(json!({"backup":to,"keys_included":false}))
     }
     pub fn restore(&self, from: &Path) -> Result<Value> {
         let _setup = self.exclusive("lifecycle.lock")?;
         let _daemon = self.exclusive("daemon.lock")?;
+        let _handover = self.exclusive("daemon-handover.lock")?;
         let key = self.storage()?;
         let tmp = tempfile::tempdir_in(&self.0)?;
         let path = tmp.path().join("snapshot");
+        let backup_key = Zeroizing::new(derive(&key, b"backup"));
         save(
             &path,
-            &open(&derive(&key, b"backup"), b"snapshot-v1", &fs::read(from)?)?,
+            &open(&backup_key, b"snapshot-v1", &fs::read(from)?)?,
             false,
         )?;
-        let mut restored = Store::load(&path, key)?;
+        let mut restored = Store::load(&path, *key)?;
         restored.quarantine(&self.identity("admin")?.public().fingerprint())?;
         let ready = tmp.path().join("clean");
         restored.backup(&ready)?;
@@ -391,9 +586,26 @@ impl Home {
                 .await?;
         }
         replacement.call(Action::Status { room: None }).await?;
-        save(&path, &fs::read(&pending)?, true)?;
+        let pending_bytes = read_secret_bytes(&pending)?;
+        save(&path, &pending_bytes, true)?;
         fs::remove_file(pending)?;
         Ok(json!({"rotated":id,"fingerprint":fingerprint}))
+    }
+    pub fn outbox_pending(&self, actor: &str) -> usize {
+        if valid_id(actor).is_err() {
+            return 0;
+        }
+        let dir = self.path(&format!("outbox-{actor}"));
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .filter(|entry| {
+                !entry.file_name().to_string_lossy().starts_with('.')
+                    && entry.file_type().is_ok_and(|ft| ft.is_file())
+            })
+            .count()
     }
     pub fn enqueue(&self, actor: &str, action: &Action) -> Result<Value> {
         valid_id(actor)?;
@@ -435,6 +647,9 @@ impl Home {
         let pin = self.endpoint()?.relay.fingerprint();
         for entry in paths {
             let id = entry.file_name();
+            if id.to_string_lossy().starts_with('.') || !entry.file_type()?.is_file() {
+                continue;
+            }
             let binding = format!("{actor}/{pin}/{}", id.to_string_lossy());
             let bytes = fs::read(entry.path())?;
             let action = open(&k, binding.as_bytes(), &bytes)
