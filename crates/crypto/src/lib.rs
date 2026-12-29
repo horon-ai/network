@@ -168,8 +168,8 @@ impl<'de> Deserialize<'de> for Identity {
                 .map_err(|_| D::Error::custom("identity seeds must be 32 bytes"))
         };
         Ok(Self::from_seeds(
-            &seed(&wire.signing_seed)?,
-            &seed(&wire.kem_seed)?,
+            &*seed(&wire.signing_seed)?,
+            &*seed(&wire.kem_seed)?,
         ))
     }
 }
