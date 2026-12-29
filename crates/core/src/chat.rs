@@ -1,42 +1,110 @@
 use super::*;
 use std::collections::HashSet;
-fn similar(a: &str, b: &str) -> bool {
-    let normalize = |s: &str| {
-        s.chars()
+
+struct NormalizedText {
+    chars: Vec<char>,
+    grams: Option<HashSet<[char; 3]>>,
+}
+
+impl NormalizedText {
+    fn new(s: &str) -> Self {
+        let chars: Vec<char> = s
+            .chars()
             .filter(|c| c.is_alphanumeric())
             .flat_map(char::to_lowercase)
-            .collect::<Vec<_>>()
-    };
-    let (x, y) = (normalize(a), normalize(b));
-    if x == y {
-        return true;
+            .collect();
+        let grams =
+            (chars.len() >= 10).then(|| chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect());
+        Self { chars, grams }
     }
-    if x.len().min(y.len()) < 10 {
-        return false;
+
+    fn matches(&self, other: &str) -> bool {
+        let y: Vec<char> = other
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if self.chars == y {
+            return true;
+        }
+        let Some(x_grams) = &self.grams else {
+            return false;
+        };
+        if y.len() < 10 {
+            return false;
+        }
+        let y_grams: HashSet<[char; 3]> = y.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
+        10 * x_grams.intersection(&y_grams).count() >= 4 * (x_grams.len() + y_grams.len())
     }
-    let grams = |v: &[char]| {
-        v.windows(3)
-            .map(|s| [s[0], s[1], s[2]])
-            .collect::<HashSet<_>>()
-    };
-    let (x, y) = (grams(&x), grams(&y));
-    10 * x.intersection(&y).count() >= 4 * (x.len() + y.len())
 }
+
+struct MessageRow {
+    seq: i64,
+    actor: String,
+    stamp: i64,
+    parent: Option<i64>,
+    root: i64,
+    epoch: i64,
+    payload: Vec<u8>,
+}
+
+fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
+    Ok(MessageRow {
+        seq: r.get(0)?,
+        actor: r.get(1)?,
+        stamp: r.get(2)?,
+        parent: r.get(3)?,
+        root: r.get(4)?,
+        epoch: r.get(5)?,
+        payload: r.get(6)?,
+    })
+}
+
+struct RoomKeyCache<'a, 'b> {
+    ctx: &'a ContextTx<'b>,
+    room: &'a str,
+    cached: Option<(i64, Zeroizing<[u8; 32]>)>,
+}
+
+impl<'a, 'b> RoomKeyCache<'a, 'b> {
+    fn new(ctx: &'a ContextTx<'b>, room: &'a str) -> Self {
+        Self {
+            ctx,
+            room,
+            cached: None,
+        }
+    }
+
+    fn get(&mut self, epoch: i64) -> &[u8; 32] {
+        let hit = matches!(&self.cached, Some((e, _)) if *e == epoch);
+        if !hit {
+            self.cached = Some((epoch, self.ctx.room_key(self.room, epoch)));
+        }
+        &self.cached.as_ref().expect("room key cached").1
+    }
+}
+
 fn aad(room: &str, seq: i64, actor: &str, parent: Option<i64>, root: i64) -> Vec<u8> {
     format!("message/{room}/{seq}/{actor}/{parent:?}/{root}").into_bytes()
 }
+
+fn decrypt_row(keys: &mut RoomKeyCache<'_, '_>, room: &str, row: MessageRow) -> Result<Value> {
+    let data = open(
+        keys.get(row.epoch),
+        &aad(room, row.seq, &row.actor, row.parent, row.root),
+        &row.payload,
+    )?;
+    Ok(json!({
+        "actor": row.actor,
+        "seq": row.seq,
+        "time": row.stamp,
+        "parent": row.parent,
+        "root": row.root,
+        "untrusted": serde_json::from_slice::<Value>(&data)?,
+    }))
+}
+
 impl ContextTx<'_> {
-    fn content(&self, room: &str, seq: i64) -> Result<Value> {
-        let (who,stamp,parent,root,epoch,blob):(String,i64,Option<i64>,i64,i64,Vec<u8>)=self.db.query_row("SELECT actor,stamp,parent,root,epoch,payload FROM messages WHERE room=?1 AND seq=?2",params![room,seq],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?)))?;
-        let data = open(
-            &self.room_key(room, epoch),
-            &aad(room, seq, &who, parent, root),
-            &blob,
-        )?;
-        Ok(
-            json!({"actor":who,"seq":seq,"time":stamp,"parent":parent,"root":root,"untrusted":serde_json::from_slice::<Value>(&data)?}),
-        )
-    }
     pub(super) fn chat(&self, action: Action) -> Result<Value> {
         use Action::*;
         let db = self.db;
@@ -69,47 +137,66 @@ impl ContextTx<'_> {
                     "attachment must be a filename"
                 );
                 if room.contains(':') {
-                    let peer: String = db.query_row(
-                        "SELECT actor FROM members WHERE room=?1 AND actor!=?2",
-                        params![room, me],
-                        |r| r.get(0),
-                    )?;
+                    let peer: String = db
+                        .prepare_cached("SELECT actor FROM members WHERE room=?1 AND actor!=?2")?
+                        .query_row(params![room, me], |r| r.get(0))?;
                     ensure!(!self.blocked(&peer)?, "DM blocked");
                 }
                 let id = id.context("provide a stable message ID for retries")?;
                 valid_id(&id)?;
-                let data = json!({"text":text,"link":link,"attachment":attachment});
-                if let Some((seq, original)) = db
-                    .query_row(
-                        "SELECT seq, room FROM messages WHERE actor=?1 AND client_id=?2",
-                        params![me, id],
-                        |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
-                    )
+                let data = json!({"text": text, "link": link, "attachment": attachment});
+                if let Some((original, row)) = db
+                    .prepare_cached(
+                        "SELECT room,seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE actor=?1 AND client_id=?2",
+                    )?
+                    .query_row(params![me, id], |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            MessageRow {
+                                seq: r.get(1)?,
+                                actor: r.get(2)?,
+                                stamp: r.get(3)?,
+                                parent: r.get(4)?,
+                                root: r.get(5)?,
+                                epoch: r.get(6)?,
+                                payload: r.get(7)?,
+                            },
+                        ))
+                    })
                     .optional()?
                 {
                     ensure!(original == room, "message ID already used");
-                    let old = self.content(&room, seq)?;
+                    let seq = row.seq;
+                    let mut keys = RoomKeyCache::new(self, &room);
+                    let old = decrypt_row(&mut keys, &room, row)?;
                     ensure!(
                         old["parent"] == json!(parent) && old["untrusted"] == data,
                         "message ID reused with different content"
                     );
-                    return Ok(json!({"seq":seq,"root":old["root"],"duplicate":true}));
+                    return Ok(json!({"seq": seq, "root": old["root"], "duplicate": true}));
                 }
                 let root = parent
                     .map(|p| self.root_of(&room, p).map(|r| r.0))
                     .transpose()?;
+                let mut keys = RoomKeyCache::new(self, &room);
                 if !self.human {
                     let root = root.context("agents cannot start threads")?;
                     let permit = permit.context("claim a response before running an agent")?;
-                    let ok:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM permits p JOIN threads t ON t.root=p.root WHERE p.id=?1 AND p.actor=?2 AND p.parent=?3 AND p.kind='reply' AND p.status='open' AND p.stamp>?4 AND t.stopped IS NULL AND t.expires>?5)",params![permit,me,parent,self.at-120,self.at],|r|r.get(0))?;
+                    let ok: bool = db
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM permits p JOIN threads t ON t.root=p.root WHERE p.id=?1 AND p.actor=?2 AND p.parent=?3 AND p.kind='reply' AND p.status='open' AND p.stamp>?4 AND t.stopped IS NULL AND t.expires>?5)",
+                        )?
+                        .query_row(params![permit, me, parent, self.at - 120, self.at], |r| {
+                            r.get(0)
+                        })?;
                     ensure!(ok, "expired or invalid reply reservation");
-                    let mut recent = db.prepare(
-                        "SELECT seq FROM messages WHERE root=?1 ORDER BY seq DESC LIMIT 12",
+                    let candidate = NormalizedText::new(&text);
+                    let mut recent = db.prepare_cached(
+                        "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE root=?1 ORDER BY seq DESC LIMIT 12",
                     )?;
-                    for seq in recent.query_map([root], |r| r.get::<_, i64>(0))? {
-                        let prior = self.content(&room, seq?)?;
-                        if similar(
-                            &text,
+                    for row in recent.query_map([root], read_row)? {
+                        let prior = decrypt_row(&mut keys, &room, row?)?;
+                        if candidate.matches(
                             prior["untrusted"]["text"]
                                 .as_str()
                                 .context("invalid payload")?,
@@ -119,27 +206,26 @@ impl ContextTx<'_> {
                     }
                     self.finish(&permit, false)?;
                 }
-                db.execute("INSERT INTO messages(room,actor,stamp,root,parent,epoch,payload,client_id) SELECT ?1,?2,?3,0,?4,epoch,X'',?5 FROM rooms WHERE id=?1",params![room,me,self.at,parent,id])?;
-                let seq = db.last_insert_rowid();
+                let (epoch, seq): (i64, i64) = db
+                    .prepare_cached(
+                        "SELECT epoch, max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='messages'),0), coalesce((SELECT max(seq) FROM messages),0)) + 1 FROM rooms WHERE id=?1",
+                    )?
+                    .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 let root = root.unwrap_or(seq);
-                let epoch =
-                    db.query_row("SELECT epoch FROM rooms WHERE id=?1", [&room], |r| r.get(0))?;
                 let enc = seal(
-                    &self.room_key(&room, epoch),
+                    keys.get(epoch),
                     &aad(&room, seq, me, parent, root),
                     &serde_json::to_vec(&data)?,
                 )?;
-                db.execute(
-                    "UPDATE messages SET root=?1,payload=?2 WHERE seq=?3",
-                    params![root, enc, seq],
-                )?;
+                db.prepare_cached(
+                    "INSERT INTO messages(seq,room,actor,stamp,root,parent,epoch,payload,client_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                )?
+                .execute(params![seq, room, me, self.at, root, parent, epoch, enc, id])?;
                 if parent.is_none() {
-                    db.execute(
-                        "INSERT INTO threads(root,expires) VALUES(?1,?2)",
-                        params![root, self.at + 300],
-                    )?;
+                    db.prepare_cached("INSERT INTO threads(root,expires) VALUES(?1,?2)")?
+                        .execute(params![root, self.at + 300])?;
                 }
-                Ok(json!({"seq":seq,"root":root,"duplicate":false}))
+                Ok(json!({"seq": seq, "root": root, "duplicate": false}))
             }
             History {
                 room,
@@ -147,34 +233,37 @@ impl ContextTx<'_> {
                 thread,
             } => {
                 self.member(&room, false)?;
-                let mut q=db.prepare("SELECT seq FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32")?;
+                let mut q = db.prepare_cached(
+                    "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
+                )?;
+                let mut keys = RoomKeyCache::new(self, &room);
                 let mut rows = Vec::new();
-                for seq in q.query_map(params![room, after, thread, me], |r| r.get::<_, i64>(0))? {
-                    rows.push(self.content(&room, seq?)?);
+                for row in q.query_map(params![room, after, thread, me], read_row)? {
+                    rows.push(decrypt_row(&mut keys, &room, row?)?);
                 }
                 Ok(Value::Array(rows))
             }
             Read { room, seq } => {
                 self.member(&room, false)?;
                 self.root_of(&room, seq)?;
-                db.execute(
-                    "INSERT OR IGNORE INTO reads VALUES(?1,?2)",
-                    params![seq, me],
-                )?;
-                Ok(json!({"read":seq}))
+                db.prepare_cached("INSERT OR IGNORE INTO reads VALUES(?1,?2)")?
+                    .execute(params![seq, me])?;
+                Ok(json!({"read": seq}))
             }
             Receipt { room, seq } => {
                 self.member(&room, false)?;
                 self.root_of(&room, seq)?;
-                let mut q = db.prepare("SELECT actor FROM reads WHERE seq=?1 ORDER BY actor")?;
+                let mut q =
+                    db.prepare_cached("SELECT actor FROM reads WHERE seq=?1 ORDER BY actor")?;
                 let readers = q
                     .query_map([seq], |r| r.get::<_, String>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let mut q = db.prepare("SELECT seq FROM messages WHERE parent=?1 ORDER BY seq")?;
+                let mut q =
+                    db.prepare_cached("SELECT seq FROM messages WHERE parent=?1 ORDER BY seq")?;
                 let replies = q
                     .query_map([seq], |r| r.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!({"accepted":seq,"read_by":readers,"replies":replies}))
+                Ok(json!({"accepted": seq, "read_by": readers, "replies": replies}))
             }
             _ => unreachable!(),
         }

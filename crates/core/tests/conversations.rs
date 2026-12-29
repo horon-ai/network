@@ -252,3 +252,120 @@ fn ordered_pages_survive_a_burst_and_rate_limit() {
     }
     assert!(call(&mut db, "admin", 650, json!({"op":"rooms"})).is_err());
 }
+
+#[test]
+fn concurrent_backup_succeeds_during_active_writes() {
+    let (dir, db) = room(1);
+    drop(db);
+    let path = dir.path().join("relay");
+    let gate = Arc::new(Barrier::new(2));
+
+    let w_path = path.clone();
+    let w_gate = gate.clone();
+    let writer = std::thread::spawn(move || {
+        let mut db = Store::load(&w_path, [17; 32]).unwrap();
+        w_gate.wait();
+        for i in 0..40 {
+            call(
+                &mut db,
+                "admin",
+                200 + i,
+                json!({"op":"send","room":"r","text":format!("msg {i}"),"id":format!("w-{i}")}),
+            )
+            .unwrap();
+        }
+    });
+
+    let b_dir = dir.path().to_path_buf();
+    let b_gate = gate;
+    let backuper = std::thread::spawn(move || {
+        let db = Store::load(&path, [17; 32]).unwrap();
+        b_gate.wait();
+        for i in 0..4 {
+            let dest = b_dir.join(format!("snap-{i}.db"));
+            db.backup(&dest).unwrap();
+            let mut snap = Store::load(&dest, [17; 32]).unwrap();
+            let rooms = call(&mut snap, "admin", 300, json!({"op":"rooms"})).unwrap();
+            assert_eq!(rooms[0]["room"], "r");
+        }
+    });
+
+    writer.join().unwrap();
+    backuper.join().unwrap();
+}
+
+#[test]
+fn skills_exclude_blocked_authors_and_receipts_list_ordered_replies() {
+    let (_dir, mut db) = room(2);
+    call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","parent":1,"text":"first reply","id":"rep-1"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        102,
+        json!({"op":"send","room":"r","text":"unrelated root","id":"root-2"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        103,
+        json!({"op":"send","room":"r","parent":1,"text":"second reply","id":"rep-2"}),
+    )
+    .unwrap();
+    // Reusing an existing message ID with different content is rejected.
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            104,
+            json!({"op":"send","room":"r","parent":1,"text":"mutated","id":"rep-1"}),
+        )
+        .is_err()
+    );
+    let receipt = call(
+        &mut db,
+        "admin",
+        105,
+        json!({"op":"receipt","room":"r","seq":1}),
+    )
+    .unwrap();
+    assert_eq!(receipt["replies"], json!([2, 4]));
+
+    let visible = horon_network_adapters::Skill::template("visible").unwrap();
+    let hidden = horon_network_adapters::Skill::template("hidden").unwrap();
+    call(
+        &mut db,
+        "admin",
+        106,
+        json!({"op":"share","room":"r","manifest":visible}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot0",
+        107,
+        json!({"op":"share","room":"r","manifest":hidden}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot1",
+        108,
+        json!({"op":"filter","peer":"bot0","mode":"block"}),
+    )
+    .unwrap();
+    let skills = call(&mut db, "bot1", 109, json!({"op":"skills"})).unwrap();
+    let names: Vec<&str> = skills
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["visible"]);
+}

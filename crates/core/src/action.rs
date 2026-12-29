@@ -143,3 +143,41 @@ pub enum Action {
     /// Request graceful daemon shutdown (administrator only).
     Shutdown,
 }
+
+impl Action {
+    pub(crate) const fn op_name(&self) -> &'static str {
+        use Action::*;
+        match self {
+            Register { .. } => "register",
+            Rekey { .. } => "rekey",
+            Agents { .. } => "agents",
+            Presence { .. } => "presence",
+            Rooms => "rooms",
+            Create { .. } => "create",
+            Dm { .. } => "dm",
+            Invite { .. } => "invite",
+            Join { .. } => "join",
+            Role { .. } => "role",
+            Filter { .. } => "filter",
+            Send { .. } => "send",
+            History { .. } => "history",
+            Read { .. } => "read",
+            Receipt { .. } => "receipt",
+            Approve { .. } => "approve",
+            Stop { .. } => "stop",
+            Handoff { .. } => "handoff",
+            Claim { .. } => "claim",
+            Finish { .. } => "finish",
+            Status { .. } => "status",
+            Metrics => "metrics",
+            Logs => "logs",
+            Share { .. } => "share",
+            Skills { .. } => "skills",
+            Fetch { .. } => "fetch",
+            InstallSkill { .. } => "install_skill",
+            RevokeSkill { .. } => "revoke_skill",
+            RunSkill { .. } => "run_skill",
+            Shutdown => "shutdown",
+        }
+    }
+}
