@@ -1,0 +1,323 @@
+name: Release
+
+# A pushed v* tag publishes. workflow_dispatch is a dry run: it checks, builds,
+# signs and verifies the files and the image, but creates no release and pushes
+# no image. Its file attestations are still recorded for the repository.
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_TERM_COLOR: always
+
+jobs:
+  metadata:
+    name: Check version and changelog
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      version: ${{ steps.check.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+      - id: check
+        run: |
+          set -euo pipefail
+          metadata=$(cargo metadata --format-version 1 --no-deps --locked)
+          version=$(jq --raw-output --exit-status '.packages[] | select(.name == "horon-network") | .version' <<< "$metadata")
+          jq --exit-status --arg version "$version" 'all(.packages[]; .version == $version)' <<< "$metadata" > /dev/null ||
+            { echo "::error::workspace packages do not all have version $version"; exit 1; }
+          if [[ $GITHUB_EVENT_NAME == push && $GITHUB_REF_NAME != "v$version" ]]; then
+            echo "::error::tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+          # The release notes are the CHANGELOG.md section for this version.
+          awk -v heading="## [$version]" '
+            index($0, "## [") == 1 { inside = index($0, heading) == 1; next }
+            /^\[[^]]+\]: / { next }
+            inside
+          ' CHANGELOG.md > release-notes.md
+          grep --quiet '[^[:space:]]' release-notes.md ||
+            { echo "::error::CHANGELOG.md has no notes under '## [$version]'"; exit 1; }
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-notes
+          path: release-notes.md
+          if-no-files-found: error
+
+  checks:
+    needs: metadata
+    uses: ./.github/workflows/ci.yml
+
+  build:
+    name: Build ${{ matrix.target }}
+    needs: [metadata, checks]
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            suffix: ''
+          - os: macos-26
+            target: aarch64-apple-darwin
+            suffix: ''
+          - os: windows-2025
+            target: x86_64-pc-windows-msvc
+            suffix: .exe
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    env:
+      TARGET: ${{ matrix.target }}
+      SUFFIX: ${{ matrix.suffix }}
+      VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # No build cache: release binaries come from a clean build.
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+      - uses: taiki-e/install-action@72c3ce8c13229c05980c8b8d810f42bc12148908 # v2.91.12
+        with:
+          tool: cargo-cyclonedx@0.5.10
+      - run: cargo build --release --locked --package horon-network --target "$TARGET"
+        shell: bash
+      - name: Package binary and SBOM
+        shell: bash
+        run: |
+          set -euo pipefail
+          asset="horon-network-$TARGET$SUFFIX"
+          mkdir dist
+          cp "target/$TARGET/release/horon-network$SUFFIX" "dist/$asset"
+          reported=$("dist/$asset" --version | tr -d '\r')
+          [[ $reported == "horon-network $VERSION" ]] ||
+            { echo "::error::$asset --version printed '$reported'"; exit 1; }
+          cargo cyclonedx --manifest-path crates/cli/Cargo.toml --format json --spec-version 1.5 \
+            --target "$TARGET" --override-filename "horon-network-$TARGET.cdx"
+          cp "crates/cli/horon-network-$TARGET.cdx.json" dist/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: binary-${{ matrix.target }}
+          path: dist/
+          if-no-files-found: error
+
+  sign:
+    name: Checksum, sign and verify files
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: binary-*
+          path: dist
+          merge-multiple: true
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum horon-network-* > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - name: Attest build provenance
+        id: provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/*
+      - name: Attest Linux SBOM
+        id: sbom-linux
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/horon-network-x86_64-unknown-linux-gnu
+          sbom-path: dist/horon-network-x86_64-unknown-linux-gnu.cdx.json
+      - name: Attest macOS SBOM
+        id: sbom-macos
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/horon-network-aarch64-apple-darwin
+          sbom-path: dist/horon-network-aarch64-apple-darwin.cdx.json
+      - name: Attest Windows SBOM
+        id: sbom-windows
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: dist/horon-network-x86_64-pc-windows-msvc.exe
+          sbom-path: dist/horon-network-x86_64-pc-windows-msvc.cdx.json
+      - name: Verify signatures and keep the bundles for offline use
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PROVENANCE: ${{ steps.provenance.outputs.bundle-path }}
+          SBOM_LINUX: ${{ steps.sbom-linux.outputs.bundle-path }}
+          SBOM_MACOS: ${{ steps.sbom-macos.outputs.bundle-path }}
+          SBOM_WINDOWS: ${{ steps.sbom-windows.outputs.bundle-path }}
+        run: |
+          set -euo pipefail
+          verify() {
+            gh attestation verify "$@" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          }
+          for file in dist/*; do
+            verify "$file"
+          done
+          for binary in dist/horon-network-x86_64-unknown-linux-gnu \
+            dist/horon-network-aarch64-apple-darwin \
+            dist/horon-network-x86_64-pc-windows-msvc.exe; do
+            verify "$binary" --predicate-type https://cyclonedx.org/bom
+          done
+          cp "$PROVENANCE" dist/provenance.sigstore.json
+          cp "$SBOM_LINUX" dist/sbom-x86_64-unknown-linux-gnu.sigstore.json
+          cp "$SBOM_MACOS" dist/sbom-aarch64-apple-darwin.sigstore.json
+          cp "$SBOM_WINDOWS" dist/sbom-x86_64-pc-windows-msvc.sigstore.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-assets
+          path: dist/
+          if-no-files-found: error
+
+  image:
+    name: Build and verify image
+    needs: [metadata, checks]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    outputs:
+      name: ${{ steps.name.outputs.name }}
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: name
+        run: echo "name=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          load: true
+          tags: horon-network:candidate
+      - uses: ./.github/actions/docker-smoke
+        with:
+          image: horon-network:candidate
+
+      # Pushed by digest only; the publish job adds tags after everything verifies.
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        if: github.event_name == 'push'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - id: push
+        if: github.event_name == 'push'
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          provenance: false
+          outputs: type=image,name=${{ steps.name.outputs.name }},push-by-digest=true,name-canonical=true,push=true
+      - name: Pull the pushed digest
+        if: github.event_name == 'push'
+        env:
+          REFERENCE: ${{ steps.name.outputs.name }}@${{ steps.push.outputs.digest }}
+        run: docker pull "$REFERENCE"
+      - uses: ./.github/actions/docker-smoke
+        if: github.event_name == 'push'
+        with:
+          image: ${{ steps.name.outputs.name }}@${{ steps.push.outputs.digest }}
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        if: github.event_name == 'push'
+        with:
+          subject-name: ${{ steps.name.outputs.name }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Verify image signature
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REFERENCE: ${{ steps.name.outputs.name }}@${{ steps.push.outputs.digest }}
+        run: |
+          gh attestation verify "oci://$REFERENCE" --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+            --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+
+  publish:
+    needs: [metadata, sign, image]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      packages: write
+      attestations: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      VERSION: ${{ needs.metadata.outputs.version }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-assets
+          path: dist
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-notes
+      - name: Create or refresh the draft release
+        run: |
+          set -euo pipefail
+          if draft=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft 2> /dev/null); then
+            [[ $draft == true ]] || { echo "::error::$GITHUB_REF_NAME is already published"; exit 1; }
+            gh release upload "$GITHUB_REF_NAME" dist/* --clobber
+          else
+            flags=(--draft --verify-tag --title "$GITHUB_REF_NAME" --notes-file release-notes.md)
+            [[ $VERSION == *-* ]] && flags+=(--prerelease)
+            gh release create "$GITHUB_REF_NAME" dist/* "${flags[@]}"
+          fi
+      - name: Verify the assets as uploaded
+        run: |
+          set -euo pipefail
+          gh release download "$GITHUB_REF_NAME" --dir uploaded
+          cd uploaded
+          sha256sum --check --strict SHA256SUMS
+          for file in SHA256SUMS horon-network-*; do
+            gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
+              --source-ref "$GITHUB_REF" --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          done
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - name: Tag the verified image
+        env:
+          IMAGE: ${{ needs.image.outputs.name }}
+          DIGEST: ${{ needs.image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          tags=(--tag "$IMAGE:$VERSION")
+          [[ $VERSION == *-* ]] || tags+=(--tag "$IMAGE:latest")
+          docker buildx imagetools create "${tags[@]}" "$IMAGE@$DIGEST"
+      - name: Publish the release
+        run: gh release edit "$GITHUB_REF_NAME" --draft=false

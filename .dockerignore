@@ -1,0 +1,10 @@
+.git
+.github
+.hyper
+.horon
+**/target
+**/.env*
+**/*.key
+**/*.pem
+**/*.db*
+**/.DS_Store

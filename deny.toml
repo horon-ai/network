@@ -1,0 +1,50 @@
+# CI runs `cargo deny check licenses bans sources`; advisories are checked by `cargo audit`.
+[graph]
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+]
+all-features = true
+
+[licenses]
+allow = [
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "CDLA-Permissive-2.0", # webpki-roots certificate data
+    "ISC",
+    "MIT",
+    "Unicode-3.0",
+    "Zlib",
+]
+confidence-threshold = 0.9
+
+[bans]
+# Reject new splits. These exact lockfile entries are required by incompatible
+# upstream major versions. They remain covered by the RustSec and license jobs.
+multiple-versions = "deny"
+skip = [
+    # axum/reqwest and hyper-util
+    { name = "base64", version = "=0.22.1" },
+    # WebSocket SHA-1 handshake and the RustCrypto 0.11 family
+    { name = "block-buffer", version = "=0.10.4" },
+    { name = "cpufeatures", version = "=0.2.17" },
+    { name = "crypto-common", version = "=0.1.7" },
+    { name = "digest", version = "=0.10.7" },
+    # ring, WebSocket randomness, and RustCrypto use different RNG traits
+    { name = "getrandom", version = "=0.2.17" },
+    { name = "getrandom", version = "=0.3.4" },
+    { name = "rand_core", version = "=0.9.5" },
+    # Procedural macros, TLS roots, and Windows platform bindings
+    { name = "syn", version = "=2.0.119" },
+    { name = "webpki-roots", version = "=0.26.11" },
+    { name = "windows-link", version = "=0.2.1" },
+    { name = "windows-sys", version = "=0.61.2" },
+]
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

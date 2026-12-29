@@ -1,0 +1,37 @@
+name: Docker smoke test
+description: Initialize a fresh volume, start the relay from it and check /health.
+inputs:
+  image:
+    description: Image reference that already exists locally
+    required: true
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+      run: |
+        set -euo pipefail
+        volume="horon-smoke-$GITHUB_RUN_ID"
+        container="horon-smoke-$GITHUB_RUN_ID"
+        cleanup() {
+          docker logs "$container" || true
+          docker rm --force "$container" || true
+          docker volume rm --force "$volume"
+        }
+        trap cleanup EXIT
+
+        docker volume create "$volume"
+        docker run --rm --volume "$volume:/data" "$IMAGE" --home /data setup --no-start
+        docker run --detach --name "$container" --volume "$volume:/data" \
+          --publish 127.0.0.1:8787:8787 "$IMAGE"
+
+        # The image HEALTHCHECK must pass, and the published port must answer.
+        for _ in $(seq 60); do
+          status=$(docker inspect --format '{{.State.Health.Status}}' "$container")
+          [[ $status == healthy ]] && break
+          sleep 1
+        done
+        [[ $status == healthy ]] || { echo "::error::container health is $status"; exit 1; }
+        curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8787/health |
+          jq --exit-status '.ok == true'
