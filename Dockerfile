@@ -7,7 +7,7 @@ FROM debian:trixie-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a63
 LABEL org.opencontainers.image.source="https://github.com/horon-ai/network" \
       org.opencontainers.image.licenses="MIT"
 RUN apt-get update \
-    && apt-get install --yes --no-install-recommends ca-certificates curl tini \
+    && apt-get install --yes --no-install-recommends ca-certificates tini \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --system --uid 10001 --user-group --home-dir /data --no-create-home horon \
     && install --directory --owner horon --group horon --mode 0700 /data
@@ -17,7 +17,7 @@ USER 10001:10001
 VOLUME ["/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --start-interval=1s \
-    CMD ["curl", "--fail", "--silent", "--show-error", "--output", "/dev/null", "http://127.0.0.1:8787/health"]
+    CMD ["horon-network", "health", "--url", "http://127.0.0.1:8787"]
 # Initialize the volume once before the first start:
 #   docker run --rm -v horon:/data <image> --home /data setup --no-start
 ENTRYPOINT ["tini", "--", "horon-network"]

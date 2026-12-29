@@ -79,6 +79,12 @@ enum Cmd {
     },
     /// Start the background relay and verify its identity.
     Start,
+    /// Check relay liveness via GET /health (exits non-zero when unhealthy or draining).
+    Health {
+        /// Relay base URL (defaults to endpoint.json or http://127.0.0.1:8787).
+        #[arg(long)]
+        url: Option<String>,
+    },
     /// Check the signed connection and local agent executables.
     Doctor,
     /// Create a private local identity and print its public fingerprint for enrollment.
@@ -283,6 +289,77 @@ fn available(program: &str) -> bool {
         })
     })
 }
+async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value> {
+    const MAX_HEALTH_BODY: usize = 16 * 1024;
+    let raw = url_override
+        .or_else(|| std::env::var("HORON_NETWORK_URL").ok())
+        .or_else(|| home.endpoint().ok().map(|ep| ep.url))
+        .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
+    let trimmed = raw.trim_end_matches('/');
+    let mut builder = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(2))
+        .timeout(Duration::from_secs(3));
+    let target_url = if let Some(socket) = trimmed.strip_prefix("unix:") {
+        #[cfg(unix)]
+        {
+            ensure!(
+                socket.starts_with('/') && !socket.chars().any(char::is_control),
+                "use an absolute Unix socket path"
+            );
+            builder = builder.unix_socket(PathBuf::from(socket));
+            "http://localhost/health".to_owned()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = socket;
+            bail!("Unix sockets are only supported on macOS and Linux");
+        }
+    } else {
+        let normalized = if let Some(rest) = trimmed.strip_prefix("ws://") {
+            format!("http://{rest}")
+        } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+            format!("https://{rest}")
+        } else {
+            trimmed.to_owned()
+        };
+        let parsed = reqwest::Url::parse(&normalized).context("invalid health URL")?;
+        ensure!(
+            matches!(parsed.scheme(), "http" | "https")
+                && parsed.username().is_empty()
+                && parsed.password().is_none()
+                && parsed.query().is_none()
+                && parsed.fragment().is_none(),
+            "health URL must use http/https without credentials, query, or fragment"
+        );
+        format!("{}/health", normalized.trim_end_matches('/'))
+    };
+    let client = builder.build().context("cannot initialize HTTP client")?;
+    let mut response = client
+        .get(&target_url)
+        .send()
+        .await
+        .with_context(|| format!("relay health check failed at {target_url}"))?;
+    let status = response.status();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= MAX_HEALTH_BODY,
+            "health response exceeds {MAX_HEALTH_BODY} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let body: Value =
+        serde_json::from_slice(&bytes).context("relay returned non-JSON health body")?;
+    ensure!(
+        status.is_success() && body["ok"] == true && body["draining"] != true,
+        "relay is not healthy (HTTP {}): {}",
+        status.as_u16(),
+        body
+    );
+    Ok(body)
+}
 fn cached_client(
     home: &Home,
     actor: &str,
@@ -315,6 +392,7 @@ async fn execute(
             | Skill { .. }
             | Tool { .. }
             | Doctor
+            | Health { .. }
             | Flush
             | Completions { .. }
     ) {
@@ -353,6 +431,7 @@ async fn execute(
             Ok(Value::Null)
         }
         Start => home.start().await,
+        Health { url } => probe_health(home, url).await,
         Doctor => {
             let started = Instant::now();
             let status = cached_client(home, actor, cache)?

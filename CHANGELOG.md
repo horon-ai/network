@@ -9,6 +9,7 @@ All notable changes to this project are recorded here. The format follows
 ### Added
 
 - Zero-downtime updates and rollback: ML-DSA-65 domain-separated signed release manifests (`manifest-sign`, `update-check`, `update-status`, `update-policy`, `update`/`upgrade`, `rollback`), Unix `SO_REUSEPORT` listener handover with atomic Unix socket swap, Windows fast cutover, graceful WebSocket `1012` drain, automatic rollback on failed health/signed probes, `upgrade.lock` concurrency guard, anti-loop `failed_versions` tracking, and `setup/upgrade-audit.jsonl` logging.
+- Built-in `horon-network health` liveness probe subcommand; removed `curl` from the runtime container image to shrink image size and C-library CVE surface.
 - Release benchmark suite (`crates/cli/examples/bench.rs`) and CI release binary size tracking.
 - Release workflow manifest generation (`release-manifest.unsigned.json`, and signed `release-manifest.json` when `HORON_RELEASE_SIGNING_KEY` is configured).
 

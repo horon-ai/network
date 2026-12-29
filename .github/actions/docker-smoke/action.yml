@@ -33,5 +33,9 @@ runs:
           sleep 1
         done
         [[ $status == healthy ]] || { echo "::error::container health is $status"; exit 1; }
+        echo "Image size (bytes): $(docker image inspect "$IMAGE" --format '{{.Size}}')"
+        docker exec "$container" sh -c '! command -v curl'
+        docker exec "$container" horon-network health --url http://127.0.0.1:8787 |
+          jq --exit-status '.ok == true'
         curl --fail --silent --show-error --max-time 10 http://127.0.0.1:8787/health |
           jq --exit-status '.ok == true'

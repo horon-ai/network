@@ -70,7 +70,7 @@ docker run -d --restart unless-stopped --name horon-relay -v horon:/data -p 127.
 docker exec horon-relay horon-network --home /data doctor
 ```
 
-The image runs as UID 10001. For a bind mount ensure the directory belongs to this user with mode 0700. Publish only to the intended interface. An empty volume needs initialization once. Keep it across upgrades. The Linux x64 image can also be built locally with `docker build -t horon-network .`.
+The image runs as UID 10001 and uses the built-in `horon-network health` subcommand for its container `HEALTHCHECK` (no `curl` package in the runtime image). For a bind mount ensure the directory belongs to this user with mode 0700. Publish only to the intended interface. An empty volume needs initialization once. Keep it across upgrades. The Linux x64 image can also be built locally with `docker build -t horon-network .`.
 
 The release workflow signs the Linux image by digest. Docker also creates an OCI index when assigning version tags. The index workflow checks the tag's published release, requires exactly one Linux x64 manifest, verifies its signature against the tagged commit and attests the index separately. Verify the version with the GitHub CLI.
 
