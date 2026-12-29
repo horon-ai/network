@@ -99,7 +99,11 @@ fn command(program: &str, workdir: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(workdir);
     for (name, _) in std::env::vars_os() {
-        if name.to_string_lossy().starts_with("HORON_NETWORK_") {
+        let lossy = name.to_string_lossy();
+        if lossy
+            .get(..14)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HORON_NETWORK_"))
+        {
             command.env_remove(name);
         }
     }

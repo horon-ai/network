@@ -280,20 +280,60 @@ impl Constraints {
 impl Step {
     fn apply<'a>(&self, text: Cow<'a, str>) -> Result<Cow<'a, str>> {
         let result = match self {
-            Self::Trim {} => text.trim().to_owned(),
+            Self::Trim {} => match text {
+                Cow::Borrowed(s) => return Ok(Cow::Borrowed(s.trim())),
+                Cow::Owned(s) => {
+                    let trimmed = s.trim();
+                    if trimmed.len() == s.len() {
+                        return Ok(Cow::Owned(s));
+                    }
+                    trimmed.to_owned()
+                }
+            },
             Self::Lowercase {} => text.to_lowercase(),
             Self::Uppercase {} => text.to_uppercase(),
-            Self::CollapseWhitespace {} => text.split_whitespace().collect::<Vec<_>>().join(" "),
+            Self::CollapseWhitespace {} => {
+                let mut out = String::with_capacity(text.len());
+                for (index, word) in text.split_whitespace().enumerate() {
+                    if index > 0 {
+                        out.push(' ');
+                    }
+                    out.push_str(word);
+                }
+                out
+            }
             Self::Replace { from, to } => {
                 // Sized before allocating: repeated replacement grows geometrically.
                 let count = text.matches(from.as_str()).count();
-                ensure_size(text.len() - count * from.len() + count * to.len())?;
+                if count == 0 {
+                    return Ok(text);
+                }
+                let removed = count.checked_mul(from.len()).context("size overflow")?;
+                let added = count.checked_mul(to.len()).context("size overflow")?;
+                let final_len = text
+                    .len()
+                    .checked_sub(removed)
+                    .and_then(|base| base.checked_add(added))
+                    .context("size overflow")?;
+                ensure_size(final_len)?;
                 text.replace(from, to)
             }
-            Self::Prefix { text: prefix } => [prefix.as_str(), &text].concat(),
-            Self::Suffix { text: suffix } => [&text, suffix.as_str()].concat(),
+            Self::Prefix { text: prefix } => {
+                ensure_size(text.len().saturating_add(prefix.len()))?;
+                [prefix.as_str(), &text].concat()
+            }
+            Self::Suffix { text: suffix } => {
+                ensure_size(text.len().saturating_add(suffix.len()))?;
+                [&text, suffix.as_str()].concat()
+            }
             Self::Truncate { max_chars } => match text.char_indices().nth(*max_chars) {
-                Some((end, _)) => text[..end].to_owned(),
+                Some((end, _)) => match text {
+                    Cow::Borrowed(s) => return Ok(Cow::Borrowed(&s[..end])),
+                    Cow::Owned(mut s) => {
+                        s.truncate(end);
+                        return Ok(Cow::Owned(s));
+                    }
+                },
                 None => return Ok(text),
             },
         };

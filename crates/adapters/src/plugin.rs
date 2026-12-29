@@ -75,6 +75,13 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
         plugin.command.is_absolute(),
         "plugin command must be an absolute path"
     );
+    // Windows runs batch files through `cmd.exe`, which is a shell.
+    ensure!(
+        !plugin.command.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
+        }),
+        "plugin command must not be a batch file"
+    );
     ensure!(
         plugin
             .env

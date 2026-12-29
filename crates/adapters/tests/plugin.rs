@@ -87,8 +87,12 @@ async fn only_listed_environment_variables_reach_a_plugin() {
 
 #[tokio::test]
 async fn unsafe_plugin_declarations_are_rejected() {
+    let batch = std::env::temp_dir().join("helper.bat");
+    let cmd_script = std::env::temp_dir().join("helper.CMD");
     for (plugin, expected) in [
         (json!({"command": "plugin-fixture"}), "absolute path"),
+        (json!({"command": batch}), "batch file"),
+        (json!({"command": cmd_script}), "batch file"),
         (
             json!({"command": fixture(), "api_key": "private detail"}),
             "invalid plugin config",
