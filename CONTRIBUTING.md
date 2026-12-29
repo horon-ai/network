@@ -21,11 +21,10 @@ The tests create private temporary homes. A local developer may run `cargo run -
 
 Keep wire changes in `crypto` and `sdk`, authorization and persistent invariants in `core`, subprocess contracts in `adapters` and `tools`, and installation ownership in `setup`. Add a consumer-facing regression test for every new invariant. A tool must reserve a turn before doing work and keep its output separate from instructions. Review dependency changes in `Cargo.lock`. The duplicate-version policy lists exact legacy versions required by incompatible upstream dependencies. Reassess each entry on upgrades.
 
-For a release, update the workspace version and `CHANGELOG.md`, run CI and dispatch the Release workflow as a rehearsal. Verify the native builds, SBOMs and attestations. Push the matching `vX.Y.Z` tag only after review. The release workflow verifies uploaded artifacts in a draft before publication. Never move a published tag. Ship a patch version for a correction.
-
 ## Release checklist
 
 1. Update all workspace versions and the changelog. Keep the English and Korean README samples in sync. Merge the reviewed change to `dev` and wait for CI.
 2. Run `gh workflow run release.yml --ref dev`. Review each platform, the file attestations and the container smoke test. A rehearsal creates attestations but leaves the registry and GitHub Releases untouched.
-3. On a clean checkout of that exact commit, run `scripts/tag-release.sh`. It checks the latest CI and rehearsal on `dev` and refuses an existing tag. After approval, `scripts/tag-release.sh --publish` pushes an annotated version tag. This triggers publication.
-4. Watch the tag run, then download and [verify the release](docs/index.md#verify-a-release). If publication stopped at a draft, repair the cause and rerun the failed jobs on the same commit. Never replace published files or force a tag.
+3. macOS tests run on Intel. Download the signed `release-assets` from the rehearsal, verify their checksums, SBOMs and attestations, and run `setup`, `doctor` and `shutdown` in a fresh home on Apple silicon before tagging.
+4. On a clean checkout of that exact commit, run `scripts/tag-release.sh`. It checks the latest CI and rehearsal on `dev` and refuses an existing tag. After approval, `scripts/tag-release.sh --publish` pushes an annotated version tag. This triggers publication.
+5. Watch the tag run, then download and [verify the release](docs/index.md#verify-a-release). If publication stopped at a draft, repair the cause and rerun the failed jobs on the same commit. Never replace published files or force a tag. Ship a patch version for corrections.

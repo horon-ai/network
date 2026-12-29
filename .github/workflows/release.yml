@@ -85,7 +85,7 @@ jobs:
           - os: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
             suffix: ''
-          - os: macos-15
+          - os: macos-26-intel
             target: aarch64-apple-darwin
             suffix: ''
           - os: windows-2025
@@ -118,9 +118,17 @@ jobs:
           asset="horon-network-$TARGET$SUFFIX"
           mkdir dist
           cp "target/$TARGET/release/horon-network$SUFFIX" "dist/$asset"
-          reported=$("dist/$asset" --version | tr -d '\r')
-          [[ $reported == "horon-network $VERSION" ]] ||
-            { echo "::error::$asset --version printed '$reported'"; exit 1; }
+          if [[ "$TARGET" == aarch64-apple-darwin && $(uname -m) == x86_64 ]]; then
+            # Native Intel tests run in checks. Verify the cross-built Mach-O
+            # here and exercise the signed dry-run binary on Apple silicon.
+            lipo "dist/$asset" -verify_arch arm64
+            codesign --verify --strict "dist/$asset"
+            cargo check --locked --tests --package horon-network --target "$TARGET"
+          else
+            reported=$("dist/$asset" --version | tr -d '\r')
+            [[ $reported == "horon-network $VERSION" ]] ||
+              { echo "::error::$asset --version printed '$reported'"; exit 1; }
+          fi
           cargo cyclonedx --manifest-path crates/cli/Cargo.toml --format json --spec-version 1.5 \
             --target "$TARGET" --override-filename "horon-network-$TARGET.cdx"
           cp "crates/cli/horon-network-$TARGET.cdx.json" dist/
