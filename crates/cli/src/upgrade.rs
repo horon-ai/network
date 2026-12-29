@@ -127,11 +127,7 @@ async fn load_manifest_bytes(source: &str) -> Result<Vec<u8>> {
     fs::read(path).with_context(|| format!("cannot read {}", path.display()))
 }
 
-fn resolve_signer(
-    home: &Home,
-    signer_path: Option<&Path>,
-    policy: &UpdatePolicy,
-) -> Result<Public> {
+fn resolve_signer(signer_path: Option<&Path>, policy: &UpdatePolicy) -> Result<Public> {
     if let Some(path) = signer_path {
         return home::read(path)
             .with_context(|| format!("cannot read release signer public key {}", path.display()));
@@ -142,7 +138,6 @@ fn resolve_signer(
 }
 
 async fn load_verified_manifest(
-    home: &Home,
     manifest_override: Option<&str>,
     signer_override: Option<&Path>,
     policy: &UpdatePolicy,
@@ -153,7 +148,7 @@ async fn load_verified_manifest(
             "manifest source required: pass --manifest <PATH|HTTPS_URL> or configure update-policy",
         )?,
     };
-    let pinned = resolve_signer(home, signer_override, policy)?;
+    let pinned = resolve_signer(signer_override, policy)?;
     let raw = load_manifest_bytes(&source).await?;
     let signed = SignedReleaseManifest::from_bytes(&raw)?;
     signed.verify(&pinned)?;
@@ -265,7 +260,7 @@ pub async fn check_update(
     signer: Option<&Path>,
 ) -> Result<Value> {
     let policy = UpdatePolicy::load(&home.0)?;
-    let (signed, source) = load_verified_manifest(home, manifest, signer, &policy).await?;
+    let (signed, source) = load_verified_manifest(manifest, signer, &policy).await?;
     let target = current_target();
     let artifact = signed.manifest.artifact_for(target)?;
     let eligibility = signed.manifest.check_eligibility(CURRENT_VERSION, false);
@@ -436,13 +431,9 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
             manifest_verified: false,
         }
     } else {
-        let (signed, _source) = load_verified_manifest(
-            home,
-            opts.manifest.as_deref(),
-            opts.signer.as_deref(),
-            &policy,
-        )
-        .await?;
+        let (signed, _source) =
+            load_verified_manifest(opts.manifest.as_deref(), opts.signer.as_deref(), &policy)
+                .await?;
         let eligibility = signed
             .manifest
             .check_eligibility(CURRENT_VERSION, opts.allow_downgrade)?;
