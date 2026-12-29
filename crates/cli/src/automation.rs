@@ -168,9 +168,15 @@ pub async fn mcp(home: Home, actor: &str) -> Result<()> {
         let home = home.clone();
         let client = client.clone();
         async move {
-            handle(&home, &client, &name, args)
-                .await
-                .context("request failed, check membership, permissions and thread budget")
+            handle(&home, &client, &name, args).await.map_err(|err| {
+                if let Some(rejected) = err.downcast_ref::<horon_network_sdk::Rejected>() {
+                    anyhow::anyhow!("{rejected}")
+                } else {
+                    anyhow::anyhow!(
+                        "request failed, check membership, permissions and thread budget"
+                    )
+                }
+            })
         }
     })
     .await
