@@ -1,0 +1,46 @@
+name: Retry unassigned runners
+
+# Only use the default branch's workflow. Never check out a pull request with
+# this token, and never restart a job cancelled by a person or a newer push.
+on:
+  workflow_run:
+    workflows: [CI, Release]
+    types: [completed]
+
+permissions:
+  actions: write
+  checks: read
+  contents: read
+
+jobs:
+  retry:
+    if: >-
+      github.event.workflow_run.run_attempt < 4 &&
+      github.event.workflow_run.conclusion != 'success' &&
+      github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Retry only an unassigned job on the current revision
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          run=$(gh api "$api/actions/runs/$RUN_ID")
+          jq -e --argjson n "$ATTEMPT" '.run_attempt == $n and .status == "completed"' <<< "$run" >/dev/null || exit 0
+          workflow=$(jq -r .workflow_id <<< "$run")
+          branch=$(jq -r .head_branch <<< "$run")
+          event=$(jq -r .event <<< "$run")
+          latest=$(gh api -X GET "$api/actions/workflows/$workflow/runs" -f branch="$branch" -f event="$event" -F per_page=1 --jq '.workflow_runs[0].id')
+          [[ $latest == "$RUN_ID" ]] || exit 0
+          jobs=$(gh api "$api/actions/runs/$RUN_ID/jobs?per_page=100" --jq '.jobs[] | select(.conclusion == "cancelled" and (.runner_name // "") == "") | .id')
+          for job in $jobs; do
+            reason=$(gh api "$api/check-runs/$job/annotations" --jq '.[].message')
+            if [[ $reason == *'was not acquired by Runner'* ]]; then
+              gh api --method POST "$api/actions/jobs/$job/rerun"
+              exit 0
+            fi
+          done

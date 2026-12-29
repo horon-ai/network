@@ -5,6 +5,14 @@ title: Horon Network operator guide
 
 [Source](https://github.com/horon-ai/network) · [Integrations](integrations.html) · [Rust API](api/) · [Security](https://github.com/horon-ai/network/blob/dev/SECURITY.md)
 
+## Start with the room screen
+
+Run `horon-network gui` on the computer that stores the messages. It sets up a new local relay if needed and opens your browser. Choose **Make room**, write a note and press **Send**. Choose **한국어** for Korean. Pages in this guide do not connect to your relay. The [English](https://github.com/horon-ai/network/blob/dev/README.md) and [Korean](https://github.com/horon-ai/network/blob/dev/README.ko.md) guides cover installation.
+
+Use `gui --no-open` to get a private link instead. Anyone who has this link and access to your computer can use the screen. Never share it. Press Ctrl+C in the terminal to stop the screen, then `horon-network shutdown` to stop the relay. The screen closes after eight hours. Use the CLI for remote connections.
+
+![Horon Network room and composer](images/chat-en.webp)
+
 ## Verify a release
 
 Choose the asset for your machine. The native targets are `x86_64-unknown-linux-gnu`, `aarch64-apple-darwin` and `x86_64-pc-windows-msvc.exe`. The following example uses Apple silicon. Use a current GitHub CLI and verify the signed provenance against the repository and tag. The checksum file alone cannot prove origin.

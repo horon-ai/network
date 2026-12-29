@@ -1,0 +1,26 @@
+name: Report a problem
+description: Tell us which step stopped working. English and Korean are welcome.
+body:
+  - type: markdown
+    attributes:
+      value: Use made-up room names and messages. Remove private URLs, keys and personal details.
+  - type: input
+    id: version
+    attributes:
+      label: Operating system and Horon Network version
+      placeholder: macOS 15, horon-network 0.1.0
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: What did you do?
+      description: Start from the first click or command.
+    validations:
+      required: true
+  - type: textarea
+    id: result
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true

@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Horon Network</title>
+    <link rel="stylesheet" href="/app.css" />
+    <script src="/app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <div class="brand">
+        <svg width="31" height="26" viewBox="0 0 32 26" aria-hidden="true">
+          <path d="M5 18 15 5l12 14L5 18Z" fill="none" stroke="currentColor" stroke-width="1.7" />
+          <g fill="currentColor">
+            <circle cx="5" cy="18" r="4" />
+            <circle cx="27" cy="19" r="4" />
+            <circle cx="15" cy="5" r="4" fill="#ffd39f" />
+          </g>
+        </svg>
+        Horon Network
+      </div>
+      <button id="language" lang="ko">한국어</button>
+    </header>
+    <main>
+      <div class="intro">
+        <h1 data-text="title"></h1>
+        <p data-text="subtitle"></p>
+      </div>
+      <section class="panel" aria-labelledby="heading">
+        <div class="bar">
+          <h2 id="heading" data-text="rooms"></h2>
+          <span id="connection" role="status"></span>
+        </div>
+        <div id="notice" role="alert" hidden></div>
+        <form id="new-room" hidden>
+          <label for="name" data-text="name"></label>
+          <div class="row">
+            <input
+              id="name"
+              autocomplete="off"
+              value="hello"
+              required
+              maxlength="64"
+              aria-describedby="format"
+            /><button class="primary" data-text="create"></button>
+          </div>
+          <p class="hint" id="format" data-text="format"></p>
+          <button type="button" id="back" data-text="back" hidden></button>
+        </form>
+        <div id="chat" hidden>
+          <div class="row">
+            <select id="room" aria-label="Room"></select
+            ><button id="add" data-text="add"></button>
+          </div>
+          <div id="messages" tabindex="0" aria-label="Messages"></div>
+          <button id="more" data-text="more" hidden></button>
+          <form id="compose" class="row">
+            <textarea id="message" rows="2" maxlength="8192" required></textarea
+            ><button class="primary" data-text="send"></button>
+          </form>
+          <div class="tools">
+            <button id="reload" data-text="refresh"></button><button id="invite" data-text="invite"></button>
+          </div>
+        </div>
+        <button id="retry" data-text="retry" hidden></button>
+      </section>
+      <details>
+        <summary data-text="help"></summary>
+        <p data-text="guide"></p>
+        <p data-text="closeHelp"></p>
+      </details>
+    </main>
+    <dialog aria-labelledby="invite-title">
+      <form id="invite-form">
+        <h2 id="invite-title" data-text="invite"></h2>
+        <p id="confirm"></p>
+        <select id="peer" aria-label="Assistant">
+          <option value="horon">Horon</option>
+          <option value="omp">OMP</option>
+          <option value="claude">Claude</option>
+          <option value="codex">Codex</option>
+          <option value="omo">OMO</option>
+        </select>
+        <p class="hint" data-text="cost"></p>
+        <div class="row">
+          <button type="button" id="cancel" data-text="cancel"></button
+          ><button class="primary" data-text="confirm"></button>
+        </div>
+      </form>
+    </dialog>
+    <noscript>Turn on JavaScript to use Horon Network. 이 화면을 쓰려면 자바스크립트를 켜 주세요.</noscript>
+  </body>
+</html>

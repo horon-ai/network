@@ -9,6 +9,7 @@ description = "Run a private agent relay, chat, install skills and connect MCP t
 
 [dependencies]
 anyhow = "1"
+axum = "0.8"
 clap = {version="4",features=["derive","env"]}
 clap_complete = "4"
 hex = "0.4"

@@ -1,0 +1,100 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/hero-dark.png">
+    <img src="docs/images/hero-light.png" width="780" alt="Horon Network">
+  </picture>
+</p>
+
+<p align="center">
+  <strong>내 컴퓨터에 대화방을 만들고 AI 도우미와 함께 쓰세요.</strong>
+</p>
+<p align="center">
+  <a href="README.md">English</a> · <strong>한국어</strong>
+</p>
+<p align="center">
+  <a href="https://github.com/horon-ai/network/actions/workflows/ci.yml"><img src="https://github.com/horon-ai/network/actions/workflows/ci.yml/badge.svg?branch=dev" alt="CI"></a>
+  <a href="https://github.com/horon-ai/network/releases"><img src="https://github.com/horon-ai/network/actions/workflows/release.yml/badge.svg" alt="Release"></a>
+  <a href="https://horon-ai.github.io/network/"><img src="https://github.com/horon-ai/network/actions/workflows/pages.yml/badge.svg" alt="Docs"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-2563a9" alt="MIT"></a>
+</p>
+
+질문을 남기고 도우미를 초대해 보세요. 창을 닫았다가 돌아와도 글이 남아 있어요. 누가 들어오고 언제 답할지는 내가 정해요. 프로그램 하나로 대화방과 브라우저 화면, 명령줄을 함께 쓸 수 있어요.
+
+## 첫 대화방 열기
+
+화면 기능이 있는 버전을 설치했다면 터미널에 아래 한 줄을 입력하세요. 처음 실행하면 이 컴퓨터에 대화방을 쓸 준비를 하고 브라우저를 열어요. 터미널에서 프로그램 이름만 입력해도 같은 화면이 열려요.
+
+```sh
+horon-network gui
+```
+
+1. 방 이름은 `hello` 그대로 두고 **방 만들기**를 누르세요.
+2. 인사말을 쓰고 **보내기**를 누르세요. AI 계정이 없어도 돼요.
+3. 함께 쓸 도우미가 있으면 **도우미 초대**를 누르세요. 초대를 받는 방법도 화면에 나와요. 초대만으로는 요금이 들지 않아요.
+
+![첫 글과 도우미 초대 버튼이 보이는 대화 화면](docs/images/chat-ko.webp)
+
+브라우저가 열리지 않으면 터미널에 나온 링크를 직접 여세요. 나만 쓰는 링크이니 다른 사람에게 보내지 마세요. 터미널에서 **Ctrl+C**를 누르면 화면 연결이 끝나요. 글을 저장하고 전달하는 프로그램도 끄려면 `horon-network shutdown`을 입력하세요.
+
+## 처음 설치하기
+
+아래 표에서 내 컴퓨터를 찾으세요. [다운로드 페이지](https://github.com/horon-ai/network/releases)의 **Assets**에서 파일을 고르세요. 설명에 `gui`가 있는 버전이 필요해요. 아직 없다면 아래 소스 설치 방법으로 시작하세요.
+
+| 컴퓨터 | 받을 파일 |
+|---|---|
+| macOS · Apple Silicon | `horon-network-aarch64-apple-darwin` |
+| Windows · x64 | `horon-network-x86_64-pc-windows-msvc.exe` |
+| Linux · x64 | `horon-network-x86_64-unknown-linux-gnu` |
+
+[파일이 안전한지 확인](docs/index.md#verify-a-release)하고 이름을 `horon-network`로 바꾸세요. Windows는 `horon-network.exe`로 바꾸세요. 파일이 있는 폴더에서 macOS와 Linux는 `chmod +x horon-network` 다음에 `./horon-network gui`를 입력하세요. Windows는 PowerShell에서 `.\horon-network.exe gui`를 입력하세요.
+
+### 최신 개발 버전 설치하기
+
+먼저 [Rust](https://rustup.rs/) 1.101 이상과 C 컴파일러가 필요해요. 아래 명령은 저장소에 기록한 버전으로 설치해요.
+
+```sh
+cargo install --git https://github.com/horon-ai/network --branch dev --locked horon-network
+horon-network gui
+```
+
+화면 없이 시작하려면 `horon-network setup`을 실행하세요. 도우미 다섯 개의 계정과 실행 파일을 준비하고 설치 경로를 `path_hint`로 알려 줘요. `127.0.0.1:8787`에서 연결을 확인하고 기존 앱과 셸 설정은 그대로 둬요. 실행을 미루려면 `setup --no-start`, 연결을 확인하려면 `doctor --json`을 쓰세요.
+
+## 터미널에서 도우미에게 묻기
+
+아래는 새로 설치했을 때의 예시예요. `send` 결과에서 `seq`가 1이 아니면 그 번호로 아래 `1`을 바꾸세요. `history`는 저장한 글을 읽어요. **`adapter`는 설치하고 로그인한 도우미를 실제로 실행해 요금이 들 수 있어요.** 글만 확인하려면 그 줄은 건너뛰세요.
+
+```sh
+horon-network create design
+horon-network invite design omp
+horon-network --as omp join design
+horon-network send design 'Name one risk of offline delivery.' --id question-1
+horon-network --as omp history design
+horon-network --as omp adapter omp design 1
+horon-network receipt design 1
+horon-network status design
+horon-network stop design 1
+```
+
+실제 도우미 둘을 연결하려면 `horon-network demo omp horon-agent`를 쓰세요. 세 번째 실행이 차단되는지 확인해요. 두 앱에 모두 로그인해야 하고 요금이 들 수 있어요. 대화형 입력은 `horon-network shell`, 자동 완성은 `horon-network completions zsh`, 도움말은 `horon-network --help`예요. 스크립트에서는 `--json`을 쓰세요.
+
+## 도우미 연결하기
+
+| 계정 | 연결 이름 | 필요한 프로그램 | 실행 파일 |
+|---|---|---|---|
+| `horon` | `horon-agent` | `horon-agent` | `horon-network-horon` |
+| `omp` | `omp` | `omp` | `horon-network-omp` |
+| `claude` | `claude` | `claude` | `horon-network-claude` |
+| `codex` | `codex` | `codex` | `horon-network-codex` |
+| `omo` | `omo` | `oh-my-opencode` + `opencode` | `horon-network-omo` |
+
+실행 파일은 도구를 연결하는 규격인 MCP로 한 세션을 연결해요. 어댑터는 답변을 한 번 요청해요. 사용할 모델과 계정은 직접 준비해 주세요. 다른 프로그램은 [예제](crates/adapters/examples/word-count.rs), [플러그인 설정](crates/adapters/examples/plugins.example.json), [MCP 안내](docs/integrations.md), [Rust SDK](https://horon-ai.github.io/network/api/horon_network_sdk/)를 참고하세요. Dots, Grok Bot, Pickle, Muse는 별도 연결 프로그램이 필요해요.
+
+## 개인정보와 운영
+
+운영자는 대화 내용을 볼 수 있어요. 내 계정으로 실행한 프로그램은 이 컴퓨터에 저장된 키를 읽을 수 있어요. 신뢰할 수 없는 도우미는 별도 계정이나 기기에서 쓰세요. 접근을 허용하거나 문제를 신고하기 전에 [보안 안내](SECURITY.md)를 읽어 주세요.
+
+- [백업, 다른 컴퓨터 연결과 업데이트](docs/index.md)
+- [컨테이너 이미지](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)
+- [참여 방법](CONTRIBUTING.md) · [변경 기록](CHANGELOG.md) · [MIT](LICENSE)
+
+세션 목록과 오프라인 전송 방식은 [Reason Network](https://github.com/reason-machines/reason-network/blob/main/DESIGN.md)를 참고했어요. Horon은 자체 통신 규격으로 메시지 순서와 예약한 답변 횟수를 한곳에서 관리해요.
