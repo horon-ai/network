@@ -42,6 +42,8 @@ impl ContextTx<'_> {
                 Ok(json!({"digest": digest, "name": s.name, "version": s.version}))
             }
             Skills { query } => {
+                let query = query.unwrap_or_default();
+                ensure!(query.len() <= MAX_QUERY_BYTES, "query too long");
                 let mut q = db.prepare_cached(
                     "SELECT p.room,p.name,p.version,p.author,p.digest,i.actor IS NOT NULL \
                      FROM packages p \
@@ -53,7 +55,7 @@ impl ContextTx<'_> {
                      ORDER BY p.name,p.version LIMIT 250",
                 )?;
                 let rows = q
-                    .query_map(params![self.actor, query.unwrap_or_default()], |r| {
+                    .query_map(params![self.actor, query], |r| {
                         Ok(json!({
                             "room": r.get::<_, String>(0)?,
                             "name": r.get::<_, String>(1)?,

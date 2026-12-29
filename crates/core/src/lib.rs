@@ -17,6 +17,8 @@ use zeroize::Zeroizing;
 const SCHEMA_VERSION: i64 = 1;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE_CAPACITY: usize = 64;
+const REPLAY_RETENTION_SECS: i64 = 300;
+const MAX_QUERY_BYTES: usize = 256;
 
 const INDEXES_V1: &str = "
 CREATE INDEX IF NOT EXISTS replies ON messages(parent,seq) WHERE parent IS NOT NULL;
@@ -167,10 +169,10 @@ impl Store {
             .optional()?
             .context("identity rejected")?;
         tx.prepare_cached("DELETE FROM replay WHERE stamp < ?1")?
-            .execute([at - 90])?;
+            .execute([at - REPLAY_RETENTION_SECS])?;
         ensure!(
             tx.prepare_cached("INSERT OR IGNORE INTO replay VALUES(?1,?2)")?
-                .execute(params![req.nonce, req.time])?
+                .execute(params![req.nonce, req.time.max(at)])?
                 == 1,
             "replayed request"
         );
@@ -274,7 +276,10 @@ impl ContextTx<'_> {
                 self.admin()?;
                 valid_id(&id)?;
                 valid_hash(&fingerprint)?;
-                ensure!(capability.len() <= 256, "capability too long");
+                ensure!(
+                    capability.len() <= 256 && !capability.chars().any(char::is_control),
+                    "capability must be up to 256 printable bytes"
+                );
                 db.prepare_cached(
                     "INSERT INTO actors(id,fingerprint,human,capability) VALUES(?1,?2,?3,?4)",
                 )?
@@ -300,11 +305,13 @@ impl ContextTx<'_> {
                 .execute([id])?;
             }
             Agents { query } => {
+                let query = query.unwrap_or_default();
+                ensure!(query.len() <= MAX_QUERY_BYTES, "query too long");
                 let mut q = db.prepare_cached(
                     "SELECT id, fingerprint, human, capability, CASE WHEN seen<?1 THEN 'offline' ELSE status END FROM actors WHERE instr(id,?2)>0 OR instr(capability,?2)>0 ORDER BY id LIMIT 500",
                 )?;
                 let rows = q
-                    .query_map(params![self.at - 90, query.unwrap_or_default()], |r| {
+                    .query_map(params![self.at - 90, query], |r| {
                         Ok(json!({
                             "id": r.get::<_, String>(0)?,
                             "fingerprint": r.get::<_, String>(1)?,

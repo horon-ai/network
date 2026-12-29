@@ -121,19 +121,27 @@ impl ContextTx<'_> {
             } => {
                 self.member(&room, true)?;
                 ensure!(
-                    !text.trim().is_empty() && text.len() <= 8192,
-                    "send 1 to 8192 bytes of text"
+                    !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
+                    "send 1 to 8192 bytes of text without NUL"
                 );
                 ensure!(
                     link.as_ref().is_none_or(|l| l.starts_with("https://")
+                        && l.len() > "https://".len()
                         && l.len() <= 1024
-                        && !l.contains(char::is_whitespace)),
+                        && !l.contains(char::is_whitespace)
+                        && !l.chars().any(char::is_control)),
                     "only HTTPS link metadata is accepted"
                 );
                 ensure!(
-                    attachment.as_ref().is_none_or(|n| !n.contains(['/', '\\'])
-                        && !n.chars().any(char::is_control)
-                        && n.len() <= 256),
+                    attachment.as_ref().is_none_or(|n| {
+                        let trimmed = n.trim();
+                        !trimmed.is_empty()
+                            && trimmed != "."
+                            && trimmed != ".."
+                            && !n.contains(['/', '\\', '\0'])
+                            && !n.chars().any(char::is_control)
+                            && n.len() <= 256
+                    }),
                     "attachment must be a filename"
                 );
                 if room.contains(':') {

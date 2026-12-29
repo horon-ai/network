@@ -369,3 +369,85 @@ fn skills_exclude_blocked_authors_and_receipts_list_ordered_replies() {
         .collect();
     assert_eq!(names, ["visible"]);
 }
+
+#[test]
+fn replay_survives_backward_clock_step_and_hostile_metadata_is_rejected() {
+    let (_dir, mut db) = room(1);
+    let replay_req = || Request {
+        actor: "admin".into(),
+        nonce: key("clock-step-nonce"),
+        time: 1000,
+        action: Action::Rooms,
+    };
+    db.apply(&key("admin"), replay_req(), 1090).unwrap();
+    // Advance past the 90-second window, then simulate an NTP backward step of 25 seconds.
+    call(&mut db, "admin", 1105, json!({"op":"rooms"})).unwrap();
+    assert!(db.apply(&key("admin"), replay_req(), 1080).is_err());
+
+    for bad_attachment in ["", "   ", ".", "..", "a/b", "a\\b", "bad\x1bname"] {
+        assert!(
+            call(
+                &mut db,
+                "admin",
+                1110,
+                json!({"op":"send","room":"r","text":"ok","id":"att","attachment":bad_attachment}),
+            )
+            .is_err(),
+            "accepted attachment {bad_attachment:?}"
+        );
+    }
+    for bad_link in [
+        "https://",
+        "http://example.org",
+        "https://example.org/\x1b[31m",
+        "https://example.org/a b",
+    ] {
+        assert!(
+            call(
+                &mut db,
+                "admin",
+                1110,
+                json!({"op":"send","room":"r","text":"ok","id":"lnk","link":bad_link}),
+            )
+            .is_err(),
+            "accepted link {bad_link:?}"
+        );
+    }
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            1110,
+            json!({"op":"send","room":"r","text":"bad\0nul","id":"nul"}),
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            1110,
+            json!({"op":"register","id":"ctrl","fingerprint":key("ctrl"),"capability":"chat\nfake"}),
+        )
+        .is_err()
+    );
+    let long_query = "a".repeat(257);
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            1110,
+            json!({"op":"agents","query":long_query})
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            1110,
+            json!({"op":"skills","query":long_query})
+        )
+        .is_err()
+    );
+}
