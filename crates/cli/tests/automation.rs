@@ -267,3 +267,379 @@ fn external_mcp_discover_and_tool_enforce_allowlist_and_thread_approval() {
     // Non-allowlisted tool is refused even with approval; budget is also exhausted.
     n.deny(&["--as", "omp", "tool", "lab", "1", "peer", "send", "{}"]);
 }
+
+#[test]
+fn health_and_remote_client_enrollment_and_completions_work() {
+    let n = Node::new();
+    n.setup();
+
+    let health = n.ok(&["health"]);
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["draining"], false);
+
+    let health_ws = n.ok(&["health", "--url", &format!("ws://{}", n.addr)]);
+    assert_eq!(health_ws["ok"], true);
+
+    // Unreachable port returns non-zero.
+    n.deny(&["health", "--url", "http://127.0.0.1:1"]);
+
+    // Remote client enrollment via keygen + register + connect.
+    let client_dir = tempfile::tempdir().unwrap();
+    let client_home = client_dir.path().join("client");
+    let client_cmd = || {
+        let mut cmd = Command::new(BIN);
+        cmd.arg("--home")
+            .arg(&client_home)
+            .arg("--json")
+            .env_remove("HORON_NETWORK_URL")
+            .env_remove("HORON_NETWORK_ACTOR");
+        cmd
+    };
+    let generated = decode(client_cmd().args(["keygen", "bot"]).output().unwrap());
+    let fp = generated["fingerprint"].as_str().unwrap();
+    n.ok(&["register", "bot", fp, "--capability", "chat"]);
+
+    let relay_fp = n.ok(&["doctor"])["relay"].as_str().unwrap().to_owned();
+    let ep_file = n.home.join("endpoint.json");
+    let connected = decode(
+        client_cmd()
+            .args([
+                "connect",
+                ep_file.to_str().unwrap(),
+                &relay_fp,
+                &format!("http://{}", n.addr),
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(connected["pinned"], relay_fp);
+
+    let status = decode(
+        client_cmd()
+            .args(["--as", "bot", "status"])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(status["actor"], "bot");
+    assert_eq!(status["human"], false);
+
+    // Shell completions print non-empty script.
+    let comp = n.cmd().args(["completions", "zsh"]).output().unwrap();
+    assert!(comp.status.success());
+    assert!(String::from_utf8_lossy(&comp.stdout).contains("horon-network"));
+}
+
+#[tokio::test]
+async fn gui_http_contract_enforces_token_origin_fetch_site_and_headers() {
+    let n = Node::new();
+    n.setup();
+
+    let mut gui = Command::new(BIN)
+        .arg("--home")
+        .arg(&n.home)
+        .args(["gui", "--no-open"])
+        .env_remove("HORON_NETWORK_URL")
+        .env_remove("HORON_NETWORK_ACTOR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let stderr = gui.stderr.take().unwrap();
+    let mut reader = BufReader::new(stderr);
+    let mut banner = String::new();
+    let mut link = String::new();
+    reader.read_line(&mut banner).unwrap();
+    reader.read_line(&mut link).unwrap();
+    let link = link.trim();
+    let (origin, token) = link
+        .split_once("/#")
+        .unwrap_or_else(|| panic!("unexpected gui link: {link}"));
+    assert_eq!(token.len(), 64);
+
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // Static assets carry strict hardening headers and UTF-8 charset.
+    let index = http.get(format!("{origin}/")).send().await.unwrap();
+    assert_eq!(index.status(), 200);
+    assert_eq!(index.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        index.headers().get("cross-origin-resource-policy").unwrap(),
+        "same-origin"
+    );
+    assert_eq!(
+        index.headers().get("x-content-type-options").unwrap(),
+        "nosniff"
+    );
+    assert!(index.headers().contains_key("permissions-policy"));
+
+    for asset in ["/app.css", "/app.js", "/sky.webp"] {
+        let res = http.get(format!("{origin}{asset}")).send().await.unwrap();
+        assert_eq!(res.status(), 200, "asset {asset}");
+    }
+
+    // Wrong Origin, wrong same-length token, short token, and cross-site Sec-Fetch-Site are 403.
+    let wrong_same_len = format!(
+        "{}{}",
+        if token.starts_with('0') { '1' } else { '0' },
+        &token[1..]
+    );
+    for (orig, tok, site) in [
+        ("https://evil.example", token, Some("same-origin")),
+        (origin, wrong_same_len.as_str(), Some("same-origin")),
+        (origin, "short", Some("same-origin")),
+        (origin, token, Some("cross-site")),
+    ] {
+        let mut req = http
+            .post(format!("{origin}/api"))
+            .header("Origin", orig)
+            .header("x-horon-session", tok)
+            .header("Content-Type", "application/json")
+            .body(r#"{"op":"rooms"}"#);
+        if let Some(s) = site {
+            req = req.header("Sec-Fetch-Site", s);
+        }
+        assert_eq!(req.send().await.unwrap().status(), 403);
+    }
+
+    // Unknown op is 422; unknown invite peer is 400.
+    let bad_op = http
+        .post(format!("{origin}/api"))
+        .header("Origin", origin)
+        .header("x-horon-session", token)
+        .header("Content-Type", "application/json")
+        .body(r#"{"op":"shutdown"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_op.status(), 422);
+
+    let bad_peer = http
+        .post(format!("{origin}/api"))
+        .header("Origin", origin)
+        .header("x-horon-session", token)
+        .header("Content-Type", "application/json")
+        .body(r#"{"op":"invite","room":"hello","peer":"unknown"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_peer.status(), 400);
+
+    // Valid GUI operations round-trip cleanly.
+    let call_api = |body: Value| {
+        http.post(format!("{origin}/api"))
+            .header("Origin", origin)
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("x-horon-session", token)
+            .header("Content-Type", "application/json")
+            .body(body.to_string())
+            .send()
+    };
+    assert_eq!(
+        call_api(json!({"op": "create", "room": "desk"}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        call_api(json!({"op": "create", "room": "desk"}))
+            .await
+            .unwrap()
+            .status(),
+        409
+    );
+    assert_eq!(
+        call_api(json!({"op": "send", "room": "desk", "text": "hello gui", "id": "g1"}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    let hist_bytes = call_api(json!({"op": "history", "room": "desk", "after": 0}))
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let hist: Value = serde_json::from_slice(&hist_bytes).unwrap();
+    assert_eq!(hist[0]["untrusted"]["text"], "hello gui");
+    assert_eq!(
+        call_api(json!({"op": "invite", "room": "desk", "peer": "omp"}))
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    #[cfg(unix)]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &gui.id().to_string()])
+            .status();
+        let status = gui.wait().unwrap();
+        assert!(status.success(), "gui should exit cleanly on SIGTERM");
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = gui.kill();
+        let _ = gui.wait();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn plugin_adapter_and_mcp_skill_and_tool_calls_enforce_policy() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let n = Node::new();
+    n.setup();
+    n.ok(&["create", "work"]);
+    n.ok(&["invite", "work", "omp"]);
+    n.ok(&["--as", "omp", "join", "work"]);
+    n.ok(&["invite", "work", "horon"]);
+    n.ok(&["--as", "horon", "join", "work"]);
+    let r1 = n.ok(&["send", "work", "prompt for plugin", "--id", "p1"])["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Configure an NDJSON plugin adapter and verify reply + permit accounting.
+    let plugin = n.home.join("echo-plugin.sh");
+    fs::write(
+        &plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"done\",\"text\":\"plugin answered\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    let fail_plugin = n.home.join("fail-plugin.sh");
+    fs::write(
+        &fail_plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"error\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fail_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "echo-bot": {"command": plugin, "timeout_secs": 10},
+                "fail-bot": {"command": fail_plugin, "timeout_secs": 10}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let replied = n.ok(&[
+        "--as",
+        "omp",
+        "adapter",
+        "echo-bot",
+        "work",
+        &r1.to_string(),
+    ]);
+    assert!(replied["seq"].as_i64().unwrap() > r1);
+    // Failing plugin releases its permit with failed=true and returns an error.
+    let r2 = n.ok(&["send", "work", "second prompt", "--id", "p2"])["seq"]
+        .as_i64()
+        .unwrap();
+    n.deny(&[
+        "--as",
+        "omp",
+        "adapter",
+        "fail-bot",
+        "work",
+        &r2.to_string(),
+    ]);
+
+    // Share and approve an immutable skill, plus configure an external MCP tool, and run both via MCP.
+    let skill_file = n.home.join("tidy.json");
+    n.ok(&["skill", "new", "tidy", skill_file.to_str().unwrap()]);
+    let shared = n.ok(&["skill", "share", "work", skill_file.to_str().unwrap()]);
+    let version = shared["version"].as_str().unwrap().to_owned();
+    let digest = shared["digest"].as_str().unwrap().to_owned();
+    n.ok(&["install-skill", "omp", &digest]);
+
+    let r3 = n.ok(&["send", "work", "run skill thread", "--id", "p3"])["seq"]
+        .as_i64()
+        .unwrap();
+    let r4 = n.ok(&["send", "work", "run tool thread", "--id", "p4"])["seq"]
+        .as_i64()
+        .unwrap();
+    n.ok(&["approve", "work", &r3.to_string(), "--turns", "2"]);
+    n.ok(&["approve", "work", &r4.to_string(), "--turns", "2"]);
+
+    fs::write(
+        n.home.join("tools.json"),
+        json!({
+            "servers": {
+                "peer": {
+                    "command": BIN,
+                    "args": ["--home", n.home, "--as", "horon", "mcp"],
+                    "tools": ["rooms"],
+                    "timeout_secs": 20
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let mut child = n
+        .cmd()
+        .args(["--as", "omp", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let agents = rpc(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "tools/call",
+        json!({"name": "agents", "arguments": {}}),
+    );
+    assert_eq!(agents["result"]["isError"], false);
+
+    let skill_out = rpc(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "tools/call",
+        json!({
+            "name": "skill_run",
+            "arguments": {"room": "work", "parent": r3, "name": "tidy", "version": version, "input": "  clean  "}
+        }),
+    );
+    assert_eq!(skill_out["result"]["isError"], false);
+    assert_eq!(
+        skill_out["result"]["structuredContent"]["untrusted"],
+        "clean"
+    );
+
+    let tool_out = rpc(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "tools/call",
+        json!({
+            "name": "tool_call",
+            "arguments": {"room": "work", "parent": r4, "server": "peer", "tool": "rooms", "arguments": {}}
+        }),
+    );
+    assert_eq!(tool_out["result"]["isError"], false);
+    assert_eq!(tool_out["result"]["structuredContent"]["untrusted"], true);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+}
