@@ -156,12 +156,13 @@ impl Client {
         if let Action::Send { id, .. } = &mut action {
             id.get_or_insert_with(random_id);
         }
-        let max_attempts = if is_idempotent_for_retry(&action) {
-            1 + HANDOVER_RETRY_DELAYS_MS.len()
+        let retry_delays: &[u64] = if is_idempotent_for_retry(&action) {
+            &HANDOVER_RETRY_DELAYS_MS
         } else {
-            1
+            &[]
         };
-        for attempt in 0..max_attempts {
+        let mut delays = retry_delays.iter().copied();
+        loop {
             let plain = serde_json::to_vec(&Request {
                 actor: self.actor.clone(),
                 nonce: random_id(),
@@ -177,13 +178,14 @@ impl Client {
             let exchanged = timeout(Duration::from_secs(15), self.exchange(payload)).await;
             let response = match exchanged {
                 Ok(Ok(bytes)) => bytes,
-                Ok(Err(err)) if attempt + 1 < max_attempts => {
-                    let _ = err;
-                    tokio::time::sleep(Duration::from_millis(HANDOVER_RETRY_DELAYS_MS[attempt]))
-                        .await;
-                    continue;
+                Ok(Err(err)) => {
+                    if let Some(delay_ms) = delays.next() {
+                        let _ = err;
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        continue;
+                    }
+                    return Err(err);
                 }
-                Ok(Err(err)) => return Err(err),
                 Err(elapsed) => return Err(elapsed.into()),
             };
             let v: Value = serde_json::from_slice(&session.open(&response)?)?;
@@ -195,7 +197,6 @@ impl Client {
             }
             return v.get("result").cloned().context("incomplete response");
         }
-        unreachable!("loop returns on final attempt")
     }
     async fn exchange(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
         match &self.transport {
