@@ -5,7 +5,7 @@ use futures_util::{SinkExt, StreamExt};
 pub use horon_network_core::{Action, Request, Store, now};
 pub use horon_network_crypto::{Identity, Public};
 use horon_network_crypto::{random_key, request};
-pub use relay::serve;
+pub use relay::{ServeOptions, serve, serve_with_options};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::time::Duration;
@@ -24,6 +24,7 @@ const MAX_REPLY: usize = 2 * 1024 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WS_IDLE_REUSE: Duration = Duration::from_secs(20);
+const HANDOVER_RETRY_DELAYS_MS: [u64; 2] = [100, 250];
 
 pub fn random_id() -> String {
     hex::encode(random_key())
@@ -58,6 +59,27 @@ enum Transport {
         ws_url: String,
         conn: Mutex<Option<Box<WsConn>>>,
     },
+}
+
+/// Actions safe to retry once on a transient handover reset without causing duplicates.
+///
+/// `Send` is safe because [`Client::call`] always pins a stable `client_id` before sending,
+/// and the relay deduplicates `(actor, client_id)` atomically inside SQLite.
+fn is_idempotent_for_retry(action: &Action) -> bool {
+    matches!(
+        action,
+        Action::Rooms
+            | Action::Agents { .. }
+            | Action::History { .. }
+            | Action::Status { .. }
+            | Action::Metrics
+            | Action::Logs
+            | Action::Skills { .. }
+            | Action::Fetch { .. }
+            | Action::Receipt { .. }
+            | Action::Read { .. }
+            | Action::Send { id: Some(_), .. }
+    )
 }
 
 pub struct Client {
@@ -134,27 +156,46 @@ impl Client {
         if let Action::Send { id, .. } = &mut action {
             id.get_or_insert_with(random_id);
         }
-        let plain = serde_json::to_vec(&Request {
-            actor: self.actor.clone(),
-            nonce: random_id(),
-            time: now(),
-            action,
-        })?;
-        let (packet, session) = request(&self.identity, &self.relay, &plain)?;
-        let payload = serde_json::to_vec(&packet)?;
-        ensure!(
-            payload.len() <= MAX_PACKET,
-            Rejected("request exceeds relay frame limit".into())
-        );
-        let response = timeout(Duration::from_secs(15), self.exchange(payload)).await??;
-        let v: Value = serde_json::from_slice(&session.open(&response)?)?;
-        if let Some(error) = v.get("error") {
-            if v["retryable"] == true {
-                bail!("relay deferred request: {error}")
+        let max_attempts = if is_idempotent_for_retry(&action) {
+            1 + HANDOVER_RETRY_DELAYS_MS.len()
+        } else {
+            1
+        };
+        for attempt in 0..max_attempts {
+            let plain = serde_json::to_vec(&Request {
+                actor: self.actor.clone(),
+                nonce: random_id(),
+                time: now(),
+                action: action.clone(),
+            })?;
+            let (packet, session) = request(&self.identity, &self.relay, &plain)?;
+            let payload = serde_json::to_vec(&packet)?;
+            ensure!(
+                payload.len() <= MAX_PACKET,
+                Rejected("request exceeds relay frame limit".into())
+            );
+            let exchanged = timeout(Duration::from_secs(15), self.exchange(payload)).await;
+            let response = match exchanged {
+                Ok(Ok(bytes)) => bytes,
+                Ok(Err(err)) if attempt + 1 < max_attempts => {
+                    let _ = err;
+                    tokio::time::sleep(Duration::from_millis(HANDOVER_RETRY_DELAYS_MS[attempt]))
+                        .await;
+                    continue;
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(elapsed) => return Err(elapsed.into()),
+            };
+            let v: Value = serde_json::from_slice(&session.open(&response)?)?;
+            if let Some(error) = v.get("error") {
+                if v["retryable"] == true {
+                    bail!("relay deferred request: {error}")
+                }
+                return Err(Rejected(error.to_string()).into());
             }
-            return Err(Rejected(error.to_string()).into());
+            return v.get("result").cloned().context("incomplete response");
         }
-        v.get("result").cloned().context("incomplete response")
+        unreachable!("loop returns on final attempt")
     }
     async fn exchange(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
         match &self.transport {
@@ -182,6 +223,7 @@ impl Client {
                             return Ok(bytes.to_vec());
                         }
                         Message::Ping(_) | Message::Pong(_) => continue,
+                        Message::Close(_) => bail!("relay closed session during restart"),
                         _ => bail!("expected sealed binary frame"),
                     }
                 }

@@ -109,3 +109,140 @@ async fn websocket_client_reuses_connection_and_recovers_after_close() {
     task.await.unwrap().unwrap();
     assert!(ws_client.call(Action::Rooms).await.is_err());
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reuseport_handover_serves_new_instance_and_drains_old_gracefully() {
+    use horon_network_sdk::{ServeOptions, serve_with_options};
+
+    let dir = tempfile::tempdir().unwrap();
+    let relay_id = Identity::generate();
+    let relay_pub = relay_id.public();
+    let admin_id = Identity::generate();
+    let admin_fp = admin_id.public().fingerprint();
+    let db_path = dir.path().join("handover.db");
+    let store1 = Store::init(&db_path, [37; 32], &admin_fp).unwrap();
+
+    // Pick a free non-ephemeral loopback port.
+    let port = (20000u16 + (std::process::id() as u16 % 2000)..23000)
+        .find(|&p| TcpListener::bind(("127.0.0.1", p)).is_ok())
+        .unwrap();
+    let bind: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+
+    let ready1 = dir.path().join("ready1.json");
+    let mut opts1 = ServeOptions::new(bind);
+    opts1.control_bind = Some(([127, 0, 0, 1], 0).into());
+    opts1.ready_file = Some(ready1.clone());
+    let relay_id_copy: Identity =
+        serde_json::from_slice(&serde_json::to_vec(&relay_id).unwrap()).unwrap();
+    let task1 = tokio::spawn(async move { serve_with_options(store1, relay_id, opts1).await });
+
+    for _ in 0..100 {
+        if ready1.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let meta1: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ready1).unwrap()).unwrap();
+    let ctrl1 = meta1["control_addr"].as_str().unwrap().to_owned();
+
+    // Start second instance with handover=true on the exact same port.
+    let store2 = Store::load(&db_path, [37; 32]).unwrap();
+    let ready2 = dir.path().join("ready2.json");
+    let mut opts2 = ServeOptions::new(bind);
+    opts2.handover = true;
+    opts2.control_bind = Some(([127, 0, 0, 1], 0).into());
+    opts2.ready_file = Some(ready2.clone());
+    let task2 = tokio::spawn(async move { serve_with_options(store2, relay_id_copy, opts2).await });
+
+    for _ in 0..100 {
+        if ready2.is_file() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let meta2: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&ready2).unwrap()).unwrap();
+    let ctrl2 = meta2["control_addr"].as_str().unwrap().to_owned();
+    assert_ne!(ctrl1, ctrl2);
+
+    // Probe the new instance directly through its control listener.
+    let http = reqwest::Client::new();
+    let health2_bytes = http
+        .get(format!("http://{ctrl2}/health"))
+        .send()
+        .await
+        .unwrap()
+        .bytes()
+        .await
+        .unwrap();
+    let health2: serde_json::Value = serde_json::from_slice(&health2_bytes).unwrap();
+    assert_eq!(health2["ok"], true);
+    assert_eq!(health2["protocol"]["min"], 1);
+
+    // An unauthorized non-handover bind on the occupied address must still be refused.
+    let store_conflict = Store::load(&db_path, [37; 32]).unwrap();
+    let conflict_err = serve_with_options(
+        store_conflict,
+        Identity::generate(),
+        ServeOptions::new(bind),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        format!("{conflict_err:#}").contains(&bind.to_string()),
+        "expected occupied address error, got: {conflict_err:#}"
+    );
+
+    let admin_bytes = serde_json::to_vec(&admin_id).unwrap();
+    let ctrl1_client = Client::new(
+        Endpoint {
+            url: format!("http://{ctrl1}"),
+            relay: relay_pub.clone(),
+        },
+        "admin".into(),
+        serde_json::from_slice(&admin_bytes).unwrap(),
+    )
+    .unwrap();
+    let public_client = Client::new(
+        Endpoint {
+            url: format!("http://{bind}"),
+            relay: relay_pub.clone(),
+        },
+        "admin".into(),
+        serde_json::from_slice(&admin_bytes).unwrap(),
+    )
+    .unwrap();
+    let ws_client = Client::new(
+        Endpoint {
+            url: format!("ws://{bind}"),
+            relay: relay_pub.clone(),
+        },
+        "admin".into(),
+        serde_json::from_slice(&admin_bytes).unwrap(),
+    )
+    .unwrap();
+
+    // Verify active WS + HTTP work before, during, and after draining instance 1.
+    ws_client.call(Action::Rooms).await.unwrap();
+    ctrl1_client.call(Action::Shutdown).await.unwrap();
+    task1.await.unwrap().unwrap();
+
+    // Instance 2 continues serving seamlessly on the same public port.
+    assert!(public_client.call(Action::Rooms).await.unwrap().is_array());
+    assert!(ws_client.call(Action::Rooms).await.unwrap().is_array());
+
+    // Shut down instance 2 cleanly via its control listener.
+    let ctrl2_client = Client::new(
+        Endpoint {
+            url: format!("http://{ctrl2}"),
+            relay: relay_pub,
+        },
+        "admin".into(),
+        admin_id,
+    )
+    .unwrap();
+    ctrl2_client.call(Action::Shutdown).await.unwrap();
+    task2.await.unwrap().unwrap();
+}

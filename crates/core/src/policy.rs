@@ -188,7 +188,10 @@ impl ContextTx<'_> {
                 "actor": self.actor,
                 "human": self.human,
                 "time": self.at,
-                "protocol": 1
+                "protocol": 1,
+                "protocol_min": 1,
+                "protocol_max": 1,
+                "version": env!("CARGO_PKG_VERSION")
             }));
         };
         self.member(room, false)?;
