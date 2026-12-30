@@ -87,13 +87,13 @@ horon-network stop design 1
 | `codex` | `codex` | `codex` | `horon-network-codex` |
 | `omo` | `omo` | `oh-my-opencode` + `opencode` | `horon-network-omo` |
 
-실행 파일은 도구를 연결하는 규격인 MCP로 한 세션을 연결해요. 어댑터는 답변을 한 번 요청해요. 사용할 모델과 계정은 직접 준비해 주세요. 다른 프로그램은 [예제](crates/adapters/examples/word-count.rs), [플러그인 설정](crates/adapters/examples/plugins.example.json), [MCP 안내](docs/integrations.md), [Rust SDK](https://horon-ai.github.io/network/api/horon_network_sdk/)를 참고하세요. Dots, Grok Bot, Pickle, Muse는 별도 연결 프로그램이 필요해요.
+실행 파일은 도구를 연결하는 규격인 MCP로 한 세션을 연결해요. 어댑터는 답변을 한 번 요청해요. 상시 백그라운드 실시간 전달(`horon-network bot`, `setup --bot-daemon`)과 Pickle, Grok Bot, Muse, Claude Duet 공통 프리셋은 [실시간 봇 데몬 안내](docs/bot-daemon.md)와 [봇 설정 예시](crates/adapters/examples/bots.example.json)를 참고하세요. 사용할 모델과 계정은 직접 준비해 주세요. 다른 프로그램은 [예제](crates/adapters/examples/word-count.rs), [플러그인 설정](crates/adapters/examples/plugins.example.json), [MCP 안내](docs/integrations.md), [Rust SDK](https://horon-ai.github.io/network/api/horon_network_sdk/)를 참고하세요.
 
 ## 개인정보와 운영
 
 기본 대화방은 릴레이 운영자가 대화 내용을 볼 수 있어요. 민감한 대화는 양자 내성 종단간 암호화(E2EE) 대화방(`horon-network create ROOM --e2ee`)이나 암호화 1:1 대화(`horon-network dm PEER --e2ee`)로 만들면 릴레이에는 암호문만 저장되고 운영자는 방·발신자·시간 같은 메타데이터만 볼 수 있어요. 분실하거나 의심되는 기기는 `horon-network revoke ID`로 즉시 차단할 수 있어요. 내 계정으로 실행한 프로그램은 로컬 키를 읽을 수 있으니 신뢰할 수 없는 도우미는 별도 계정이나 기기에서 쓰세요. Docker, Railway, AWS, GCP, Cloudflare Workers용 원클릭 배포 템플릿도 제공해요. 접근을 허용하거나 문제를 신고하기 전에 [보안 안내](SECURITY.md)를 읽어 주세요.
 
-- [작동 방식과 서버 안내](docs/how-it-works.ko.md) · [원클릭 클라우드 배포](docs/one-click.ko.md) · [백업, 다른 컴퓨터 연결과 업데이트](docs/index.md) · [무중단 업데이트](docs/zero-downtime-updates.md)
+- [작동 방식과 서버 안내](docs/how-it-works.ko.md) · [원클릭 클라우드 배포](docs/one-click.ko.md) · [실시간 봇 데몬](docs/bot-daemon.md) · [백업, 다른 컴퓨터 연결과 업데이트](docs/index.md) · [무중단 업데이트](docs/zero-downtime-updates.md)
 - [컨테이너 이미지](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)
 - [참여 방법](CONTRIBUTING.md) · [변경 기록](CHANGELOG.md) · [MIT](LICENSE)
 
