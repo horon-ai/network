@@ -22,6 +22,11 @@ services:
     # Pin a specific cloudflared version or digest in production.
     image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
     restart: unless-stopped
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       horon-relay:
         condition: service_healthy

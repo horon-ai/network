@@ -271,6 +271,9 @@ Resources:
 
           docker run -d --name caddy --restart unless-stopped \
             --network horon-net \
+            --read-only \
+            --cap-drop ALL --cap-add NET_BIND_SERVICE \
+            --security-opt no-new-privileges:true \
             -p 80:80 -p 443:443 \
             -v /etc/horon/Caddyfile:/etc/caddy/Caddyfile:ro \
             -v /var/lib/caddy/data:/data \
@@ -281,9 +284,9 @@ Resources:
           #!/usr/bin/env bash
           set -euo pipefail
           STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+          trap 'docker exec horon-relay rm -f "/tmp/snapshot-$STAMP.hn" >/dev/null 2>&1 || true' EXIT
           docker exec horon-relay horon-network --home /data backup "/tmp/snapshot-$STAMP.hn" >/dev/null
           docker cp "horon-relay:/tmp/snapshot-$STAMP.hn" "/var/backups/horon/snapshot-$STAMP.hn"
-          docker exec horon-relay rm -f "/tmp/snapshot-$STAMP.hn"
           chmod 600 "/var/backups/horon/snapshot-$STAMP.hn"
           find /var/backups/horon -name 'snapshot-*.hn' -mtime +14 -delete
           EOF
