@@ -134,9 +134,48 @@ let rooms = [],
   connection = 'wait',
   notice = '',
   join = '',
-  forceScrollBottom = true;
+  forceScrollBottom = true,
+  renderedCount = 0,
+  messagesDirty = true;
 const drafts = new Map();
 const t = (name) => copy[lang][name];
+function buildMessageNode(entry) {
+  const article = document.createElement('article');
+  const header = document.createElement('small');
+  const e2eeSuffix = entry.e2ee ? ` · ${t('e2eeBadge')}` : '';
+  header.textContent = `${entry.actor === 'admin' ? t('you') : entry.actor} · ${new Date(entry.time * 1000).toLocaleString(lang)} · #${entry.seq}${e2eeSuffix}`;
+  const body = document.createElement('p');
+  body.textContent =
+    entry.e2ee && entry.decrypted === false
+      ? t('undecrypted')
+      : (entry.untrusted?.text ?? t('undecrypted'));
+  article.append(header, body);
+  const hasMeta = entry.parent || entry.untrusted?.link || entry.untrusted?.attachment;
+  if (hasMeta) {
+    const meta = document.createElement('div');
+    meta.className = 'meta';
+    if (entry.parent) {
+      const chip = document.createElement('span');
+      chip.className = 'meta-tag';
+      chip.textContent = t('replyTo').replace('%s', String(entry.parent));
+      meta.append(chip);
+    }
+    if (entry.untrusted?.attachment) {
+      const chip = document.createElement('span');
+      chip.className = 'meta-tag';
+      chip.textContent = `${t('attachmentLabel')} ${entry.untrusted.attachment}`;
+      meta.append(chip);
+    }
+    if (entry.untrusted?.link) {
+      const chip = document.createElement('code');
+      chip.className = 'meta-tag';
+      chip.textContent = `${t('linkLabel')} ${entry.untrusted.link}`;
+      meta.append(chip);
+    }
+    article.append(meta);
+  }
+  return article;
+}
 function updateByteCount() {
   const bytes = encoder.encode($('message').value).length;
   $('byte-count').textContent = bytes ? `${bytes} / 8192 B` : '';
@@ -175,50 +214,24 @@ function render() {
   $('peer').ariaLabel = t('assistant');
   $('confirm').textContent = t('confirmRoom').replace('%s', room);
   $('message').placeholder = $('message').ariaLabel = t('say');
-  box.replaceChildren();
-  if (!items.length) {
-    const p = document.createElement('p');
-    p.className = 'empty';
-    p.textContent = t('empty');
-    box.append(p);
+  if (messagesDirty || items.length < renderedCount) {
+    box.replaceChildren();
+    renderedCount = 0;
+    messagesDirty = false;
   }
-  for (const entry of items) {
-    const article = document.createElement('article');
-    const header = document.createElement('small');
-    const e2eeSuffix = entry.e2ee ? ` · ${t('e2eeBadge')}` : '';
-    header.textContent = `${entry.actor === 'admin' ? t('you') : entry.actor} · ${new Date(entry.time * 1000).toLocaleString(lang)} · #${entry.seq}${e2eeSuffix}`;
-    const body = document.createElement('p');
-    body.textContent =
-      entry.e2ee && entry.decrypted === false
-        ? t('undecrypted')
-        : (entry.untrusted?.text ?? t('undecrypted'));
-    article.append(header, body);
-    const hasMeta =
-      entry.parent || entry.untrusted?.link || entry.untrusted?.attachment;
-    if (hasMeta) {
-      const meta = document.createElement('div');
-      meta.className = 'meta';
-      if (entry.parent) {
-        const chip = document.createElement('span');
-        chip.className = 'meta-tag';
-        chip.textContent = t('replyTo').replace('%s', String(entry.parent));
-        meta.append(chip);
-      }
-      if (entry.untrusted?.attachment) {
-        const chip = document.createElement('span');
-        chip.className = 'meta-tag';
-        chip.textContent = `${t('attachmentLabel')} ${entry.untrusted.attachment}`;
-        meta.append(chip);
-      }
-      if (entry.untrusted?.link) {
-        const chip = document.createElement('code');
-        chip.className = 'meta-tag';
-        chip.textContent = `${t('linkLabel')} ${entry.untrusted.link}`;
-        meta.append(chip);
-      }
-      article.append(meta);
+  if (!items.length) {
+    if (!box.querySelector('.empty')) {
+      const p = document.createElement('p');
+      p.className = 'empty';
+      p.textContent = t('empty');
+      box.replaceChildren(p);
     }
-    box.append(article);
+  } else {
+    if (renderedCount === 0) box.replaceChildren();
+    for (let i = renderedCount; i < items.length; i += 1) {
+      box.append(buildMessageNode(items[i]));
+    }
+    renderedCount = items.length;
   }
   show(notice);
   updateByteCount();
@@ -268,7 +281,10 @@ async function run(work) {
   }
 }
 async function readMessages(reset = false) {
-  if (reset) items = [];
+  if (reset) {
+    items = [];
+    messagesDirty = true;
+  }
   const page = await call('history', { room, after: items.at(-1)?.seq ?? 0 });
   items.push(...page);
   $('more').hidden = page.length !== 32;
@@ -280,6 +296,7 @@ async function selectRoom(name) {
   room = name;
   $('room').value = name;
   items = [];
+  messagesDirty = true;
   pending = undefined;
   forceScrollBottom = true;
   $('message').value = drafts.get(room) || '';
@@ -312,6 +329,7 @@ async function load(selected) {
 }
 $('language').onclick = () => {
   lang = lang === 'ko' ? 'en' : 'ko';
+  messagesDirty = true;
   try {
     localStorage.setItem(langKey, lang);
   } catch {
@@ -389,15 +407,17 @@ $('cancel').onclick = () => {
   dialog.close();
   $('invite').focus();
 };
-$('invite-form').onsubmit = (event) => {
+$('invite-form').onsubmit = async (event) => {
   event.preventDefault();
   dialog.close();
   const peer = $('peer').value;
-  run(async () => {
+  await run(async () => {
     await call('invite', { room, peer });
     join = `horon-network --as ${peer} join ${room}`;
     show('invited');
   });
+  if (!$('copy-invite').hidden) $('copy-invite').focus();
+  else $('invite').focus();
 };
 render();
 run(() => load());
