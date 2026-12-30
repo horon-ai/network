@@ -17,7 +17,7 @@ Deploy Horon Network on Railway using the root [railway.json](../../railway.json
 4. Open the service **Variables** tab and add:
    - `RAILWAY_RUN_UID=0`
    - Optional: `HORON_NETWORK_HOME=/data` (defaults automatically to `RAILWAY_VOLUME_MOUNT_PATH` or `/data`)
-5. Open **Settings -> Networking** and click **Generate Domain** (or attach a custom domain). Railway automatically terminates TLS and proxies both `POST /v1/rpc` and WebSocket `GET /v1/ws`.
+5. Open **Settings -> Networking** and click **Generate Domain** (or attach a custom domain). Railway automatically terminates TLS and proxies `POST /v1/rpc`, WebSocket `GET /v1/ws`, and real-time push WebSocket `GET /v1/events`.
 
 ## Option B: Deploy with the Railway CLI
 

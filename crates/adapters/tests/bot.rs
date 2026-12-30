@@ -1897,4 +1897,39 @@ async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_an
         lines[1]["delivery_id"],
         "general:7:muse:muse:req:0-2-1700000300-0"
     );
+
+    // R10A-5: OpenAI preset temperature serializes cleanly as 0.3 (not f32 noise 0.30000001192092896).
+    let (_, grok_spec) = preset_bot_in_home("grok-bot", "grok", vec![], None).unwrap();
+    let grok_json = serde_json::to_string(&grok_spec).unwrap();
+    assert!(
+        grok_json.contains("\"temperature\":0.3") && !grok_json.contains("0.3000000"),
+        "OpenAI preset temperature must serialize cleanly as 0.3: {grok_json}"
+    );
+
+    // R10B-4: Webhook X-Horon-Delivery header includes `:req:<retry_epoch>` when set.
+    let (hdr_url, hdr_reqs, hdr_srv) =
+        spawn_http_mock(200, "", json!({"reply": "ok"}).to_string()).await;
+    let wh_spec = base_spec(
+        "pickle",
+        BotDriver::Webhook {
+            url: hdr_url,
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        },
+    );
+    let mut wh_ev = sample_event("pickle", "pickle", "retry check");
+    wh_ev.retry_epoch = Some("1-3-1700000300-0".into());
+    invoke_bot(&wh_spec, &wh_ev, &http, &ok_env, None)
+        .await
+        .unwrap();
+    let raw_reqs = hdr_reqs.lock().unwrap();
+    assert!(
+        raw_reqs.iter().any(|r| r
+            .to_ascii_lowercase()
+            .contains("x-horon-delivery: general:7:pickle:pickle:req:1-3-1700000300-0")),
+        "Webhook X-Horon-Delivery must include retry_epoch, got requests: {raw_reqs:?}"
+    );
+    drop(raw_reqs);
+    hdr_srv.abort();
 }

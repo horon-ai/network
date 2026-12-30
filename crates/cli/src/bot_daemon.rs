@@ -1569,8 +1569,11 @@ struct PendingRequiredTurn {
 #[derive(Default)]
 struct PendingRequiredSnapshot {
     turns: BTreeMap<i64, PendingRequiredTurn>,
+    /// Message sequences where this actor currently holds an open `claimed` required turn lease
+    /// (preserves `Ignore` suppressions across transient `Finish` failures).
+    claimed_seqs: HashSet<i64>,
     /// Populated when `Action::RequiredStatus { room }` returned a saturated 50-row page so
-    /// `TriggerMode::Mention` can probe older unmentioned messages (`seq < min_seq`).
+    /// `TriggerMode::Mention` and `already_done` can probe older messages (`seq < min_seq`).
     truncated_min_seq: Option<i64>,
 }
 
@@ -1642,42 +1645,64 @@ fn parse_single_required_task_for_actor(task: &Value, actor: &str) -> Option<Pen
     None
 }
 
-fn required_task_has_retryable_claimed_turn(task: &Value, actor: &str) -> bool {
+fn required_task_claimed_wait(task: &Value, actor: &str, relay_now: i64) -> Option<Duration> {
     if matches!(
         task["status"].as_str(),
         Some("completed" | "expired" | "stopped")
     ) {
-        return false;
+        return None;
     }
     if !task["completed_at"].is_null() || !task["closed_reason"].is_null() {
-        return false;
+        return None;
     }
-    let Some(max_retries) = task["max_retries"].as_i64() else {
-        return false;
-    };
-    let Some(turns) = task["turns"].as_array() else {
-        return false;
-    };
-    turns.iter().any(|turn| {
+    let max_retries = task["max_retries"].as_i64()?;
+    let turns = task["turns"].as_array()?;
+    let turn = turns.iter().find(|turn| {
         turn["actor"].as_str() == Some(actor)
             && turn["status"].as_str() == Some("claimed")
             && turn["attempts"]
                 .as_i64()
                 .is_some_and(|attempts| attempts < max_retries)
-    })
+    })?;
+    let claimed_at = turn["claimed_at"].as_i64().unwrap_or(relay_now);
+    let wait_secs = claimed_at
+        .saturating_add(121)
+        .saturating_sub(relay_now)
+        .clamp(5, 125) as u64;
+    Some(Duration::from_secs(wait_secs))
 }
 
-fn parse_pending_required_turns(val: &Value, actor: &str) -> BTreeMap<i64, PendingRequiredTurn> {
-    let mut out = BTreeMap::new();
+fn parse_required_turns_and_claimed(
+    val: &Value,
+    actor: &str,
+) -> (BTreeMap<i64, PendingRequiredTurn>, HashSet<i64>) {
+    let mut turns = BTreeMap::new();
+    let mut claimed = HashSet::new();
     let Some(rows) = val.as_array() else {
-        return out;
+        return (turns, claimed);
     };
     for task in rows {
         if let Some(turn) = parse_single_required_task_for_actor(task, actor) {
-            out.insert(turn.target_seq, turn);
+            turns.insert(turn.target_seq, turn);
+        } else if let Some(seq) = task["target_seq"].as_i64()
+            && seq > 0
+            && seq < i64::MAX
+            && required_task_claimed_wait(task, actor, 0).is_some()
+        {
+            claimed.insert(seq);
         }
     }
-    out
+    (turns, claimed)
+}
+
+fn format_required_retry_epoch(turn: PendingRequiredTurn) -> String {
+    format!(
+        "{}-{}-{}-{}",
+        turn.attempts,
+        turn.max_retries,
+        turn.deadline,
+        u8::from(turn.has_last_error)
+    )
 }
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
@@ -1788,6 +1813,27 @@ impl ActorContext {
         }
         self.suppressed_required_turns
             .insert((bot_name.to_owned(), room.to_owned(), target_seq), key);
+    }
+
+    async fn clear_e2ee_past_epoch_suppressions(&mut self) {
+        let mut rooms: Vec<String> = self
+            .suppressed_required_turns
+            .iter()
+            .filter(|(_, key)| key.reason == SuppressionReason::E2eePastEpoch)
+            .map(|((_, room, _), _)| room.clone())
+            .collect();
+        if rooms.is_empty() {
+            return;
+        }
+        rooms.sort();
+        rooms.dedup();
+        if let Some(ref client) = self.client {
+            for r in &rooms {
+                client.clear_unavailable_past_epochs(r).await;
+            }
+        }
+        self.suppressed_required_turns
+            .retain(|_, key| key.reason != SuppressionReason::E2eePastEpoch);
     }
 
     fn update_relay_clock(&mut self, relay_time: i64) {
@@ -2184,6 +2230,7 @@ async fn run_actor_supervisor(
                 if last_reconcile.elapsed() >= shared.reconcile_interval {
                     ctx.refresh_relay_clock().await;
                     ctx.refresh_agents(false).await;
+                    ctx.clear_e2ee_past_epoch_suppressions().await;
                     last_reconcile = Instant::now();
                 }
                 let sync_res = match ctx.refresh_rooms(&shared).await {
@@ -2334,9 +2381,10 @@ async fn run_actor_supervisor(
                     }
                 }
                 ctx.client = Some(fresh_client);
-                // Always refresh relay clock on reconnect before applying `initial_rooms` so OS
-                // sleep pauses on monotonic `Instant` never backdate `room_joined_at`.
+                // Always refresh relay clock and clear past-epoch E2EE suppressions on reconnect
+                // so keys published during a disconnect are picked up immediately.
                 ctx.refresh_relay_clock().await;
+                ctx.clear_e2ee_past_epoch_suppressions().await;
                 ctx.auth_revoked = false;
                 clear_actor_auth_pause(&shared, &ctx.bots);
                 shared.set_actor_stream_mode(&actor, "push");
@@ -2606,6 +2654,9 @@ async fn run_actor_supervisor(
                             last_reconcile = Instant::now();
                             ctx.refresh_relay_clock().await;
                             ctx.refresh_agents(false).await;
+                        }
+                        if reconcile_due || pending_resync {
+                            ctx.clear_e2ee_past_epoch_suppressions().await;
                         }
                         let reenqueue_rooms = match ctx.refresh_rooms(&shared).await {
                             Ok(()) => {
@@ -3227,62 +3278,82 @@ async fn fetch_pending_required_turns(
         }
     };
 
-    let mut turns = parse_pending_required_turns(&val, &ctx.actor);
+    let (mut turns, mut claimed_seqs) = parse_required_turns_and_claimed(&val, &ctx.actor);
     let mut truncated_min_seq = None;
 
     // Relay caps room-wide `Action::RequiredStatus` at 50 rows (newest first). When saturated,
-    // query `Action::Status { room: Some(room) }` to locate threads with incomplete required tasks
-    // and pull per-thread `RequiredStatus` so older reopened/retroactive required turns are found.
+    // query `Action::Status { room: Some(room) }` to locate active (`alert == null`) threads with
+    // incomplete required tasks, prioritizing `required_tasks_pending > 0` ahead of partial-failed
+    // threads so expired/stopped threads cannot starve live pending required turns.
     if let Some(rows) = val.as_array()
         && rows.len() >= 50
     {
         truncated_min_seq = rows.iter().filter_map(|t| t["target_seq"].as_i64()).min();
-        if let Ok(status_val) = client
+        match client
             .call(Action::Status {
                 room: Some(room.to_owned()),
             })
             .await
-            && let Some(threads) = status_val.as_array()
         {
-            for th in threads
-                .iter()
-                .filter(|th| {
-                    let total = th["required_tasks_total"].as_i64().unwrap_or(0);
-                    let completed = th["required_tasks_completed"].as_i64().unwrap_or(0);
-                    let alert = th["alert"].as_str();
-                    total > completed && !matches!(alert, Some("expired" | "stopped"))
-                })
-                .take(20)
-            {
-                let Some(root) = th["root"].as_i64() else {
-                    continue;
-                };
-                match client
-                    .call(Action::RequiredStatus {
-                        room: room.to_owned(),
-                        thread: Some(root),
-                        message: None,
-                    })
-                    .await
-                {
-                    Ok(th_val) => {
-                        for (seq, turn) in parse_pending_required_turns(&th_val, &ctx.actor) {
-                            turns.insert(seq, turn);
+            Ok(status_val) => {
+                if let Some(threads) = status_val.as_array() {
+                    let mut pending_roots: Vec<i64> = Vec::new();
+                    let mut partial_roots: Vec<i64> = Vec::new();
+                    for th in threads {
+                        if !th["alert"].is_null() {
+                            continue;
+                        }
+                        let total = th["required_tasks_total"].as_i64().unwrap_or(0);
+                        let completed = th["required_tasks_completed"].as_i64().unwrap_or(0);
+                        if total <= completed {
+                            continue;
+                        }
+                        let Some(root) = th["root"].as_i64() else {
+                            continue;
+                        };
+                        if th["required_tasks_pending"].as_i64().unwrap_or(0) > 0 {
+                            pending_roots.push(root);
+                        } else {
+                            partial_roots.push(root);
                         }
                     }
-                    Err(err) if is_auth_rejection(&err) => {
-                        ctx.auth_revoked = true;
-                        pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
-                        return Err(None);
+                    for root in pending_roots.into_iter().chain(partial_roots).take(20) {
+                        match client
+                            .call(Action::RequiredStatus {
+                                room: room.to_owned(),
+                                thread: Some(root),
+                                message: None,
+                            })
+                            .await
+                        {
+                            Ok(th_val) => {
+                                let (th_turns, th_claimed) =
+                                    parse_required_turns_and_claimed(&th_val, &ctx.actor);
+                                turns.extend(th_turns);
+                                claimed_seqs.extend(th_claimed);
+                            }
+                            Err(err) if is_auth_rejection(&err) => {
+                                ctx.auth_revoked = true;
+                                pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                                return Err(None);
+                            }
+                            Err(_) => {}
+                        }
                     }
-                    Err(_) => {}
                 }
             }
+            Err(err) if is_auth_rejection(&err) => {
+                ctx.auth_revoked = true;
+                pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                return Err(None);
+            }
+            Err(_) => {}
         }
     }
 
     Ok(PendingRequiredSnapshot {
         turns,
+        claimed_seqs,
         truncated_min_seq,
     })
 }
@@ -3319,6 +3390,11 @@ async fn finish_permit_with_retry(
 enum RequiredRetryState {
     Exhausted,
     RetrySoon(Duration),
+    /// `Action::Finish` did not land yet so the relay still holds the 120s `claimed` permit lease;
+    /// advance the forward cursor without marking exhausted/suppressed and re-check after lease
+    /// expiry so `retroactive_turns` retries cleanly without freezing the room or tripping
+    /// `already claimed this parent`.
+    ClaimedLeasePending(Duration),
 }
 
 async fn required_turn_retry_available(
@@ -3331,6 +3407,7 @@ async fn required_turn_retry_available(
     if !ctx.supports_required_status {
         return RequiredRetryState::Exhausted;
     }
+    let relay_now = ctx.relay_now();
     let Ok(client) = ctx.client_ref() else {
         return RequiredRetryState::RetrySoon(Duration::from_secs(5));
     };
@@ -3347,10 +3424,10 @@ async fn required_turn_retry_available(
         Ok(Ok(task)) => {
             if parse_single_required_task_for_actor(&task, &ctx.actor).is_some() {
                 RequiredRetryState::RetrySoon(Duration::from_secs(2))
-            } else if required_task_has_retryable_claimed_turn(&task, &ctx.actor) {
-                // `Action::Finish` did not land yet (e.g. timed out or transiently deferred);
-                // hold without marking exhausted so remaining attempts run once the lease settles.
-                RequiredRetryState::RetrySoon(Duration::from_secs(5))
+            } else if let Some(lease_wait) =
+                required_task_claimed_wait(&task, &ctx.actor, relay_now)
+            {
+                RequiredRetryState::ClaimedLeasePending(lease_wait)
             } else {
                 RequiredRetryState::Exhausted
             }
@@ -3366,8 +3443,11 @@ async fn required_turn_retry_available(
         }
         Ok(Err(err)) if err.is::<Rejected>() => RequiredRetryState::Exhausted,
         Ok(Err(_)) | Err(_) => {
-            let _ = finish_confirmed;
-            RequiredRetryState::RetrySoon(Duration::from_secs(5))
+            if finish_confirmed {
+                RequiredRetryState::RetrySoon(Duration::from_secs(5))
+            } else {
+                RequiredRetryState::ClaimedLeasePending(Duration::from_secs(125))
+            }
         }
     }
 }
@@ -3590,11 +3670,19 @@ async fn sync_bot_room(
     };
 
     let mut handled_in_slice: usize = 0;
+    let mut deferred_retry_after: Option<Duration> = None;
 
-    // Drop suppression entries for required turns that are no longer pending on the relay so
-    // any future `RetryRequired` reopening the turn is picked up immediately.
+    // Drop suppression entries for required turns that are no longer active on the relay so
+    // any future `RetryRequired` reopening the turn is picked up immediately, while preserving
+    // entries that are currently `claimed` (open lease) or below a 50-row truncated snapshot.
     ctx.suppressed_required_turns.retain(|(b, r, seq), _| {
-        b != bot_name || r != room || pending_required.turns.contains_key(seq)
+        b != bot_name
+            || r != room
+            || pending_required.turns.contains_key(seq)
+            || pending_required.claimed_seqs.contains(seq)
+            || pending_required
+                .truncated_min_seq
+                .is_some_and(|min_seq| *seq < min_seq)
     });
 
     // Process pending required turns at or below `cursor` (e.g., `Action::RetryRequired`,
@@ -3762,15 +3850,6 @@ async fn sync_bot_room(
             );
             continue;
         }
-        let retry_epoch = (spec.effective_reply_mode() == ReplyMode::Notify).then(|| {
-            format!(
-                "{}-{}-{}-{}",
-                turn.attempts,
-                turn.max_retries,
-                turn.deadline,
-                u8::from(turn.has_last_error)
-            )
-        });
         let event = BotEvent {
             bot_name: bot_name.to_owned(),
             bot_actor: spec.actor.clone(),
@@ -3783,7 +3862,7 @@ async fn sync_bot_room(
             time: msg["time"].as_i64(),
             e2ee: is_e2ee,
             permit: None,
-            retry_epoch,
+            retry_epoch: Some(format_required_retry_epoch(turn)),
             system_prompt: spec.system_prompt.clone(),
             history: ctx.recent_context(bot_name, room, turn.target_seq, spec.context_messages),
         };
@@ -3817,10 +3896,23 @@ async fn sync_bot_room(
                     };
                 }
             }
+            EventAction::AdvanceAndRetryAfter(wait) => {
+                deferred_retry_after = match deferred_retry_after {
+                    Some(a) => Some(a.min(wait)),
+                    None => Some(wait),
+                };
+                handled_in_slice += 1;
+            }
             EventAction::Hold { retry_after } => {
+                let merged = match (deferred_retry_after, retry_after) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
                 return RoomSyncStatus {
                     more_pending: false,
-                    retry_after,
+                    retry_after: merged,
                     unseeded: false,
                 };
             }
@@ -3870,10 +3962,18 @@ async fn sync_bot_room(
             }
         };
         let Some(rows) = page.as_array() else {
-            return RoomSyncStatus::default();
+            return RoomSyncStatus {
+                more_pending: false,
+                retry_after: deferred_retry_after,
+                unseeded: false,
+            };
         };
         if rows.is_empty() {
-            return RoomSyncStatus::default();
+            return RoomSyncStatus {
+                more_pending: false,
+                retry_after: deferred_retry_after,
+                unseeded: false,
+            };
         }
         let full_page = rows.len() >= 32;
         let page_start_cursor = cursor;
@@ -3894,6 +3994,54 @@ async fn sync_bot_room(
             }
             let ledger_key = format!("{room}:{seq}");
             let mut required_turn = pending_required.turns.get(&seq).copied();
+            if required_turn.is_none()
+                && ctx.supports_required_status
+                && pending_required
+                    .truncated_min_seq
+                    .is_some_and(|min_seq| seq < min_seq)
+                && shared.state.lock().ok().is_some_and(|s| {
+                    s.bots
+                        .get(bot_name)
+                        .is_some_and(|b| b.has_processed(&ledger_key))
+                })
+            {
+                // Room-wide `RequiredStatus` was truncated at 50 rows; probe before letting a
+                // prior `processed`/`exhausted` entry skip a reopened `RetryRequired` turn.
+                let Ok(client) = ctx.client_ref() else {
+                    return RoomSyncStatus::default();
+                };
+                match client
+                    .call(Action::RequiredStatus {
+                        room: room.to_owned(),
+                        thread: None,
+                        message: Some(seq),
+                    })
+                    .await
+                {
+                    Ok(task) => {
+                        required_turn = parse_single_required_task_for_actor(&task, &ctx.actor);
+                    }
+                    Err(err) if is_auth_rejection(&err) => {
+                        if dirty_cursor {
+                            shared.persist_state_and_status();
+                        }
+                        ctx.auth_revoked = true;
+                        pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                        return RoomSyncStatus::default();
+                    }
+                    Err(err) if err.is::<Rejected>() => {}
+                    Err(_) => {
+                        if dirty_cursor {
+                            shared.persist_state_and_status();
+                        }
+                        return RoomSyncStatus {
+                            more_pending: false,
+                            retry_after: Some(Duration::from_secs(5)),
+                            unseeded: false,
+                        };
+                    }
+                }
+            }
             let already_done = match required_turn {
                 Some(turn) => ctx
                     .suppressed_required_turns
@@ -4166,7 +4314,7 @@ async fn sync_bot_room(
                 time: msg["time"].as_i64(),
                 e2ee: is_e2ee,
                 permit: None,
-                retry_epoch: None,
+                retry_epoch: required_turn.map(format_required_retry_epoch),
                 system_prompt: spec.system_prompt.clone(),
                 history: ctx.recent_context(bot_name, room, seq, spec.context_messages),
             };
@@ -4204,10 +4352,32 @@ async fn sync_bot_room(
                         };
                     }
                 }
+                EventAction::AdvanceAndRetryAfter(wait) => {
+                    deferred_retry_after = match deferred_retry_after {
+                        Some(a) => Some(a.min(wait)),
+                        None => Some(wait),
+                    };
+                    let persisted = advance_cursor(shared, bot_name, room, seq);
+                    cursor = seq;
+                    handled_in_slice += 1;
+                    if !persisted {
+                        return RoomSyncStatus {
+                            more_pending: false,
+                            retry_after: Some(Duration::from_secs(5)),
+                            unseeded: false,
+                        };
+                    }
+                }
                 EventAction::Hold { retry_after } => {
+                    let merged = match (deferred_retry_after, retry_after) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (Some(a), None) => Some(a),
+                        (None, Some(b)) => Some(b),
+                        (None, None) => None,
+                    };
                     return RoomSyncStatus {
                         more_pending: false,
-                        retry_after,
+                        retry_after: merged,
                         unseeded: false,
                     };
                 }
@@ -4222,7 +4392,11 @@ async fn sync_bot_room(
             };
         }
         if !full_page {
-            return RoomSyncStatus::default();
+            return RoomSyncStatus {
+                more_pending: false,
+                retry_after: deferred_retry_after,
+                unseeded: false,
+            };
         }
         if cursor <= page_start_cursor {
             shared.logger.log(
@@ -4247,7 +4421,12 @@ async fn sync_bot_room(
 
 enum EventAction {
     Advance,
-    Hold { retry_after: Option<Duration> },
+    /// Advance the forward cursor without marking the message exhausted/suppressed, and schedule
+    /// a room retry after the open required-turn permit lease expires.
+    AdvanceAndRetryAfter(Duration),
+    Hold {
+        retry_after: Option<Duration>,
+    },
 }
 
 fn advance_cursor_mem(shared: &SharedRuntime, bot_name: &str, room: &str, seq: i64) {
@@ -4323,6 +4502,13 @@ impl ProcessResult {
                 attempts_override,
                 expect_last_error,
             },
+        }
+    }
+
+    fn advance_and_retry_after(wait: Duration) -> Self {
+        Self {
+            action: EventAction::AdvanceAndRetryAfter(wait),
+            suppression: RequiredTurnSuppression::None,
         }
     }
 
@@ -4738,10 +4924,20 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     Some(detail),
                 );
-                if let RequiredRetryState::RetrySoon(delay) = retry_state {
-                    return ProcessResult::hold((!paused && !ctx.auth_revoked).then_some(delay));
+                match retry_state {
+                    RequiredRetryState::RetrySoon(delay) => {
+                        return ProcessResult::hold(
+                            (!paused && !ctx.auth_revoked).then_some(delay),
+                        );
+                    }
+                    RequiredRetryState::ClaimedLeasePending(wait) => {
+                        if paused || ctx.auth_revoked {
+                            return ProcessResult::hold(None);
+                        }
+                        return ProcessResult::advance_and_retry_after(wait);
+                    }
+                    RequiredRetryState::Exhausted => return ProcessResult::advance(),
                 }
-                return ProcessResult::advance();
             }
 
             let client_id =
@@ -4918,15 +5114,24 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&detail),
                     );
-                    if let RequiredRetryState::RetrySoon(delay) = retry_state {
-                        let wait = if missing_e2ee_key {
-                            delay.max(Duration::from_secs(5))
-                        } else {
-                            delay
-                        };
-                        return ProcessResult::hold((!ctx.auth_revoked).then_some(wait));
+                    match retry_state {
+                        RequiredRetryState::RetrySoon(delay) => {
+                            let wait = if missing_e2ee_key {
+                                delay.max(Duration::from_secs(5))
+                            } else {
+                                delay
+                            };
+                            ProcessResult::hold((!ctx.auth_revoked).then_some(wait))
+                        }
+                        RequiredRetryState::ClaimedLeasePending(wait) => {
+                            if ctx.auth_revoked {
+                                ProcessResult::hold(None)
+                            } else {
+                                ProcessResult::advance_and_retry_after(wait)
+                            }
+                        }
+                        RequiredRetryState::Exhausted => ProcessResult::advance(),
                     }
-                    ProcessResult::advance()
                 }
             }
         }
@@ -5039,10 +5244,19 @@ async fn process_bot_event(
                 Some(started.elapsed().as_millis() as u64),
                 Some(&last_err),
             );
-            if let RequiredRetryState::RetrySoon(delay) = retry_state {
-                return ProcessResult::hold((!paused && !ctx.auth_revoked).then_some(delay));
+            match retry_state {
+                RequiredRetryState::RetrySoon(delay) => {
+                    ProcessResult::hold((!paused && !ctx.auth_revoked).then_some(delay))
+                }
+                RequiredRetryState::ClaimedLeasePending(wait) => {
+                    if paused || ctx.auth_revoked {
+                        ProcessResult::hold(None)
+                    } else {
+                        ProcessResult::advance_and_retry_after(wait)
+                    }
+                }
+                RequiredRetryState::Exhausted => ProcessResult::advance(),
             }
-            ProcessResult::advance()
         }
     }
 }
@@ -8057,6 +8271,179 @@ mod tests {
         tx.send_replace(true);
         daemon.await.unwrap().unwrap();
         wh_srv.abort();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn round10_standalone_notify_inbox_required_restart_dedup_and_retry_required_append() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+
+        admin
+            .call(Action::Create {
+                room: "r10".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "r10".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join { room: "r10".into() })
+            .await
+            .unwrap();
+
+        let seq_req = admin
+            .call(Action::Send {
+                room: "r10".into(),
+                text: "please handle via inbox".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: Some(vec!["bot".into()]),
+                no_require: false,
+                deadline: Some(300),
+                max_retries: Some(2),
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+
+        let inbox_path = relay.home.path("inbox").join("muse-r10.jsonl");
+        let mut cfg = BotConfigFile::default();
+        cfg.bots.insert(
+            "muse".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["r10".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Inbox {
+                    path: inbox_path.clone(),
+                    wake_command: None,
+                    wake_args: vec![],
+                    wake_env: vec![],
+                },
+                reply_mode: Some(ReplyMode::Notify),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 5,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        // Pass 1 (forward arrival): writes 1 inbox line with `:req:` delivery_id.
+        let (_tx1, rx1) = watch::channel(false);
+        run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: None,
+                once: true,
+            },
+            rx1,
+        )
+        .await
+        .unwrap();
+        let after_pass1: Vec<Value> = std::fs::read_to_string(&inbox_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(after_pass1.len(), 1);
+        assert!(
+            after_pass1[0]["delivery_id"]
+                .as_str()
+                .is_some_and(|d| d.starts_with(&format!("r10:{seq_req}:bot:muse:req:0-2-"))),
+            "forward Notify required turn must use consistent `:req:` delivery_id: {:?}",
+            after_pass1[0]
+        );
+
+        // Pass 2 (fresh daemon restart before external worker replies): retroactive scan computes
+        // the EXACT same `:req:` delivery_id so Inbox deduplication appends 0 duplicate lines!
+        let (_tx2, rx2) = watch::channel(false);
+        run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: None,
+                once: true,
+            },
+            rx2,
+        )
+        .await
+        .unwrap();
+        let after_restart: Vec<Value> = std::fs::read_to_string(&inbox_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(
+            after_restart.len(),
+            1,
+            "restart before worker replies must NOT duplicate the required turn in inbox.jsonl"
+        );
+
+        // Admin explicitly calls `RetryRequired --extend-deadline 600` -> deadline changes ->
+        // fresh `:req:` delivery_id appends a 2nd actionable line to inbox.jsonl!
+        admin
+            .call(Action::RetryRequired {
+                room: "r10".into(),
+                seq: seq_req,
+                actor: Some("bot".into()),
+                extend_deadline: Some(600),
+            })
+            .await
+            .unwrap();
+        let (_tx3, rx3) = watch::channel(false);
+        run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: None,
+                once: true,
+            },
+            rx3,
+        )
+        .await
+        .unwrap();
+        let after_retry: Vec<Value> = std::fs::read_to_string(&inbox_path)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+        assert_eq!(
+            after_retry.len(),
+            2,
+            "RetryRequired with extended deadline must append a new inbox record"
+        );
+        assert_ne!(after_retry[0]["delivery_id"], after_retry[1]["delivery_id"]);
+
         relay.shutdown().await;
     }
 }

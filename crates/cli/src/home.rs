@@ -375,28 +375,55 @@ impl Home {
     pub(crate) fn private_dir(path: &Path) -> Result<()> {
         private(path)
     }
-    pub(crate) fn is_lock_held(&self, name: &str) -> bool {
+    pub(crate) fn lock_state(&self, name: &str) -> Result<bool> {
         let path = self.path(name);
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            return false;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "lock file must be a regular non-symlink file: {}",
+                    path.display()
+                );
+                meta
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot inspect {}", path.display()));
+            }
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+            options.custom_flags(flags);
         }
-        let Ok(file) = OpenOptions::new().read(true).open(&path) else {
-            return false;
-        };
+        let file = options
+            .open(&path)
+            .with_context(|| format!("cannot open lock file {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
-            let Ok(fmeta) = file.metadata() else {
-                return false;
-            };
-            if !fmeta.is_file() || fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
-                return false;
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                "lock file changed concurrently or resolved through symlink: {}",
+                path.display()
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(err)) => {
+                Err(err).with_context(|| format!("cannot probe lock {}", path.display()))
             }
         }
-        matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+    }
+    pub(crate) fn is_lock_held(&self, name: &str) -> bool {
+        self.lock_state(name).unwrap_or(false)
     }
     pub(crate) fn exclusive(&self, name: &str) -> Result<File> {
         let path = self.path(name);
@@ -1137,5 +1164,23 @@ mod tests {
             .await
             .unwrap();
         releaser.await.unwrap();
+
+        // R10B-6: lock_state fails closed on symlinked lock files instead of returning Ok(false).
+        assert!(!home.lock_state("missing.lock").unwrap());
+        let held = home.exclusive("bot-daemon.lock").unwrap();
+        assert!(home.lock_state("bot-daemon.lock").unwrap());
+        drop(held);
+        assert!(!home.lock_state("bot-daemon.lock").unwrap());
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.lock");
+            std::fs::write(&target, b"").unwrap();
+            let sym = home.path("sym.lock");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            assert!(
+                home.lock_state("sym.lock").is_err(),
+                "lock_state must fail closed on symlinked lock files"
+            );
+        }
     }
 }

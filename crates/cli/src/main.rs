@@ -215,7 +215,7 @@ enum Cmd {
         #[arg(long)]
         public_out: Option<PathBuf>,
     },
-    /// Remove managed launchers and executable. Keeps keys, data and user edits.
+    /// Stop the local relay and managed bot OS service, and remove managed launchers and executable. Keeps keys, data and user edits.
     Uninstall,
     /// Retry messages in the encrypted local outbox.
     Flush,
@@ -302,14 +302,18 @@ enum BotCommand {
     },
     /// Print a preset bots.json snippet and required bot.env variables without writing files.
     Template {
+        /// Preset name (pickle, grok-bot, muse, claude-duet, omp, horon-agent, claude, codex, omo, openai, anthropic, webhook, ndjson, command, inbox).
         preset: String,
+        /// Relay actor identity bound to this bot (defaults to preset's built-in agent or `horon`).
         #[arg(long = "actor")]
         bot_actor: Option<String>,
+        /// Room name to subscribe to (repeat for multiple rooms; omit for all joined rooms).
         #[arg(long = "room")]
         rooms: Vec<String>,
     },
     /// Run the real-time bot supervisor in the foreground until Ctrl-C/SIGTERM (or one pass with --once).
     Run {
+        /// Optional custom path for bots.json.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Perform one synchronization pass across enabled bots and exit.
@@ -318,6 +322,7 @@ enum BotCommand {
     },
     /// Install the per-home OS background auto-start service (macOS LaunchAgent, Linux systemd --user, or Windows helper).
     Install {
+        /// Optional custom path for bots.json.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Override destination directory for the generated service manifest.
@@ -332,58 +337,76 @@ enum BotCommand {
     },
     /// Unload and remove the managed OS background service manifest (keeps keys, bots.json, and data).
     Uninstall {
+        /// Override destination directory containing the service manifest.
         #[arg(long)]
         service_dir: Option<PathBuf>,
+        /// Remove the service manifest without invoking launchctl/systemctl.
         #[arg(long)]
         no_load: bool,
+        /// Override target platform format (macos, linux, windows).
         #[arg(long)]
         platform: Option<String>,
     },
     /// Start the installed OS background bot service.
     Start {
+        /// Override destination directory containing the service manifest.
         #[arg(long)]
         service_dir: Option<PathBuf>,
+        /// Validate configuration without invoking launchctl/systemctl.
         #[arg(long)]
         no_load: bool,
+        /// Override target platform format (macos, linux, windows).
         #[arg(long)]
         platform: Option<String>,
     },
     /// Stop the installed OS background bot service.
     Stop {
+        /// Override destination directory containing the service manifest.
         #[arg(long)]
         service_dir: Option<PathBuf>,
+        /// Skip invoking launchctl/systemctl.
         #[arg(long)]
         no_load: bool,
+        /// Override target platform format (macos, linux, windows).
         #[arg(long)]
         platform: Option<String>,
     },
     /// Restart the installed OS background bot service.
     Restart {
+        /// Override destination directory containing the service manifest.
         #[arg(long)]
         service_dir: Option<PathBuf>,
+        /// Skip invoking launchctl/systemctl.
         #[arg(long)]
         no_load: bool,
+        /// Override target platform format (macos, linux, windows).
         #[arg(long)]
         platform: Option<String>,
     },
     /// Show live bot daemon status, cursors, failure counters, and OS service installation state.
     Status {
+        /// Override destination directory containing the service manifest.
         #[arg(long)]
         service_dir: Option<PathBuf>,
+        /// Override target platform format (macos, linux, windows).
         #[arg(long)]
         platform: Option<String>,
     },
     /// Print recent metadata-only JSONL log entries from logs/bot-daemon.jsonl.
     Logs {
+        /// Maximum number of recent JSONL log entries to print.
         #[arg(long, default_value_t = 50)]
         lines: usize,
     },
     /// Verify bots.json, bot.env permissions/secrets, agent keys, and relay /v1/events push support.
     Doctor {
+        /// Optional custom path for bots.json.
         #[arg(long)]
         config: Option<PathBuf>,
+        /// Override destination directory containing the service manifest.
         #[arg(long)]
         service_dir: Option<PathBuf>,
+        /// Override target platform format (macos, linux, windows).
         #[arg(long)]
         platform: Option<String>,
     },

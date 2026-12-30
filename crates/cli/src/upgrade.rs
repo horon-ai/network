@@ -1179,6 +1179,16 @@ fn spawn_replacement(
                 "upgrade log changed concurrently: {}",
                 path.display()
             );
+        } else {
+            let cur = fs::symlink_metadata(&path)?;
+            ensure!(
+                !cur.file_type().is_symlink()
+                    && cur.is_file()
+                    && fmeta.ino() == cur.ino()
+                    && fmeta.dev() == cur.dev(),
+                "upgrade log changed concurrently or resolved through symlink: {}",
+                path.display()
+            );
         }
         file.set_len(0)?;
         cmd.stderr(Stdio::from(file));

@@ -69,6 +69,13 @@ ${DOMAIN} {
     handle @ws {
         reverse_proxy horon-relay:8787
     }
+    @events {
+        method GET
+        path /v1/events
+    }
+    handle @events {
+        reverse_proxy horon-relay:8787
+    }
     handle {
         respond "Not found" 404
     }

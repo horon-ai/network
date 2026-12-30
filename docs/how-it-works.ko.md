@@ -33,7 +33,7 @@ title: Horon Network 작동 방식과 서버 안내
 | 외부 사람·다른 네트워크 팀원 | **필요(1대)** | 클라우드 VM·Railway·AWS·GCP + Caddy HTTPS, Cloudflare Tunnel, 또는 서버리스 **Cloudflare Workers + SQLite Durable Objects** ([원클릭 배포 안내](one-click.ko.html)) |
 
 - **배포 방식**: 단일 바이너리(`horon-network serve --bind 0.0.0.0:8787`) 또는 공식 Docker 이미지(`ghcr.io/horon-ai/network`, 영구 볼륨 `/data`, 내장 `health` 점검)로 운영합니다. SQLite 단일 기록자 구조이므로 영구 디스크가 붙은 단일 인스턴스로 실행합니다.
-- **접속 주소와 TLS**: 개인·소규모 팀은 포트 개방 없이 Tailscale 사설 주소(`http://100.x.y.z:8787`)가 가장 안전합니다. 인터넷에 공개할 때는 리버스 프록시에서 HTTPS/WSS(TLS)를 처리하고 `POST /v1/rpc`와 `GET /v1/ws`만 전달합니다.
+- **접속 주소와 TLS**: 개인·소규모 팀은 포트 개방 없이 Tailscale 사설 주소(`http://100.x.y.z:8787`)가 가장 안전합니다. 인터넷에 공개할 때는 리버스 프록시에서 HTTPS/WSS(TLS)를 처리하고 `POST /v1/rpc`, `GET /v1/ws`, `GET /v1/events`를 전달합니다.
 - **인증·초대·백업**: 비밀번호 없이 클라이언트 기기가 키를 생성(`keygen`)해 지문(SHA-256)을 별도 채널로 확인한 뒤 서버 관리자가 등록(`register`)하고, 클라이언트가 릴레이 지문을 고정(`connect`)합니다. `horon-network backup`으로 암호화 스냅샷을 뜨되 `store.key`와 `actor-admin.key`는 별도 안전한 저장소에 보관합니다.
 
 ## 4. 양자 내성 암호 범위, 신뢰 릴레이 한계와 E2EE 방
@@ -59,7 +59,7 @@ title: Horon Network 작동 방식과 서버 안내
 
 ## 7. 다중 기기 사용과 처음 시작하는 흐름
 
-- **다중 기기**: 현재는 계정(`id`) 1개에 공개키 지문 1개가 매핑됩니다. 맥북과 맥미니에서 같은 사람이 쓰려면 기기별 계정(예: `minyeol-mbp`, `minyeol-mini`)을 각각 `--human`으로 등록해 같은 방에 초대하는 방식이 안전합니다. 기기를 잃어버려도 관리자 명령 `horon-network revoke minyeol-mbp` 한 줄로 인증 차단·모든 방 퇴출·E2EE 에포크 회전·열린 예약 취소를 한 번에 처리할 수 있으며 개인 키 복사는 권장하지 않습니다.
+- **다중 기기**: 현재는 계정(`id`) 1개에 공개키 지문 1개가 매핑됩니다. 노트북과 데스크톱에서 같은 사람이 쓰려면 기기별 계정(예: `alice-laptop`, `alice-mini`)을 각각 `--human`으로 등록해 같은 방에 초대하는 방식이 안전합니다. 기기를 잃어버려도 관리자 명령 `horon-network revoke alice-laptop` 한 줄로 인증 차단·모든 방 퇴출·E2EE 에포크 회전·열린 예약 취소를 한 번에 처리할 수 있으며 개인 키 복사는 권장하지 않습니다.
 - **처음 시작 흐름**:
   1. `horon-network gui`(또는 터미널 전용 `horon-network setup`)로 로컬 릴레이와 도우미 5개를 준비합니다.
   2. 방을 만들고(`create design`) 도우미를 초대합니다(`invite design omp`). 초대만으로는 요금이 들지 않습니다.

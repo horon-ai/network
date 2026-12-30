@@ -33,7 +33,7 @@ A plain-language guide to Horon Network's building blocks, message delivery, ser
 | External people / remote team | **Yes (1 shared relay)** | Linux VM / Railway / AWS / GCP + Caddy HTTPS, Cloudflare Tunnel, or serverless **Cloudflare Workers + SQLite Durable Objects** ([One-click deploy](one-click.html)) |
 
 - **Deployment**: Run `horon-network serve --bind 0.0.0.0:8787` or the official Docker image (`ghcr.io/horon-ai/network`, persistent `/data` volume, built-in `horon-network health` check with no `curl`). Because SQLite uses a single writer, run one instance attached to persistent storage.
-- **Addresses and TLS**: For personal or small-team use, **Tailscale** (`http://100.x.y.z:8787`) avoids exposing public ports. For public internet access, terminate TLS at a reverse proxy (`https://` / `wss://`) forwarding `POST /v1/rpc` and `GET /v1/ws`.
+- **Addresses and TLS**: For personal or small-team use, **Tailscale** (`http://100.x.y.z:8787`) avoids exposing public ports. For public internet access, terminate TLS at a reverse proxy (`https://` / `wss://`) forwarding `POST /v1/rpc`, `GET /v1/ws`, and `GET /v1/events`.
 - **Enrollment and backup**: No passwords—clients run `keygen`, verify the SHA-256 fingerprint out of band, get registered by the relay admin (`register`), and pin the relay fingerprint via `connect`. Use `backup` for encrypted consistent snapshots while keeping `store.key` and `actor-admin.key` in separate protected storage.
 
 ## 4. Post-quantum crypto, trusted-relay limits, and E2EE rooms

@@ -67,21 +67,6 @@ const BASE_SUBPROCESS_ENV: &[&str] = &[
 #[cfg(not(windows))]
 const BASE_SUBPROCESS_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 
-const NETWORK_SUBPROCESS_ENV: &[&str] = &[
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "REQUESTS_CA_BUNDLE",
-    "CURL_CA_BUNDLE",
-    "HTTP_PROXY",
-    "http_proxy",
-    "HTTPS_PROXY",
-    "https_proxy",
-    "ALL_PROXY",
-    "all_proxy",
-    "NO_PROXY",
-    "no_proxy",
-];
-
 const fn default_true() -> bool {
     true
 }
@@ -272,7 +257,7 @@ pub enum BotDriver {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_tokens: Option<u32>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        temperature: Option<f32>,
+        temperature: Option<f64>,
     },
     /// Anthropic Messages API (`POST /v1/messages`, Claude / Claude Duet API).
     Anthropic {
@@ -1427,10 +1412,7 @@ async fn invoke_inner(
                 "permit": event.permit,
             }))?;
 
-            let delivery_id = format!(
-                "{}:{}:{}:{}",
-                event.room, event.seq, event.bot_actor, event.bot_name
-            );
+            let delivery_id = format_delivery_id(event);
             let target_url =
                 reqwest::Url::parse(url).map_err(|_| anyhow!("invalid webhook url"))?;
             let mut req = http
@@ -1864,16 +1846,7 @@ fn append_inbox_event(
     // synchronized with daemon appends.
     acquire_bounded_lock(&file, path, cancel, deadline)?;
 
-    let delivery_id = match event.retry_epoch.as_deref() {
-        Some(epoch) if !epoch.is_empty() => format!(
-            "{}:{}:{}:{}:req:{}",
-            event.room, event.seq, event.bot_actor, event.bot_name, epoch
-        ),
-        _ => format!(
-            "{}:{}:{}:{}",
-            event.room, event.seq, event.bot_actor, event.bot_name
-        ),
-    };
+    let delivery_id = format_delivery_id(event);
     let mut line = serde_json::to_string(&json!({
         "protocol": 1,
         "event": "message",
@@ -2170,9 +2143,77 @@ fn parse_env_value(raw: &str, line_no: usize) -> Result<Zeroizing<String>> {
     Ok(Zeroizing::new(raw.to_owned()))
 }
 
+const CA_SUBPROCESS_ENV: &[&str] = &[
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+];
+
+const PROXY_SUBPROCESS_ENV_PAIRS: &[(&str, &str)] = &[
+    ("HTTP_PROXY", "http_proxy"),
+    ("HTTPS_PROXY", "https_proxy"),
+    ("ALL_PROXY", "all_proxy"),
+    ("NO_PROXY", "no_proxy"),
+];
+
+fn format_delivery_id(event: &BotEvent) -> String {
+    match event.retry_epoch.as_deref() {
+        Some(epoch) if !epoch.is_empty() => format!(
+            "{}:{}:{}:{}:req:{}",
+            event.room, event.seq, event.bot_actor, event.bot_name, epoch
+        ),
+        _ => format!(
+            "{}:{}:{}:{}",
+            event.room, event.seq, event.bot_actor, event.bot_name
+        ),
+    }
+}
+
+fn process_env_non_empty(name: &str) -> bool {
+    std::env::var_os(name).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+}
+
+fn lookup_secret_file_var(env: &SecretEnv, name: &str) -> Option<Zeroizing<String>> {
+    #[cfg(windows)]
+    {
+        env.vars
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.clone())
+    }
+    #[cfg(not(windows))]
+    {
+        env.vars.get(name).cloned()
+    }
+}
+
+fn upsert_extra_env(
+    out: &mut Vec<(String, Zeroizing<String>)>,
+    name: String,
+    val: Zeroizing<String>,
+) {
+    let matches = |k: &str| {
+        #[cfg(windows)]
+        {
+            k.eq_ignore_ascii_case(&name)
+        }
+        #[cfg(not(windows))]
+        {
+            k == name
+        }
+    };
+    if let Some(existing) = out.iter_mut().find(|(k, _)| matches(k)) {
+        existing.1 = val;
+    } else {
+        out.push((name, val));
+    }
+}
+
 /// Builds the bounded per-bot `extra_env` passed to `BotDriver::Builtin` subprocesses:
 /// 1) CA/proxy network variables from `SecretEnv` (`bot.env`) only when unset/empty in the parent
-///    process environment (preserving process-env precedence), and
+///    process environment (treating proxy upper/lower case pairs jointly to preserve process-env
+///    precedence), and
 /// 2) explicitly allowlisted `env_names` resolved via `SecretEnv` (never `HORON_*`), preventing
 ///    cross-bot secret leakage when multiple bots share one daemon process.
 pub(crate) fn build_builtin_extra_env(
@@ -2180,24 +2221,31 @@ pub(crate) fn build_builtin_extra_env(
     env: &SecretEnv,
 ) -> Vec<(String, Zeroizing<String>)> {
     let mut out: Vec<(String, Zeroizing<String>)> = Vec::new();
-    for &net_var in NETWORK_SUBPROCESS_ENV {
-        let process_has = std::env::var_os(net_var).is_some_and(|v| !v.is_empty());
-        if !process_has
-            && let Some(val) = env.vars.get(net_var)
+    for &ca_var in CA_SUBPROCESS_ENV {
+        if !process_env_non_empty(ca_var)
+            && let Some(val) = lookup_secret_file_var(env, ca_var)
             && !val.trim().is_empty()
         {
-            out.push((net_var.to_owned(), val.clone()));
+            upsert_extra_env(&mut out, ca_var.to_owned(), val);
+        }
+    }
+    for &(upper, lower) in PROXY_SUBPROCESS_ENV_PAIRS {
+        if process_env_non_empty(upper) || process_env_non_empty(lower) {
+            continue;
+        }
+        if let Some(val) = lookup_secret_file_var(env, upper).filter(|v| !v.trim().is_empty()) {
+            upsert_extra_env(&mut out, upper.to_owned(), val);
+        } else if let Some(val) =
+            lookup_secret_file_var(env, lower).filter(|v| !v.trim().is_empty())
+        {
+            upsert_extra_env(&mut out, lower.to_owned(), val);
         }
     }
     for name in env_names {
         if !is_blocked_env(name)
             && let Some(val) = env.get(name)
         {
-            if let Some(existing) = out.iter_mut().find(|(k, _)| k == name) {
-                existing.1 = val;
-            } else {
-                out.push((name.clone(), val));
-            }
+            upsert_extra_env(&mut out, name.clone(), val);
         }
     }
     out

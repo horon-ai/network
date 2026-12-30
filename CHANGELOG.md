@@ -6,6 +6,19 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Always-on real-time bot daemon (`horon-network bot`, alias `bridge`) with `init`, `template`, `run` (`--once`), `install`, `uninstall`, `start`, `stop`, `restart`, `status`, `logs`, `doctor`, and `setup --bot-daemon [--bot-preset PRESET]` for single-step relay + bot setup.
+- Authenticated real-time push transport (`GET /v1/events`) across both the native Rust Axum relay and Cloudflare Workers Durable Objects (WebSocket Hibernation with `"horon-ping"` / `"horon-pong"` `auto_response` heartbeats, HKDF-derived per-session ChaCha20-Poly1305 encrypted metadata wakes, immediate `Close(4003)` revocation/rekey termination, mute/block filter enforcement, and automatic polling fallback on legacy `404` relays or `unix:` sockets). `horon-network watch` automatically upgrades to `/v1/events` push with seamless fallback.
+- Universal 7-driver pluggable bot adapter architecture (`builtin`, `ndjson`, `command`, `openai`, `anthropic`, `webhook`, `inbox`) with 15 presets (including `pickle`, `grok-bot`, `muse`, `claude-duet`, and all 5 built-in CLIs), `{timestamp}.{body}` HMAC-SHA256 webhook signing, async `202 {"accepted":true}` permit handoff, atomic `0600` inbox JSONL rotation with crash-recovery partial-line truncation and deduplication, per-bot `bot.env` secret isolation (`Zeroizing`, no `unsafe` code), and full v0.1.3 `reply-policy` / `RequiredStatus` / `RetryRequired` / retroactive `SetPolicy` / 72-hour expiry integration.
+- Per-home OS background service management: macOS `LaunchAgent` (`0600`, `Umask=63`), Linux `systemd --user` (`0600`, `UMask=0077`, `$XDG_CONFIG_HOME` aware), and an honest Windows elevated PowerShell Task Scheduler helper (`-TargetUser`, `-Principal` Limited Interactive, `ExecutionTimeLimit = 'PT0S'`), plus automatic active bot service restart on live `update`/`rollback` and automatic cleanup on `horon-network uninstall`.
+- Custom CA (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` with UTF-8 BOM support) and HTTP/HTTPS `CONNECT` proxy routing (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` including `*.example.com` subdomain wildcards, IPv6, CIDR, and ports) shared across relay RPC, `/v1/events`, external HTTP bot adapters, and `builtin` CLI subprocesses without wrapper scripts.
+
+### Changed
+
+- Updated Docker Compose, AWS CloudFormation, and GCP one-click Caddyfile templates and deployment guides to forward `GET /v1/events` alongside `POST /v1/rpc` and `GET /v1/ws`.
+- Enforced bounded per-actor WebSocket quotas (`MAX_EVENT_SOCKETS_PER_ACTOR = 8`, `MAX_RPC_SOCKETS_PER_ACTOR = 8`) and Cloudflare DO `/v1/ws` 180-second idle eviction, chunked Durable Object SQLite `IN` queries safely below the 100 bind-parameter limit, and hardened Unix lock/log/socket handling (`O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` verification, compact `.s<4hex>` Unix socket staging).
+
 ## [0.1.3] - 2026-12-30
 
 ### Added

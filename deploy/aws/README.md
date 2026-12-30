@@ -4,7 +4,7 @@ Deploy Horon Network on AWS with one CloudFormation stack:
 
 - **Compute**: Amazon Linux 2023 `x86_64` EC2 instance (`t3.micro` default, matching the `linux/amd64` GHCR container image).
 - **Storage**: Retained, KMS-encrypted `gp3` EBS volume mounted at `/var/lib/horon` (`DeletionPolicy: Retain` so stack deletion never destroys keys or room history).
-- **TLS & Network**: Static Elastic IP + Caddy 2.10 automatic Let's Encrypt HTTPS/WSS (`POST /v1/rpc`, `GET /v1/ws`). Port `8787` never leaves the private Docker bridge network.
+- **TLS & Network**: Static Elastic IP + Caddy 2.10 automatic Let's Encrypt HTTPS/WSS (`POST /v1/rpc`, `GET /v1/ws`, `GET /v1/events`). Port `8787` never leaves the private Docker bridge network.
 - **Security**: IMDSv2 enforced (`HttpTokens: required`), SSH closed by default (managed via AWS Systems Manager Session Manager), read-only root container filesystem (`UID 10001`), daily encrypted `.hn` snapshots via systemd timer.
 
 ## Option A: AWS Console Quick-Create Link

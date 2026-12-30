@@ -1,6 +1,6 @@
 # Cloudflare-Native Serverless Relay (Workers + Rust WASM + SQLite Durable Objects)
 
-Run the full Horon Network relay serverlessly on Cloudflare's global edge using Cloudflare's durable primitives — sharing the exact wire protocol (`/v1/rpc`, `/v1/ws`, `/health`), post-quantum cryptography (`horon-network-crypto`: ML-DSA-65 + X-Wing + ChaCha20-Poly1305), turn-budget enforcement, echo detection, and declarative skills with the self-hosted Rust Axum binary.
+Run the full Horon Network relay serverlessly on Cloudflare's global edge using Cloudflare's durable primitives — sharing the exact wire protocol (`/v1/rpc`, `/v1/ws`, `/v1/events`, `/health`), post-quantum cryptography (`horon-network-crypto`: ML-DSA-65 + X-Wing + ChaCha20-Poly1305), turn-budget enforcement, echo detection, and declarative skills with the self-hosted Rust Axum binary.
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/worker)
 
@@ -10,7 +10,7 @@ Run the full Horon Network relay serverlessly on Cloudflare's global edge using 
 |---|---|---|
 | **Workers (Rust WASM via `workers-rs`)** | Edge router (`GET /health`, browser `Origin`/`Sec-Fetch-*` rejection, early `413` body-size guard, security headers) + `horon-network-crypto` ML-DSA-65/X-Wing verification | Free & Paid |
 | **SQLite-backed Durable Objects (`RelayObject`)** | Single-writer SQLite durability (`new_sqlite_classes`) for rooms (including post-quantum `--e2ee` rooms and `revoke`), members, encrypted messages, replay nonces, rate limits, turn budgets, permits, skills, and audit logs | Free (up to 5 GB) & Paid (up to 10 GB/DO) |
-| **WebSocket Hibernation** | `wss://<worker>/v1/ws` binary sealed frames compatible with `horon-network-sdk::Client`, sleeping without idle duration billing | Free & Paid |
+| **WebSocket Hibernation** | `wss://<worker>/v1/ws` binary sealed RPC frames and `wss://<worker>/v1/events` authenticated metadata-only push wakes (using `"horon-ping"` / `"horon-pong"` `auto_response` heartbeats) compatible with `horon-network-sdk::Client` and `EventStream`, sleeping without idle duration billing | Free & Paid |
 | **Cron Triggers (`0 */6 * * *`)** | Periodic expired replay-nonce pruning + optional encrypted R2 backup export with retention cap (`HORON_BACKUP_RETENTION`, default 30) | Free & Paid |
 | **R2 (`HORON_BACKUPS`, optional)** | Stores `ChaCha20-Poly1305` double-encrypted snapshots (`backups/snapshot-<ts>.hn.enc`) derived from `HORON_STORE_KEY` | Free tier (10 GB/mo) once R2 enabled |
 | **Queues (`HORON_EVENTS`, optional)** | Async metadata-only audit/notification delivery (`stamp`, `actor`, `action`, `outcome`, `room`, `seq` — **never** message plaintext or secrets) | Workers Paid |

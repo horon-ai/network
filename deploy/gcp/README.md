@@ -4,7 +4,7 @@ Deploy Horon Network on Google Compute Engine using Terraform:
 
 - **Compute**: Debian 12 Shielded VM (`e2-small` default, Secure Boot + vTPM + Integrity Monitoring, OS Login enabled).
 - **Storage**: Protected `pd-balanced` Persistent Disk (`prevent_destroy = true`) mounted at `/var/lib/horon` (`UID 10001`, mode `0700`).
-- **TLS & Network**: Static external IP + Caddy 2.10 automatic Let's Encrypt HTTPS/WSS (`POST /v1/rpc`, `GET /v1/ws`), SSH restricted strictly to Google Identity-Aware Proxy (`35.235.240.0/20`).
+- **TLS & Network**: Static external IP + Caddy 2.10 automatic Let's Encrypt HTTPS/WSS (`POST /v1/rpc`, `GET /v1/ws`, `GET /v1/events`), SSH restricted strictly to Google Identity-Aware Proxy (`35.235.240.0/20`).
 - **Backups**: Daily encrypted `.hn` snapshots via systemd timer (`horon-backup.timer`).
 
 ## Quick Start (Local or Google Cloud Shell)

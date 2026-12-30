@@ -821,7 +821,7 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
         ServicePlatform::WindowsTaskHelper => {
             let task = windows_task_name(&home_abs);
             notes.push(
-                "Windows native SCM service registration is not automated; run the generated PowerShell helper to register a per-user Task Scheduler logon job, or run `horon-network bot run` under NSSM/WinSW."
+                "Windows native SCM service registration is not automated; run the generated PowerShell helper from an elevated Administrator PowerShell (pass -TargetUser 'DOMAIN\\user' when elevating under a separate admin account) to register a Limited Interactive AtLogOn task with no execution time limit (PT0S), or run `horon-network bot run` directly / via a user Startup shortcut or NSSM/WinSW."
                     .to_owned(),
             );
             Ok(json!({
@@ -866,10 +866,10 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                             // removing the plist only when `launchctl print` also fails AND
                             // `bot-daemon.lock` is confirmed not held.
                             if run_service_cmd("launchctl", &["print", &service_ref]).is_err()
-                                && !home.is_lock_held("bot-daemon.lock")
+                                && matches!(home.lock_state("bot-daemon.lock"), Ok(false))
                             {
                                 notes.push(format!(
-                                    "launchctl unload skipped in non-GUI/unloaded session ({err}); bot-daemon.lock is not held"
+                                    "launchctl unload skipped in non-GUI/unloaded session ({err}); bot-daemon.lock is confirmed unlocked"
                                 ));
                             } else {
                                 return Err(err);
@@ -911,7 +911,10 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                                 let confirmed_stopped =
                                     matches!(active_out.as_str(), "inactive" | "failed")
                                         || (active_out.is_empty()
-                                            && !home.is_lock_held("bot-daemon.lock"));
+                                            && matches!(
+                                                home.lock_state("bot-daemon.lock"),
+                                                Ok(false)
+                                            ));
                                 ensure!(
                                     confirmed_stopped,
                                     "cannot confirm systemd unit `{unit}` is stopped (state=`{active_out}`, detail=`{detail}`); keeping manifest at {}",
@@ -921,14 +924,14 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                         }
                         Err(err) => {
                             // Minimal containers/VMs without `systemctl` installed can still
-                            // uninstall cleanly when `bot-daemon.lock` is confirmed not held.
+                            // uninstall cleanly when `bot-daemon.lock` is confirmed unlocked.
                             ensure!(
-                                !home.is_lock_held("bot-daemon.lock"),
-                                "cannot stop systemd unit `{unit}` ({err}) while bot-daemon.lock is held; keeping manifest at {}",
+                                matches!(home.lock_state("bot-daemon.lock"), Ok(false)),
+                                "cannot stop systemd unit `{unit}` ({err}) while bot-daemon.lock is held or unreadable; keeping manifest at {}",
                                 target.display()
                             );
                             notes.push(format!(
-                                "systemctl unavailable ({err}); bot-daemon.lock is not held, removing unit file"
+                                "systemctl unavailable ({err}); bot-daemon.lock is confirmed unlocked, removing unit file"
                             ));
                         }
                     }
