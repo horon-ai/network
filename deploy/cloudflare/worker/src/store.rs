@@ -1085,7 +1085,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     &[SqlVal::from(id.as_str())],
                 )?;
                 self.db.exec(
-                    "DELETE FROM room_keys WHERE recipient=?1",
+                    "DELETE FROM room_keys WHERE recipient=?1 OR sender=?1",
                     &[SqlVal::from(id.as_str())],
                 )?;
                 self.db.exec(
@@ -1276,20 +1276,30 @@ impl<D: SqlDb> ContextOp<'_, D> {
                         prior != "invited"
                     }
                     "reader" | "writer" => {
-                        let updated = self
+                        let prior = self
                             .db
                             .exec(
-                                "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2 AND role!='invited' RETURNING actor",
+                                "SELECT role FROM members WHERE room=?1 AND actor=?2 AND role!='invited'",
+                                &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
+                            )?
+                            .optional()
+                            .context("no such member")?
+                            .col(0)?
+                            .as_str()?
+                            .to_owned();
+                        if prior == role {
+                            false
+                        } else {
+                            self.db.exec(
+                                "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2",
                                 &[
                                     SqlVal::from(room.as_str()),
                                     SqlVal::from(peer.as_str()),
                                     SqlVal::from(role.as_str()),
                                 ],
-                            )?
-                            .optional()
-                            .is_some();
-                        ensure!(updated, "no such member");
-                        true
+                            )?;
+                            true
+                        }
                     }
                     _ => bail!("choose reader, writer or remove"),
                 };
@@ -1888,6 +1898,17 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let owner_fp = meta.col(1)?.as_str()?.to_owned();
                 let epoch = meta.col(2)?.as_i64()?;
                 let e2ee = meta.col(3)?.as_bool()?;
+                if !e2ee {
+                    return Ok(json!({
+                        "room": room,
+                        "owner": owner,
+                        "owner_fingerprint": owner_fp,
+                        "e2ee": false,
+                        "epoch": epoch,
+                        "members": [],
+                        "wrapped_keys": [],
+                    }));
+                }
                 let members = self
                     .db
                     .exec(
@@ -2678,6 +2699,39 @@ mod tests {
             now + 10,
         );
         assert_eq!(after_role_remove["result"]["epoch"], 1);
+        assert_eq!(after_role_remove["result"]["e2ee"], false);
+        assert_eq!(
+            after_role_remove["result"]["members"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
+        // No-op role change (`writer` -> `writer`) does not spuriously bump the room epoch.
+        let (noop_role, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Role {
+                room: "vault".into(),
+                peer: "alice".into(),
+                role: "writer".into(),
+            },
+            now + 10,
+        );
+        assert_eq!(noop_role["result"]["ok"], true);
+        let (vault_after_noop, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Keys {
+                room: "vault".into(),
+            },
+            now + 10,
+        );
+        assert_eq!(vault_after_noop["result"]["epoch"], 1);
         sealed_call(
             &store,
             &relay,

@@ -883,6 +883,18 @@ fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_sk
         json!({"op":"invite","room":"r2","peer":"bot0"}),
     )
     .unwrap();
+    // No-op role change (`writer` -> `writer`) does not spuriously bump the room epoch.
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"role","room":"r","peer":"bot1","role":"writer"}),
+    )
+    .unwrap();
+    let r_keys_before = call(&mut db, "admin", 100, json!({"op":"keys","room":"r"})).unwrap();
+    assert_eq!(r_keys_before["epoch"], 1);
+    assert_eq!(r_keys_before["e2ee"], false);
+    assert_eq!(r_keys_before["members"].as_array().unwrap().len(), 0);
     // Rekey rejects colliding with another actor's existing fingerprint cleanly.
     let rekey_dup = call(
         &mut db,
@@ -943,6 +955,116 @@ fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_sk
             .unwrap()
             .iter()
             .any(|m| m["id"] == "bot0")
+    );
+
+    // Revoking an E2EE room owner also purges wrapped room keys signed by that owner.
+    let dir_owner = tempfile::tempdir().unwrap();
+    let owner_admin = horon_network_crypto::Identity::generate();
+    let owner_alice = horon_network_crypto::Identity::generate();
+    let mut odb = Store::init(
+        &dir_owner.path().join("owner-revoke.db"),
+        [23; 32],
+        &owner_admin.public().fingerprint(),
+    )
+    .unwrap();
+    let ocall =
+        |db: &mut Store, who: &horon_network_crypto::Identity, actor: &str, t: i64, a: Value| {
+            db.apply_with_public(
+                &who.public(),
+                Request {
+                    actor: actor.into(),
+                    nonce: hex::encode(horon_network_crypto::random_key()),
+                    time: t,
+                    action: serde_json::from_value(a).unwrap(),
+                },
+                t,
+            )
+        };
+    ocall(
+        &mut odb,
+        &owner_admin,
+        "admin",
+        300,
+        json!({"op":"register","id":"alice","fingerprint":owner_alice.public().fingerprint(),"human":true,"capability":"chat"}),
+    )
+    .unwrap();
+    ocall(
+        &mut odb,
+        &owner_alice,
+        "alice",
+        301,
+        json!({"op":"create","room":"alice-vault","e2ee":true}),
+    )
+    .unwrap();
+    ocall(
+        &mut odb,
+        &owner_alice,
+        "alice",
+        301,
+        json!({"op":"invite","room":"alice-vault","peer":"admin"}),
+    )
+    .unwrap();
+    ocall(
+        &mut odb,
+        &owner_admin,
+        "admin",
+        301,
+        json!({"op":"join","room":"alice-vault"}),
+    )
+    .unwrap();
+    let w_self = horon_network_crypto::wrap_room_key(
+        &owner_alice,
+        &owner_alice.public(),
+        "alice-vault",
+        1,
+        &[9; 32],
+    )
+    .unwrap();
+    let w_admin = horon_network_crypto::wrap_room_key(
+        &owner_alice,
+        &owner_admin.public(),
+        "alice-vault",
+        1,
+        &[9; 32],
+    )
+    .unwrap();
+    ocall(
+        &mut odb,
+        &owner_alice,
+        "alice",
+        302,
+        json!({"op":"publish_key","room":"alice-vault","epoch":1,"recipient":"alice","wrapped":w_self}),
+    )
+    .unwrap();
+    ocall(
+        &mut odb,
+        &owner_alice,
+        "alice",
+        302,
+        json!({"op":"publish_key","room":"alice-vault","epoch":1,"recipient":"admin","wrapped":w_admin}),
+    )
+    .unwrap();
+    ocall(
+        &mut odb,
+        &owner_admin,
+        "admin",
+        303,
+        json!({"op":"revoke","id":"alice"}),
+    )
+    .unwrap();
+    let remaining_keys = ocall(
+        &mut odb,
+        &owner_admin,
+        "admin",
+        304,
+        json!({"op":"keys","room":"alice-vault"}),
+    )
+    .unwrap();
+    assert_eq!(remaining_keys["epoch"], 2);
+    assert_eq!(
+        remaining_keys["wrapped_keys"].as_array().unwrap().len(),
+        0,
+        "wrapped keys signed by a revoked owner must be purged"
     );
 
     // Revoked identity is flagged in roster and cannot be re-invited or DMed.

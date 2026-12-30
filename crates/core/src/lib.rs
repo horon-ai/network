@@ -438,7 +438,7 @@ impl ContextTx<'_> {
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM members WHERE actor=?1")?
                     .execute([&id])?;
-                db.prepare_cached("DELETE FROM room_keys WHERE recipient=?1")?
+                db.prepare_cached("DELETE FROM room_keys WHERE recipient=?1 OR sender=?1")?
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM installed WHERE actor=?1")?
                     .execute([&id])?;
@@ -583,15 +583,22 @@ impl ContextTx<'_> {
                         prior != "invited"
                     }
                     "reader" | "writer" => {
-                        ensure!(
-                            db.prepare_cached(
-                                "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2 AND role!='invited'",
+                        let prior: String = db
+                            .prepare_cached(
+                                "SELECT role FROM members WHERE room=?1 AND actor=?2 AND role!='invited'",
                             )?
-                            .execute(params![room, peer, role])?
-                                == 1,
-                            "no such member"
-                        );
-                        true
+                            .query_row(params![room, peer], |r| r.get(0))
+                            .optional()?
+                            .context("no such member")?;
+                        if prior == role {
+                            false
+                        } else {
+                            db.prepare_cached(
+                                "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2",
+                            )?
+                            .execute(params![room, peer, role])?;
+                            true
+                        }
                     }
                     _ => bail!("choose reader, writer or remove"),
                 };
@@ -660,6 +667,17 @@ impl ContextTx<'_> {
                         "SELECT r.owner, a.fingerprint, r.epoch, r.e2ee FROM rooms r JOIN actors a ON a.id=r.owner WHERE r.id=?1",
                     )?
                     .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                if !e2ee {
+                    return Ok(json!({
+                        "room": room,
+                        "owner": owner,
+                        "owner_fingerprint": owner_fp,
+                        "e2ee": false,
+                        "epoch": epoch,
+                        "members": [],
+                        "wrapped_keys": []
+                    }));
+                }
                 let mut mq = db.prepare_cached(
                     "SELECT m.actor, a.fingerprint, m.role, a.public_key, EXISTS(SELECT 1 FROM room_keys rk WHERE rk.room=m.room AND rk.epoch=?2 AND rk.recipient=m.actor) \
                      FROM members m JOIN actors a ON a.id=m.actor WHERE m.room=?1 ORDER BY m.actor",
