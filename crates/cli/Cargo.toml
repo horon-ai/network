@@ -19,7 +19,7 @@ horon-network-sdk = {path="../sdk",version="0.1.1"}
 horon-network-adapters = {path="../adapters",version="0.1.1"}
 horon-network-tools = {path="../tools",version="0.1.1"}
 horon-network-setup = {path="../setup",version="0.1.1"}
-reqwest = {version="0.12",default-features=false,features=["rustls-tls"]}
+reqwest = {version="0.12",default-features=false,features=["rustls-tls-webpki-roots","rustls-tls-native-roots","gzip","deflate"]}
 serde_json = "1"
 serde = {version="1",features=["derive"]}
 sha2 = "0.11"
@@ -27,3 +27,11 @@ tokio = {version="1",features=["macros","net","rt-multi-thread","signal","sync",
 tempfile = "3"
 shlex = "2"
 zeroize = "1.8"
+
+[dev-dependencies]
+flate2 = "1"
+ring = "0.17"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1", features = ["std"] }
+tokio = { version = "1", features = ["io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

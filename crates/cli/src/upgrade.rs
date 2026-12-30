@@ -152,8 +152,7 @@ fn https_client(total_timeout: Duration) -> Result<reqwest::Client> {
             attempt.follow()
         }
     });
-    reqwest::Client::builder()
-        .no_proxy()
+    horon_network_sdk::net::http_client_builder()?
         .redirect(redirects)
         .connect_timeout(Duration::from_secs(10))
         .timeout(total_timeout)
@@ -177,8 +176,7 @@ fn validate_remote_https_url(raw: &str) -> Result<()> {
 }
 
 fn local_probe_client() -> Result<reqwest::Client> {
-    reqwest::Client::builder()
-        .no_proxy()
+    horon_network_sdk::net::local_http_client_builder()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(5))
@@ -1011,7 +1009,7 @@ async fn verify_candidate(
                 && health["pid"].as_u64() == Some(u64::from(expected_pid))
             {
                 let admin_bytes = Zeroizing::new(serde_json::to_vec(&admin)?);
-                let ctrl_client = Client::new(
+                let ctrl_client = Client::new_direct(
                     Endpoint {
                         url: format!("http://{ctrl_addr}"),
                         relay: ep.relay.clone(),
@@ -1044,7 +1042,7 @@ async fn send_shutdown(home: &Home, control_addr: Option<&str>) -> Result<()> {
         Some(raw) => format!("http://{}", parse_loopback_control_addr(raw)?),
         None => ep.url,
     };
-    let client = Client::new(
+    let client = Client::new_direct(
         Endpoint {
             url: target_url,
             relay: ep.relay,
