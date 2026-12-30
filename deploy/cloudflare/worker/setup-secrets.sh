@@ -19,8 +19,8 @@ HOME_DIR="$1"
 WORKER_URL="${2%/}"
 shift 2
 
-if ! grep -Eq '^https://[^/@\?#[:space:]]+(/[^?#[:space:]]*)?$' <<< "$WORKER_URL"; then
-  echo "Invalid WORKER_URL: must be an HTTPS URL without embedded credentials, query, or fragment." >&2
+if ! grep -Eq '^https://[^/@\?#[:space:]\\]+(/[^?#[:space:]\\]*)?$' <<< "$WORKER_URL"; then
+  echo "Invalid WORKER_URL: must be an HTTPS URL without embedded credentials, backslashes, query, or fragment." >&2
   exit 1
 fi
 
@@ -77,8 +77,14 @@ unset STORE_HEX
 echo "3) Uploading HORON_ADMIN_FINGERPRINT secret via stdin..."
 printf '%s' "$ADMIN_FP" | wrangler secret put HORON_ADMIN_FINGERPRINT "$@"
 
-jq --arg url "$WORKER_URL" '{url: $url, relay: .relay}' "${HOME_DIR}/endpoint.json" > ./cf-endpoint.json
-chmod 600 ./cf-endpoint.json
+if [ -L ./cf-endpoint.json ]; then
+  echo "Refusing to overwrite symlink ./cf-endpoint.json." >&2
+  exit 1
+fi
+(
+  umask 077
+  jq --arg url "$WORKER_URL" '{url: $url, relay: .relay}' "${HOME_DIR}/endpoint.json" > ./cf-endpoint.json
+)
 
 echo "Done! Public endpoint written to ./cf-endpoint.json (contains public relay key only)."
 echo "Next steps:"
