@@ -14,9 +14,10 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE_CAPACITY: usize = 64;
+const PAGE_CACHE_KIB: i64 = -16_000;
 const REPLAY_RETENTION_SECS: i64 = 300;
 const MAX_QUERY_BYTES: usize = 256;
 
@@ -26,6 +27,12 @@ CREATE INDEX IF NOT EXISTS threads_stopped ON threads(root) WHERE stopped IS NOT
 CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open';
 CREATE INDEX IF NOT EXISTS audit_denied ON audit(outcome) WHERE outcome = 'denied';
 PRAGMA user_version = 1;
+";
+
+const INDEXES_V2: &str = "
+CREATE INDEX IF NOT EXISTS actor_rooms ON members(actor,room,role);
+CREATE INDEX IF NOT EXISTS filters_peer ON filters(peer,actor,mode);
+PRAGMA user_version = 2;
 ";
 
 pub fn now() -> i64 {
@@ -60,6 +67,7 @@ fn configure_connection(db: &Connection) -> Result<()> {
     db.pragma_update(None, "foreign_keys", true)?;
     db.pragma_update(None, "synchronous", "FULL")?;
     db.pragma_update(None, "temp_store", "MEMORY")?;
+    db.pragma_update(None, "cache_size", PAGE_CACHE_KIB)?;
     Ok(())
 }
 
@@ -70,8 +78,11 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version < SCHEMA_VERSION {
+    if version < 1 {
         tx.execute_batch(INDEXES_V1)?;
+    }
+    if version < 2 {
+        tx.execute_batch(INDEXES_V2)?;
     }
     tx.commit()?;
     Ok(())
@@ -89,6 +100,7 @@ impl std::error::Error for Deferred {}
 pub struct Store {
     db: Connection,
     key: Zeroizing<[u8; 32]>,
+    last_replay_prune: i64,
 }
 impl Store {
     /// Bootstrap once with a verified administrator fingerprint. Reopening never replaces it.
@@ -125,7 +137,11 @@ impl Store {
             "wrong store key"
         );
         ensure_indexes(&mut db)?;
-        Ok(Self { db, key })
+        Ok(Self {
+            db,
+            key,
+            last_replay_prune: i64::MIN,
+        })
     }
     pub fn backup(&self, to: &Path) -> Result<()> {
         ensure!(!to.exists(), "backup already exists");
@@ -163,13 +179,20 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let actor = req.actor.as_str();
-        let human: bool = tx
-            .prepare_cached("SELECT human FROM actors WHERE id=?1 AND fingerprint=?2")?
-            .query_row(params![actor, fingerprint], |r| r.get(0))
+        let (human, current_status, seen): (bool, String, i64) = tx
+            .prepare_cached(
+                "SELECT human, status, seen FROM actors WHERE id=?1 AND fingerprint=?2",
+            )?
+            .query_row(params![actor, fingerprint], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
             .optional()?
             .context("identity rejected")?;
-        tx.prepare_cached("DELETE FROM replay WHERE stamp < ?1")?
-            .execute([at - REPLAY_RETENTION_SECS])?;
+        let pruned_replay = at > self.last_replay_prune;
+        if pruned_replay {
+            tx.prepare_cached("DELETE FROM replay WHERE stamp < ?1")?
+                .execute([at - REPLAY_RETENTION_SECS])?;
+        }
         ensure!(
             tx.prepare_cached("INSERT OR IGNORE INTO replay VALUES(?1,?2)")?
                 .execute(params![req.nonce, req.time.max(at)])?
@@ -183,12 +206,14 @@ impl Store {
             rate < 240,
             Deferred("request rate exceeded, wait one minute")
         );
-        tx.prepare_cached(
-            "UPDATE actors SET seen=?1, status=CASE WHEN status='offline' THEN 'online' ELSE status END WHERE id=?2",
-        )?
-        .execute(params![at, actor])?;
+        if seen < at || current_status == "offline" {
+            tx.prepare_cached(
+                "UPDATE actors SET seen=?1, status=CASE WHEN status='offline' THEN 'online' ELSE status END WHERE id=?2",
+            )?
+            .execute(params![at, actor])?;
+        }
         let op_name = req.action.op_name();
-        tx.execute_batch("SAVEPOINT operation")?;
+        let read_only = req.action.is_read_only();
         let ctx = ContextTx {
             db: &tx,
             actor,
@@ -196,11 +221,17 @@ impl Store {
             at,
             key: &self.key,
         };
-        let result = ctx.dispatch(req.action);
-        if result.is_err() {
-            tx.execute_batch("ROLLBACK TO operation")?;
-        }
-        tx.execute_batch("RELEASE operation")?;
+        let result = if read_only {
+            ctx.dispatch(req.action)
+        } else {
+            tx.execute_batch("SAVEPOINT operation")?;
+            let out = ctx.dispatch(req.action);
+            if out.is_err() {
+                tx.execute_batch("ROLLBACK TO operation")?;
+            }
+            tx.execute_batch("RELEASE operation")?;
+            out
+        };
         let outcome = match &result {
             Ok(v) if v.get("error").is_some() => "escalated",
             Ok(_) => "ok",
@@ -209,6 +240,9 @@ impl Store {
         tx.prepare_cached("INSERT INTO audit(stamp,actor,action,outcome) VALUES(?1,?2,?3,?4)")?
             .execute(params![at, actor, op_name, outcome])?;
         tx.commit()?;
+        if pruned_replay {
+            self.last_replay_prune = at;
+        }
         result
     }
 }

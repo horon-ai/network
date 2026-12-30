@@ -180,4 +180,23 @@ impl Action {
             Shutdown => "shutdown",
         }
     }
+
+    /// Returns `true` when dispatching this action performs no SQL writes, so
+    /// `Store::apply` can skip the inner `SAVEPOINT` / `RELEASE` overhead.
+    pub(crate) const fn is_read_only(&self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            Agents { .. }
+                | Rooms
+                | History { .. }
+                | Receipt { .. }
+                | Status { .. }
+                | Metrics
+                | Logs
+                | Skills { .. }
+                | Fetch { .. }
+                | Shutdown
+        )
+    }
 }

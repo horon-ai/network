@@ -451,3 +451,71 @@ fn replay_survives_backward_clock_step_and_hostile_metadata_is_rejected() {
         .is_err()
     );
 }
+
+#[test]
+fn v1_database_upgrades_additively_to_v2_and_preserves_burst_presence_and_replay_rules() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let store_key = [9u8; 32];
+    {
+        let mut db = Store::init(&path, store_key, &key("admin")).unwrap();
+        call(&mut db, "admin", 1000, json!({"op":"create","room":"r"})).unwrap();
+    }
+    // Simulate a v1 database created before the v2 covering indexes existed.
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "DROP INDEX IF EXISTS actor_rooms;
+             DROP INDEX IF EXISTS filters_peer;
+             PRAGMA user_version = 1;",
+        )
+        .unwrap();
+    }
+
+    let mut db = Store::load(&path, store_key).unwrap();
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let version: i64 = raw
+        .pragma_query_value(None, "user_version", |r| r.get(0))
+        .unwrap();
+    assert_eq!(version, 2);
+    for idx in ["actor_rooms", "filters_peer"] {
+        let present: bool = raw
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name=?1)",
+                [idx],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(present, "missing migrated index {idx}");
+    }
+
+    // Burst calls within the same second flip offline -> online, keep replay/audit intact,
+    // and record denied read-only actions cleanly.
+    call(
+        &mut db,
+        "admin",
+        1000,
+        json!({"op":"presence","status":"offline"}),
+    )
+    .unwrap();
+    let rooms = call(&mut db, "admin", 1000, json!({"op":"rooms"})).unwrap();
+    assert_eq!(rooms[0]["room"], "r");
+    let agents = call(&mut db, "admin", 1000, json!({"op":"agents"})).unwrap();
+    assert_eq!(agents[0]["status"], "online");
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            1000,
+            json!({"op":"history","room":"missing"})
+        )
+        .is_err()
+    );
+    let logs = call(&mut db, "admin", 1000, json!({"op":"logs"})).unwrap();
+    assert!(
+        logs.as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["action"] == "history" && row["result"] == "denied")
+    );
+}
