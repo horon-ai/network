@@ -65,6 +65,21 @@ CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 
 CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';
 ";
 
+const MIGRATION_V4_REBUILD_REPLY_POLICIES: &str = "
+CREATE TABLE reply_policy_actors_backup(scope TEXT NOT NULL, room TEXT NOT NULL, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL, actor TEXT NOT NULL);
+INSERT INTO reply_policy_actors_backup(scope,room,target_seq,list_kind,actor) SELECT scope,room,target_seq,list_kind,actor FROM reply_policy_actors;
+CREATE TABLE reply_policies_v4_new(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 259200 CHECK(deadline_secs BETWEEN 10 AND 259200), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq));
+INSERT INTO reply_policies_v4_new(scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at) SELECT scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at FROM reply_policies;
+DROP TABLE reply_policy_actors;
+DROP TABLE reply_policies;
+ALTER TABLE reply_policies_v4_new RENAME TO reply_policies;
+CREATE INDEX IF NOT EXISTS reply_policies_room ON reply_policies(room,scope,target_seq);
+CREATE TABLE reply_policy_actors(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('responder','required')), actor TEXT NOT NULL REFERENCES actors, PRIMARY KEY(scope,room,target_seq,list_kind,actor), FOREIGN KEY(scope,room,target_seq) REFERENCES reply_policies(scope,room,target_seq) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS reply_policy_actors_actor ON reply_policy_actors(actor,room);
+INSERT INTO reply_policy_actors(scope,room,target_seq,list_kind,actor) SELECT scope,room,target_seq,list_kind,actor FROM reply_policy_actors_backup;
+DROP TABLE reply_policy_actors_backup;
+";
+
 const BACKFILL_PERMITS_REQUIRED_SQL: &str = "
 UPDATE permits SET required = 1
 WHERE kind = 'reply' AND (
@@ -115,6 +130,27 @@ fn backfill_permits_required(tx: &rusqlite::Transaction<'_>) -> Result<()> {
     if has_required_turns {
         tx.execute(BACKFILL_PERMITS_REQUIRED_SQL, [])?;
     }
+    Ok(())
+}
+
+fn reply_policies_needs_deadline_upgrade(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='reply_policies'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(sql.is_some_and(|ddl| !ddl.contains("259200")))
+}
+
+fn upgrade_reply_policies_deadline_check(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(MIGRATION_V4_REBUILD_REPLY_POLICIES)?;
+    let mut fk_stmt = tx.prepare("PRAGMA foreign_key_check")?;
+    ensure!(
+        !fk_stmt.exists([])?,
+        "foreign key violation detected after upgrading reply_policies"
+    );
     Ok(())
 }
 
@@ -183,7 +219,8 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
             [],
             |r| r.get(0),
         )?;
-        if has_required {
+        let needs_reply_policies_upgrade = reply_policies_needs_deadline_upgrade(db)?;
+        if has_required && !needs_reply_policies_upgrade {
             return Ok(());
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -194,6 +231,9 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
             "INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
         )? {
             backfill_permits_required(&tx)?;
+        }
+        if reply_policies_needs_deadline_upgrade(&tx)? {
+            upgrade_reply_policies_deadline_check(&tx)?;
         }
         tx.commit()?;
         return Ok(());
@@ -217,6 +257,9 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
     }
     if version < 4 {
         tx.execute_batch(MIGRATION_V4_TABLES)?;
+        if reply_policies_needs_deadline_upgrade(&tx)? {
+            upgrade_reply_policies_deadline_check(&tx)?;
+        }
         let has_attempt: bool = tx
             .prepare(
                 "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permits') WHERE name='attempt')",

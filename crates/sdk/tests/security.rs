@@ -2711,3 +2711,233 @@ async fn e2ee_send_retry_idempotency_and_policy_mismatch_enforcement() {
     admin.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn round14_r14b4_e2ee_idempotent_send_retries_across_epoch_rotation() {
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let alice_id = Identity::generate();
+    let alice_fp = alice_id.public().fingerprint();
+    let alice_bytes = serde_json::to_vec(&alice_id).unwrap();
+    let bob_id = Identity::generate();
+    let bob_fp = bob_id.public().fingerprint();
+    let bot0_id = Identity::generate();
+    let bot0_fp = bot0_id.public().fingerprint();
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    let alice = Client::new(endpoint.clone(), "alice".into(), alice_id).unwrap();
+    let bob = Client::new(endpoint.clone(), "bob".into(), bob_id).unwrap();
+    let bot0 = Client::new(endpoint.clone(), "bot0".into(), bot0_id).unwrap();
+
+    admin
+        .call(Action::Create {
+            room: "vault-rot".into(),
+            e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    for (id, fp, human, client) in [
+        ("alice", alice_fp, true, &alice),
+        ("bob", bob_fp, true, &bob),
+        ("bot0", bot0_fp, false, &bot0),
+    ] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: fp,
+                human,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "vault-rot".into(),
+                peer: id.into(),
+            })
+            .await
+            .unwrap();
+        client
+            .call(Action::Join {
+                room: "vault-rot".into(),
+            })
+            .await
+            .unwrap();
+    }
+    // Admin wraps epoch-1 keys for all joined members.
+    let synced_e1 = admin.sync_room_keys("vault-rot").await.unwrap();
+    assert_eq!(synced_e1["epoch"], 1);
+
+    let make_send = |id: &str,
+                     text: &str,
+                     require: Option<Vec<String>>,
+                     no_require: bool,
+                     deadline: Option<i64>| {
+        Action::Send {
+            room: "vault-rot".into(),
+            text: text.into(),
+            parent: None,
+            id: Some(id.into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require,
+            no_require,
+            deadline,
+            max_retries: None,
+        }
+    };
+
+    // Alice sends id="idem-rot-1" with required policy at epoch 1.
+    let first = alice
+        .call(make_send(
+            "idem-rot-1",
+            "epoch-1 secret task",
+            Some(vec!["bot0".into()]),
+            false,
+            Some(300),
+        ))
+        .await
+        .unwrap();
+    let seq = first["seq"].as_i64().unwrap();
+    assert_eq!(first["duplicate"], false);
+    assert_eq!(first["required"]["mode"], "explicit");
+    assert_eq!(first["required"]["actors"], serde_json::json!(["bot0"]));
+
+    // Admin removes bob and syncs keys, rotating room to epoch 2.
+    admin
+        .call(Action::Role {
+            room: "vault-rot".into(),
+            peer: "bob".into(),
+            role: "remove".into(),
+        })
+        .await
+        .unwrap();
+    let synced_e2 = admin.sync_room_keys("vault-rot").await.unwrap();
+    assert_eq!(synced_e2["epoch"], 2);
+
+    // Alice refreshes keys to epoch 2 (so her active send epoch is 2 while she retains epoch 1 key).
+    let alice_synced = alice.sync_room_keys("vault-rot").await.unwrap();
+    assert_eq!(alice_synced["epoch"], 2);
+
+    // 1. Retrying identical Send with id="idem-rot-1" transparently re-seals at epoch 1 and returns duplicate: true.
+    let retry_warm = alice
+        .call(make_send(
+            "idem-rot-1",
+            "epoch-1 secret task",
+            Some(vec!["bot0".into()]),
+            false,
+            Some(300),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retry_warm["duplicate"], true);
+    assert_eq!(retry_warm["seq"], seq);
+    assert_eq!(retry_warm["required"], first["required"]);
+
+    // 2. A fresh Client instance (cold E2EE cache, starts at epoch 2) also recovers idempotently.
+    let alice_fresh = Client::new(
+        endpoint,
+        "alice".into(),
+        serde_json::from_slice(&alice_bytes).unwrap(),
+    )
+    .unwrap();
+    let retry_cold = alice_fresh
+        .call(make_send(
+            "idem-rot-1",
+            "epoch-1 secret task",
+            Some(vec!["bot0".into()]),
+            false,
+            Some(300),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retry_cold["duplicate"], true);
+    assert_eq!(retry_cold["seq"], seq);
+    assert_eq!(retry_cold["required"], first["required"]);
+
+    // 3. Retrying id="idem-rot-1" with different text fails closed.
+    let diff_text = alice
+        .call(make_send(
+            "idem-rot-1",
+            "tampered secret task",
+            Some(vec!["bot0".into()]),
+            false,
+            Some(300),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        diff_text.is::<Rejected>()
+            && diff_text
+                .to_string()
+                .contains("message ID reused with different content"),
+        "expected content mismatch rejection, got: {diff_text:#}"
+    );
+
+    // 4. Retrying id="idem-rot-1" with same text but different policy fails closed.
+    for (label, req) in [
+        (
+            "different deadline",
+            make_send(
+                "idem-rot-1",
+                "epoch-1 secret task",
+                Some(vec!["bot0".into()]),
+                false,
+                Some(600),
+            ),
+        ),
+        (
+            "no_require override",
+            make_send("idem-rot-1", "epoch-1 secret task", None, true, None),
+        ),
+    ] {
+        let err = alice.call(req).await.unwrap_err();
+        assert!(
+            err.is::<Rejected>()
+                && err
+                    .to_string()
+                    .contains("message ID reused with different content"),
+            "{label}: expected policy mismatch rejection, got: {err:#}"
+        );
+    }
+
+    // 5. A new message from alice after rotation still commits under epoch 2 and decrypts cleanly.
+    let msg2 = alice
+        .call(make_send(
+            "new-e2-1",
+            "epoch-2 fresh message",
+            None,
+            false,
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(msg2["duplicate"], false);
+    let hist = admin
+        .call(Action::History {
+            room: "vault-rot".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist[0]["epoch"], 1);
+    assert_eq!(hist[0]["untrusted"]["text"], "epoch-1 secret task");
+    assert_eq!(hist[1]["epoch"], 2);
+    assert_eq!(hist[1]["untrusted"]["text"], "epoch-2 fresh message");
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}

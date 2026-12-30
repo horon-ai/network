@@ -390,6 +390,10 @@ pub struct UpgradeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_sha256: Option<String>,

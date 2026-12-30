@@ -50,7 +50,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         require_all: bool,
-        /// Required-reply deadline in seconds (10..=259200, default 259200 = 72h).
+        /// Default required-reply deadline in seconds for this room (10..=259200, default 259200 = 72h).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<i64>,
@@ -110,7 +110,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_require: bool,
-        /// Required-reply deadline in seconds (10..=259200, default 259200 = 72h).
+        /// Required-reply deadline in seconds (10..=259200; inherits thread/room policy or defaults to 259200 = 72h).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<i64>,
@@ -226,7 +226,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_require: bool,
-        /// Required-reply deadline in seconds (10..=259200, default 259200 = 72h).
+        /// Default required-reply deadline in seconds (10..=259200; preserves existing/inherited policy or defaults to 259200 = 72h).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<i64>,
@@ -278,7 +278,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<String>,
-        /// New required-reply deadline in seconds from now (10..=259200, default 259200 = 72h).
+        /// New required-reply deadline in seconds from now (10..=259200; omit to keep the current deadline, required when expired).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extend_deadline: Option<i64>,

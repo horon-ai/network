@@ -8571,3 +8571,364 @@ fn default_message_expiration_is_72_hours_with_reply_refresh_and_overrides() {
     .unwrap();
     assert_eq!(ext_ok["deadline"], 759_461);
 }
+
+#[test]
+fn round14_r14a1_pre_8e795d3_v4_reply_policies_upgrade_preserves_actors() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pre-8e795d3-v4.db");
+    let store_key = [47; 32];
+
+    let msg_seq = {
+        let mut db = Store::init(&path, store_key, &key("admin")).unwrap();
+        call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+        for id in ["bot0", "bot1"] {
+            call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+            )
+            .unwrap();
+            call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"invite","room":"r","peer":id}),
+            )
+            .unwrap();
+            call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+        }
+        // Populate room-scope reply_policies + reply_policy_actors (responder).
+        call(
+            &mut db,
+            "admin",
+            101,
+            json!({"op":"set_policy","room":"r","responders":["bot0","bot1"],"require_all":true,"deadline":300,"max_retries":2}),
+        )
+        .unwrap();
+        // Populate message-scope reply_policies + reply_policy_actors (both responder and required).
+        let sent = call(
+            &mut db,
+            "admin",
+            102,
+            json!({"op":"send","room":"r","text":"legacy v4 message","id":"legacy-1","responders":["bot0"],"require":["bot0"],"deadline":600}),
+        )
+        .unwrap();
+        sent["seq"].as_i64().unwrap()
+    };
+
+    // Simulate a pre-8e795d3 v4 DB: user_version = 4, permits.required present,
+    // reply_policies using old CHECK(deadline_secs BETWEEN 10 AND 3600),
+    // with populated reply_policies and reply_policy_actors rows.
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             CREATE TABLE reply_policies_old(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 300 CHECK(deadline_secs BETWEEN 10 AND 3600), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq));
+             INSERT INTO reply_policies_old(scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at)
+               SELECT scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at FROM reply_policies;
+             DROP TABLE reply_policies;
+             ALTER TABLE reply_policies_old RENAME TO reply_policies;
+             CREATE INDEX reply_policies_room ON reply_policies(room,scope,target_seq);
+             PRAGMA user_version = 4;
+             PRAGMA foreign_keys = ON;",
+        )
+        .unwrap();
+        let fk_violations: i64 = raw
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0);
+    }
+
+    // Reopen via Store::load: must losslessly upgrade reply_policies without losing reply_policy_actors.
+    let mut db = Store::load(&path, store_key).unwrap();
+
+    // Existing room and message policies + actor lists survive untouched.
+    let room_pol = call(&mut db, "admin", 200, json!({"op":"policy","room":"r"})).unwrap();
+    assert_eq!(room_pol["effective"]["mode"], "allowlist");
+    assert_eq!(room_pol["effective"]["responders"], json!(["bot0", "bot1"]));
+    assert_eq!(room_pol["effective"]["require_mode"], "all");
+    assert_eq!(room_pol["effective"]["deadline_secs"], 300);
+
+    let msg_pol = call(
+        &mut db,
+        "admin",
+        200,
+        json!({"op":"policy","room":"r","message":msg_seq}),
+    )
+    .unwrap();
+    assert_eq!(msg_pol["effective"]["mode"], "allowlist");
+    assert_eq!(msg_pol["effective"]["responders"], json!(["bot0"]));
+    assert_eq!(msg_pol["effective"]["require_mode"], "explicit");
+    assert_eq!(msg_pol["effective"]["required"], json!(["bot0"]));
+    assert_eq!(msg_pol["effective"]["deadline_secs"], 600);
+
+    // Zero foreign-key violations on disk after upgrade.
+    {
+        let raw = rusqlite::Connection::open(&path).unwrap();
+        let fk_violations: i64 = raw
+            .query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(fk_violations, 0, "foreign key violations after upgrade");
+    }
+
+    // Create with default 72h deadline (259200), SetPolicy with 7200 and 259200, and Send with 7200 + default 72h succeed.
+    call(
+        &mut db,
+        "admin",
+        201,
+        json!({"op":"create","room":"r72","require_all":true}),
+    )
+    .unwrap();
+    let r72_pol = call(&mut db, "admin", 201, json!({"op":"policy","room":"r72"})).unwrap();
+    assert_eq!(r72_pol["effective"]["deadline_secs"], 259_200);
+
+    let sp_7200 = call(
+        &mut db,
+        "admin",
+        202,
+        json!({"op":"set_policy","room":"r","deadline":7200}),
+    )
+    .unwrap();
+    assert_eq!(sp_7200["deadline_secs"], 7200);
+
+    let send_7200 = call(
+        &mut db,
+        "admin",
+        203,
+        json!({"op":"send","room":"r","text":"two-hour deadline","id":"up-7200","responders":["bot0"],"require":["bot0"],"deadline":7200}),
+    )
+    .unwrap();
+    assert_eq!(send_7200["required"]["deadline"], 203 + 7200);
+
+    call(
+        &mut db,
+        "admin",
+        204,
+        json!({"op":"set_policy","room":"r","deadline":259_200}),
+    )
+    .unwrap();
+    let send_default_72h = call(
+        &mut db,
+        "admin",
+        205,
+        json!({"op":"send","room":"r","text":"default 72h deadline","id":"up-72h","responders":["bot0"],"require":["bot0"]}),
+    )
+    .unwrap();
+    assert_eq!(send_default_72h["required"]["deadline"], 205 + 259_200);
+
+    // Reopening again is idempotent and preserves all rows.
+    drop(db);
+    let mut reopened = Store::load(&path, store_key).unwrap();
+    let room_pol2 = call(
+        &mut reopened,
+        "admin",
+        206,
+        json!({"op":"policy","room":"r"}),
+    )
+    .unwrap();
+    assert_eq!(
+        room_pol2["effective"]["responders"],
+        json!(["bot0", "bot1"])
+    );
+    assert_eq!(room_pol2["effective"]["deadline_secs"], 259_200);
+}
+
+#[test]
+fn round14_r14b4_e2ee_duplicate_send_across_epoch_rotation() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = horon_network_crypto::Identity::generate();
+    let alice = horon_network_crypto::Identity::generate();
+    let bob = horon_network_crypto::Identity::generate();
+    let bot0 = horon_network_crypto::Identity::generate();
+    let mut db = Store::init(
+        &dir.path().join("e2ee-dup-rot.db"),
+        [53; 32],
+        &admin.public().fingerprint(),
+    )
+    .unwrap();
+
+    let send_req = |store: &mut Store,
+                    who: &horon_network_crypto::Identity,
+                    id: &str,
+                    t: i64,
+                    action: Value| {
+        let r = Request {
+            actor: id.into(),
+            nonce: hex::encode(random_key()),
+            time: t,
+            action: serde_json::from_value(action).unwrap(),
+        };
+        store.apply_with_public(&who.public(), r, t)
+    };
+
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        100,
+        json!({"op":"create","room":"vault","e2ee":true}),
+    )
+    .unwrap();
+    for (id, ident, human) in [
+        ("alice", &alice, true),
+        ("bob", &bob, true),
+        ("bot0", &bot0, false),
+    ] {
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":ident.public().fingerprint(),"human":human,"capability":"chat"}),
+        )
+        .unwrap();
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            100,
+            json!({"op":"invite","room":"vault","peer":id}),
+        )
+        .unwrap();
+        send_req(&mut db, ident, id, 100, json!({"op":"join","room":"vault"})).unwrap();
+    }
+
+    let key_e1 = random_key();
+    let key_e2 = random_key();
+    let ct_e1 = horon_network_crypto::seal_e2ee_message(
+        &key_e1,
+        "vault",
+        1,
+        "alice",
+        "idem-1",
+        None,
+        br#"{"text":"secret v1"}"#,
+    )
+    .unwrap();
+    let ct_e1_diff = horon_network_crypto::seal_e2ee_message(
+        &key_e1,
+        "vault",
+        1,
+        "alice",
+        "idem-1",
+        None,
+        br#"{"text":"tampered v1"}"#,
+    )
+    .unwrap();
+    let ct_e2 = horon_network_crypto::seal_e2ee_message(
+        &key_e2,
+        "vault",
+        2,
+        "alice",
+        "idem-1",
+        None,
+        br#"{"text":"secret v1"}"#,
+    )
+    .unwrap();
+    let ct_new_e1 = horon_network_crypto::seal_e2ee_message(
+        &key_e1,
+        "vault",
+        1,
+        "alice",
+        "brand-new-1",
+        None,
+        br#"{"text":"stale epoch new msg"}"#,
+    )
+    .unwrap();
+
+    // Commit id="idem-1" at epoch 1 with required policy.
+    let first = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        101,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_e1,"epoch":1,"id":"idem-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap();
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["duplicate"], false);
+
+    // Rotate room epoch 1 -> 2 by removing bob.
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        102,
+        json!({"op":"role","room":"vault","peer":"bob","role":"remove"}),
+    )
+    .unwrap();
+
+    // 1. Retrying duplicate id="idem-1" at rotated epoch 2 returns committed-epoch hint.
+    let err_e2 = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        103,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_e2,"epoch":2,"id":"idem-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_e2.to_string(),
+        "message ID already committed at epoch 1"
+    );
+
+    // 2. Re-submitting with epoch=1 and exact ciphertext + policy returns duplicate: true with required summary.
+    let dup = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        104,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_e1,"epoch":1,"id":"idem-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap();
+    assert_eq!(dup["duplicate"], true);
+    assert_eq!(dup["seq"], 1);
+    assert_eq!(dup["required"], first["required"]);
+
+    // 3. Re-submitting with epoch=1 and different ciphertext fails closed.
+    let err_diff = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        105,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_e1_diff,"epoch":1,"id":"idem-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_diff.to_string(),
+        "message ID reused with different content"
+    );
+
+    // 4. Re-submitting with a different parent fails closed without returning an epoch hint.
+    let err_parent = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        106,
+        json!({"op":"send","room":"vault","text":"","parent":1,"ciphertext":ct_e2,"epoch":2,"id":"idem-1"}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_parent.to_string(),
+        "message ID reused with different content"
+    );
+
+    // 5. A brand-new client_id under stale epoch 1 is still rejected as outdated epoch.
+    let err_new_stale = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        107,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_new_e1,"epoch":1,"id":"brand-new-1"}),
+    )
+    .unwrap_err();
+    assert!(
+        err_new_stale.to_string().contains("E2EE key sync required"),
+        "expected outdated epoch rejection for new client_id, got: {err_new_stale}"
+    );
+}

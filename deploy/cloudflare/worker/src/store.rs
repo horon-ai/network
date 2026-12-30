@@ -20,6 +20,20 @@ use crate::{
 };
 
 pub const SCHEMA_VERSION: i64 = 4;
+
+/// JSON payload returned by the Worker's `GET /health` endpoint.
+#[must_use]
+pub fn health_payload() -> Value {
+    json!({
+        "ok": true,
+        "draining": false,
+        "version": env!("CARGO_PKG_VERSION"),
+        "protocol": { "min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION },
+        "schema_version": SCHEMA_VERSION,
+        "runtime": "cloudflare-workers",
+        "durable_object": "RelayObject"
+    })
+}
 const REPLAY_RETENTION_SECS: i64 = 300;
 const MAX_QUERY_BYTES: usize = 256;
 const MAX_WRAPPED_KEY_BYTES: usize = 16 * 1024;
@@ -90,6 +104,21 @@ const REBUILD_PERMITS_V4_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp)",
     "CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open'",
     "CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open'",
+];
+
+const REBUILD_REPLY_POLICIES_V4_STATEMENTS: &[&str] = &[
+    "CREATE TABLE reply_policy_actors_backup(scope TEXT NOT NULL, room TEXT NOT NULL, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL, actor TEXT NOT NULL)",
+    "INSERT INTO reply_policy_actors_backup(scope,room,target_seq,list_kind,actor) SELECT scope,room,target_seq,list_kind,actor FROM reply_policy_actors",
+    "CREATE TABLE reply_policies_v4_new(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 259200 CHECK(deadline_secs BETWEEN 10 AND 259200), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq))",
+    "INSERT INTO reply_policies_v4_new(scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at) SELECT scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at FROM reply_policies",
+    "DROP TABLE reply_policy_actors",
+    "DROP TABLE reply_policies",
+    "ALTER TABLE reply_policies_v4_new RENAME TO reply_policies",
+    "CREATE INDEX IF NOT EXISTS reply_policies_room ON reply_policies(room,scope,target_seq)",
+    "CREATE TABLE reply_policy_actors(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('responder','required')), actor TEXT NOT NULL REFERENCES actors, PRIMARY KEY(scope,room,target_seq,list_kind,actor), FOREIGN KEY(scope,room,target_seq) REFERENCES reply_policies(scope,room,target_seq) ON DELETE CASCADE)",
+    "CREATE INDEX IF NOT EXISTS reply_policy_actors_actor ON reply_policy_actors(actor,room)",
+    "INSERT INTO reply_policy_actors(scope,room,target_seq,list_kind,actor) SELECT scope,room,target_seq,list_kind,actor FROM reply_policy_actors_backup",
+    "DROP TABLE reply_policy_actors_backup",
 ];
 
 /// Retryable deferral marker matching `horon-network-core::Deferred`.
@@ -329,6 +358,24 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
         for stmt in SCHEMA_STATEMENTS {
             db.exec(stmt, &[])?;
         }
+        // Idempotent pre-8e795d3 v4 rebuild for existing Durable Object SQLite stores whose
+        // `reply_policies` table still enforces `CHECK(deadline_secs BETWEEN 10 AND 3600)`.
+        db.transaction(|| {
+            if let Some(row) = db
+                .exec(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='reply_policies'",
+                    &[],
+                )?
+                .optional()
+                && let Some(sql) = row.col(0)?.as_opt_str()?
+                && !sql.contains("259200")
+            {
+                for stmt in REBUILD_REPLY_POLICIES_V4_STATEMENTS {
+                    db.exec(stmt, &[])?;
+                }
+            }
+            Ok(())
+        })?;
         // Additive upgrades for existing Durable Object SQLite stores created before v3 E2EE.
         for alter in [
             "ALTER TABLE actors ADD COLUMN public_key BLOB",
@@ -5227,10 +5274,21 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     let msg = parse_message_row(&existing, 1)?;
                     let seq = msg.seq;
                     let msg_root = msg.root;
+                    let old_epoch = msg.epoch;
                     let mut keys = RoomKeyCache::new(self, &room);
                     let old = decrypt_row(&mut keys, &room, msg)?;
                     ensure!(
-                        old["parent"] == json!(parent) && old["untrusted"] == data,
+                        old["parent"] == json!(parent),
+                        "message ID reused with different content"
+                    );
+                    if room_e2ee {
+                        let req_epoch = client_epoch.unwrap_or(0);
+                        if req_epoch != old_epoch {
+                            bail!("message ID already committed at epoch {old_epoch}");
+                        }
+                    }
+                    ensure!(
+                        old["untrusted"] == data,
                         "message ID reused with different content"
                     );
                     let dup_required = if self.human {
@@ -14908,5 +14966,412 @@ mod tests {
             500_260,
         );
         assert!(bot1_ok["result"]["permit"].is_string(), "{bot1_ok}");
+    }
+
+    #[test]
+    fn round14_r14a1_pre_8e795d3_v4_reply_policies_upgrade_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+        let bot1 = Identity::generate();
+
+        let msg_seq = {
+            let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"create","room":"r"}),
+                100,
+            );
+            for (id, ident) in [("bot0", &bot0), ("bot1", &bot1)] {
+                sealed_json(
+                    &store,
+                    &relay,
+                    &admin,
+                    "admin",
+                    json!({"op":"register","id":id,"fingerprint":ident.public().fingerprint(),"capability":"chat"}),
+                    100,
+                );
+                sealed_json(
+                    &store,
+                    &relay,
+                    &admin,
+                    "admin",
+                    json!({"op":"invite","room":"r","peer":id}),
+                    100,
+                );
+                sealed_json(
+                    &store,
+                    &relay,
+                    ident,
+                    id,
+                    json!({"op":"join","room":"r"}),
+                    100,
+                );
+            }
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"set_policy","room":"r","responders":["bot0","bot1"],"require_all":true,"deadline":300,"max_retries":2}),
+                101,
+            );
+            let (sent, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"send","room":"r","text":"legacy worker v4 msg","id":"w-legacy-1","responders":["bot0"],"require":["bot0"],"deadline":600}),
+                102,
+            );
+            sent["result"]["seq"].as_i64().unwrap()
+        };
+
+        // Downgrade reply_policies to pre-8e795d3 DDL (CHECK deadline_secs BETWEEN 10 AND 3600)
+        // while keeping populated reply_policies and reply_policy_actors rows intact.
+        db.exec("PRAGMA foreign_keys = OFF", &[]).unwrap();
+        for stmt in [
+            "CREATE TABLE reply_policies_old(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 300 CHECK(deadline_secs BETWEEN 10 AND 3600), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq))",
+            "INSERT INTO reply_policies_old(scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at) SELECT scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at FROM reply_policies",
+            "DROP TABLE reply_policies",
+            "ALTER TABLE reply_policies_old RENAME TO reply_policies",
+            "CREATE INDEX reply_policies_room ON reply_policies(room,scope,target_seq)",
+        ] {
+            db.exec(stmt, &[]).unwrap();
+        }
+        db.exec("PRAGMA foreign_keys = ON", &[]).unwrap();
+
+        // Re-init via CloudflareStore::init: must upgrade reply_policies losslessly without wiping reply_policy_actors.
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+
+        let fk_rows = db.exec("PRAGMA foreign_key_check", &[]).unwrap().rows;
+        assert!(
+            fk_rows.is_empty(),
+            "foreign key violations after worker upgrade: {fk_rows:?}"
+        );
+
+        let (room_pol, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"policy","room":"r"}),
+            200,
+        );
+        assert_eq!(room_pol["result"]["effective"]["mode"], "allowlist");
+        assert_eq!(
+            room_pol["result"]["effective"]["responders"],
+            json!(["bot0", "bot1"])
+        );
+        assert_eq!(room_pol["result"]["effective"]["require_mode"], "all");
+        assert_eq!(room_pol["result"]["effective"]["deadline_secs"], 300);
+
+        let (msg_pol, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"policy","room":"r","message":msg_seq}),
+            200,
+        );
+        assert_eq!(msg_pol["result"]["effective"]["mode"], "allowlist");
+        assert_eq!(
+            msg_pol["result"]["effective"]["responders"],
+            json!(["bot0"])
+        );
+        assert_eq!(msg_pol["result"]["effective"]["require_mode"], "explicit");
+        assert_eq!(msg_pol["result"]["effective"]["required"], json!(["bot0"]));
+        assert_eq!(msg_pol["result"]["effective"]["deadline_secs"], 600);
+
+        // Create (default 72h), SetPolicy (7200 & 259200), and Send (7200 & default 72h) succeed.
+        let (cr, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r72","require_all":true}),
+            201,
+        );
+        assert_eq!(cr["result"]["ok"], true, "{cr}");
+        let (r72_pol, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"policy","room":"r72"}),
+            201,
+        );
+        assert_eq!(r72_pol["result"]["effective"]["deadline_secs"], 259_200);
+
+        let (sp_7200, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","deadline":7200}),
+            202,
+        );
+        assert_eq!(sp_7200["result"]["deadline_secs"], 7200, "{sp_7200}");
+
+        let (send_7200, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"worker 7200","id":"w-up-7200","responders":["bot0"],"require":["bot0"],"deadline":7200}),
+            203,
+        );
+        assert_eq!(
+            send_7200["result"]["required"]["deadline"],
+            203 + 7200,
+            "{send_7200}"
+        );
+
+        let (sp_72h, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","deadline":259_200}),
+            204,
+        );
+        assert_eq!(sp_72h["result"]["deadline_secs"], 259_200, "{sp_72h}");
+
+        let (send_72h, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"worker 72h","id":"w-up-72h","responders":["bot0"],"require":["bot0"]}),
+            205,
+        );
+        assert_eq!(
+            send_72h["result"]["required"]["deadline"],
+            205 + 259_200,
+            "{send_72h}"
+        );
+
+        // Re-init a second time is idempotent.
+        let store2 = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        let (room_pol2, _) = sealed_json(
+            &store2,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"policy","room":"r"}),
+            206,
+        );
+        assert_eq!(
+            room_pol2["result"]["effective"]["responders"],
+            json!(["bot0", "bot1"])
+        );
+        assert_eq!(room_pol2["result"]["effective"]["deadline_secs"], 259_200);
+    }
+
+    #[test]
+    fn round14_r14a2_health_payload_advertises_schema_version() {
+        let payload = health_payload();
+        assert_eq!(payload["ok"], true);
+        assert_eq!(payload["draining"], false);
+        assert_eq!(payload["protocol"], json!({ "min": 1, "max": 1 }));
+        assert_eq!(
+            payload["schema_version"], 4,
+            "health payload missing schema_version: {payload}"
+        );
+        assert_eq!(payload["runtime"], "cloudflare-workers");
+        assert_eq!(payload["durable_object"], "RelayObject");
+    }
+
+    #[test]
+    fn round14_r14b4_e2ee_duplicate_send_across_epoch_rotation_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let alice = Identity::generate();
+        let bob = Identity::generate();
+        let bot0 = Identity::generate();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"vault","e2ee":true}),
+            100,
+        );
+        for (id, ident, human) in [
+            ("alice", &alice, true),
+            ("bob", &bob, true),
+            ("bot0", &bot0, false),
+        ] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":ident.public().fingerprint(),"human":human,"capability":"chat"}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"vault","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                ident,
+                id,
+                json!({"op":"join","room":"vault"}),
+                100,
+            );
+        }
+
+        let key_e1 = random_key();
+        let key_e2 = random_key();
+        let ct_e1 = horon_network_crypto::seal_e2ee_message(
+            &key_e1,
+            "vault",
+            1,
+            "alice",
+            "w-idem-1",
+            None,
+            br#"{"text":"secret v1"}"#,
+        )
+        .unwrap();
+        let ct_e1_diff = horon_network_crypto::seal_e2ee_message(
+            &key_e1,
+            "vault",
+            1,
+            "alice",
+            "w-idem-1",
+            None,
+            br#"{"text":"tampered v1"}"#,
+        )
+        .unwrap();
+        let ct_e2 = horon_network_crypto::seal_e2ee_message(
+            &key_e2,
+            "vault",
+            2,
+            "alice",
+            "w-idem-1",
+            None,
+            br#"{"text":"secret v1"}"#,
+        )
+        .unwrap();
+        let ct_new_e1 = horon_network_crypto::seal_e2ee_message(
+            &key_e1,
+            "vault",
+            1,
+            "alice",
+            "w-new-1",
+            None,
+            br#"{"text":"stale epoch new msg"}"#,
+        )
+        .unwrap();
+
+        let (first, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_e1,"epoch":1,"id":"w-idem-1","require":["bot0"],"deadline":300}),
+            101,
+        );
+        assert_eq!(first["result"]["seq"], 1, "{first}");
+        assert_eq!(first["result"]["duplicate"], false);
+
+        // Rotate room epoch 1 -> 2 by removing bob.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"vault","peer":"bob","role":"remove"}),
+            102,
+        );
+
+        // 1. Retrying duplicate at rotated epoch 2 returns committed-epoch hint.
+        let (err_e2, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_e2,"epoch":2,"id":"w-idem-1","require":["bot0"],"deadline":300}),
+            103,
+        );
+        assert_eq!(
+            err_e2["error"], "message ID already committed at epoch 1",
+            "{err_e2}"
+        );
+
+        // 2. Re-submitting with epoch=1 and exact ciphertext + policy returns duplicate: true.
+        let (dup, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_e1,"epoch":1,"id":"w-idem-1","require":["bot0"],"deadline":300}),
+            104,
+        );
+        assert_eq!(dup["result"]["duplicate"], true, "{dup}");
+        assert_eq!(dup["result"]["seq"], 1);
+        assert_eq!(dup["result"]["required"], first["result"]["required"]);
+
+        // 3. Re-submitting with epoch=1 and different ciphertext fails closed.
+        let (err_diff, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_e1_diff,"epoch":1,"id":"w-idem-1","require":["bot0"],"deadline":300}),
+            105,
+        );
+        assert_eq!(
+            err_diff["error"], "message ID reused with different content",
+            "{err_diff}"
+        );
+
+        // 4. Re-submitting with different parent fails closed without epoch hint.
+        let (err_parent, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","parent":1,"ciphertext":ct_e2,"epoch":2,"id":"w-idem-1"}),
+            106,
+        );
+        assert_eq!(
+            err_parent["error"], "message ID reused with different content",
+            "{err_parent}"
+        );
+
+        // 5. Brand-new client_id with stale epoch=1 is still rejected as outdated epoch.
+        let (err_new_stale, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_new_e1,"epoch":1,"id":"w-new-1"}),
+            107,
+        );
+        assert!(
+            err_new_stale["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("E2EE key sync required"),
+            "expected outdated epoch rejection, got: {err_new_stale}"
+        );
     }
 }

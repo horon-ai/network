@@ -272,10 +272,21 @@ impl ContextTx<'_> {
                     ensure!(original == room, "message ID already used");
                     let seq = row.seq;
                     let msg_root = row.root;
+                    let old_epoch = row.epoch;
                     let mut keys = RoomKeyCache::new(self, &room);
                     let old = decrypt_row(&mut keys, &room, row)?;
                     ensure!(
-                        old["parent"] == json!(parent) && old["untrusted"] == data,
+                        old["parent"] == json!(parent),
+                        "message ID reused with different content"
+                    );
+                    if room_e2ee {
+                        let req_epoch = client_epoch.unwrap_or(0);
+                        if req_epoch != old_epoch {
+                            bail!("message ID already committed at epoch {old_epoch}");
+                        }
+                    }
+                    ensure!(
+                        old["untrusted"] == data,
                         "message ID reused with different content"
                     );
                     let dup_required = if self.human {

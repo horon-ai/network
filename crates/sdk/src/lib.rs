@@ -108,6 +108,21 @@ fn is_idempotent_for_retry(action: &Action) -> bool {
     )
 }
 
+/// Parses the relay's E2EE cross-epoch duplicate hint:
+/// `"message ID already committed at epoch <N>"` (`N > 0`).
+fn parse_committed_epoch_hint(msg: &str) -> Option<i64> {
+    let trimmed = msg.trim();
+    let unwrapped = trimmed
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(trimmed);
+    let epoch = unwrapped
+        .strip_prefix("message ID already committed at epoch ")?
+        .parse::<i64>()
+        .ok()?;
+    (epoch > 0).then_some(epoch)
+}
+
 fn validate_plaintext_fields(
     text: &str,
     link: Option<&str>,
@@ -721,6 +736,61 @@ impl Client {
                         {
                             retried = true;
                             continue;
+                        }
+                        Err(err)
+                            if let Some(old_epoch) = err
+                                .downcast_ref::<Rejected>()
+                                .and_then(|r| parse_committed_epoch_hint(&r.0))
+                                && old_epoch < send_epoch =>
+                        {
+                            let mut old_key = {
+                                let cache = self.e2ee.lock().await;
+                                cache
+                                    .keys
+                                    .get(&room)
+                                    .and_then(|epochs| epochs.get(&old_epoch))
+                                    .map(|k| Zeroizing::new(**k))
+                            };
+                            if old_key.is_none() {
+                                self.sync_room_keys(&room).await?;
+                                let cache = self.e2ee.lock().await;
+                                old_key = cache
+                                    .keys
+                                    .get(&room)
+                                    .and_then(|epochs| epochs.get(&old_epoch))
+                                    .map(|k| Zeroizing::new(**k));
+                            }
+                            let Some(hist_key) = old_key else {
+                                return Err(err);
+                            };
+                            let hist_ct = seal_e2ee_message(
+                                &hist_key,
+                                &room,
+                                old_epoch,
+                                &self.actor,
+                                &client_id,
+                                parent,
+                                &plain,
+                            )?;
+                            return self
+                                .raw_call(Action::Send {
+                                    room,
+                                    text: String::new(),
+                                    parent,
+                                    id: Some(client_id),
+                                    permit,
+                                    link: None,
+                                    attachment: None,
+                                    ciphertext: Some(hist_ct),
+                                    epoch: Some(old_epoch),
+                                    responders,
+                                    require_all,
+                                    require,
+                                    no_require,
+                                    deadline,
+                                    max_retries,
+                                })
+                                .await;
                         }
                         Err(err) => return Err(err),
                     }

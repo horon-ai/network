@@ -338,6 +338,13 @@ impl Home {
             )?;
         }
         let installed = horon_network_setup::install(&self.0, &std::env::current_exe()?, &ep.url)?;
+        if let Some(sha) = installed["sha256"].as_str() {
+            let mut state = horon_network_setup::UpgradeState::load(&self.0)?;
+            state.current_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+            state.current_sha256 = Some(sha.to_owned());
+            state.current_schema_version = u32::try_from(horon_network_core::SCHEMA_VERSION).ok();
+            state.save(&self.0)?;
+        }
         write(&path, &ep, true)?;
         drop(store);
         if !no_start {
