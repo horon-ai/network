@@ -672,10 +672,16 @@ impl ContextTx<'_> {
                      END \
                  WHERE status = 'claimed' \
                    AND (?1 IS NULL OR actor = ?1) \
-                   AND (?2 IS NULL OR target_seq IN (SELECT target_seq FROM required_tasks WHERE room = ?2)) \
+                   AND target_seq IN (\
+                       SELECT tk.target_seq FROM required_tasks tk \
+                       JOIN threads th ON th.root = tk.root \
+                       WHERE (?2 IS NULL OR tk.room = ?2) \
+                         AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                         AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3)\
+                   ) \
                    AND NOT EXISTS(SELECT 1 FROM permits p WHERE p.id = required_turns.last_permit AND p.status = 'open')",
             )?
-            .execute(params![actor, room])?;
+            .execute(params![actor, room, self.at])?;
         Ok(())
     }
 
@@ -775,10 +781,12 @@ impl ContextTx<'_> {
                 "SELECT coalesce(sum(max(0, tk.max_retries - rt.attempts)), 0) \
                  FROM required_turns rt \
                  JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                 JOIN threads th ON th.root = tk.root \
                  WHERE tk.root=?1 AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                   AND th.stopped IS NULL AND tk.deadline > ?2 AND NOT (th.auto = 1 AND th.expires <= ?2) \
                    AND rt.status IN ('pending','claimed')",
             )?
-            .query_row([root], |r| r.get(0))?)
+            .query_row(params![root, self.at], |r| r.get(0))?)
     }
 
     fn inherited_room_required_actors(
@@ -859,9 +867,15 @@ impl ContextTx<'_> {
                     self.db
                         .prepare_cached(
                             "UPDATE required_turns SET status='failed', last_error='excluded by reply policy' \
-                             WHERE target_seq=?1 AND actor=?2 AND last_permit=?3 AND status='claimed'",
+                             WHERE target_seq=?1 AND actor=?2 AND last_permit=?3 AND status='claimed' \
+                               AND target_seq IN (\
+                                   SELECT tk.target_seq FROM required_tasks tk \
+                                   JOIN threads th ON th.root = tk.root \
+                                   WHERE tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                                     AND tk.deadline > ?4 AND NOT (th.auto = 1 AND th.expires <= ?4)\
+                               )",
                         )?
-                        .execute(params![parent, actor, permit_id])?;
+                        .execute(params![parent, actor, permit_id, self.at])?;
                 }
             }
         }
@@ -873,12 +887,14 @@ impl ContextTx<'_> {
                 let mut q = self.db.prepare_cached(
                     "SELECT tk.target_seq, tk.root, rt.actor \
                      FROM required_tasks tk \
+                     JOIN threads th ON th.root = tk.root \
                      JOIN required_turns rt ON rt.target_seq=tk.target_seq \
                      WHERE tk.room=?1 AND tk.target_seq=?2 \
-                       AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                       AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                       AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3) \
                        AND rt.status IN ('pending','claimed')",
                 )?;
-                q.query_map(params![room, target_seq], |r| {
+                q.query_map(params![room, target_seq, self.at], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -887,12 +903,14 @@ impl ContextTx<'_> {
                 let mut q = self.db.prepare_cached(
                     "SELECT tk.target_seq, tk.root, rt.actor \
                      FROM required_tasks tk \
+                     JOIN threads th ON th.root = tk.root \
                      JOIN required_turns rt ON rt.target_seq=tk.target_seq \
                      WHERE tk.room=?1 AND tk.root=?2 \
-                       AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                       AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                       AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3) \
                        AND rt.status IN ('pending','claimed')",
                 )?;
-                q.query_map(params![room, target_seq], |r| {
+                q.query_map(params![room, target_seq, self.at], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
@@ -901,13 +919,17 @@ impl ContextTx<'_> {
                 let mut q = self.db.prepare_cached(
                     "SELECT tk.target_seq, tk.root, rt.actor \
                      FROM required_tasks tk \
+                     JOIN threads th ON th.root = tk.root \
                      JOIN required_turns rt ON rt.target_seq=tk.target_seq \
                      WHERE tk.room=?1 \
-                       AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                       AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                       AND tk.deadline > ?2 AND NOT (th.auto = 1 AND th.expires <= ?2) \
                        AND rt.status IN ('pending','claimed')",
                 )?;
-                q.query_map([room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                q.query_map(params![room, self.at], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
         for (task_seq, task_root, actor) in open_turns {
@@ -2556,13 +2578,18 @@ impl ContextTx<'_> {
                 turn.status.as_str()
             };
 
-            let last_error = if lease_expired && turn.last_error.is_none() {
-                Some("permit lease expired".to_owned())
-            } else if permit_closed && turn.last_error.is_none() {
-                Some("permit revoked".to_owned())
-            } else {
-                turn.last_error
-            };
+            let last_error =
+                if !past_deadline && stopped_reason.is_none() && turn.last_error.is_none() {
+                    if lease_expired {
+                        Some("permit lease expired".to_owned())
+                    } else if permit_closed {
+                        Some("permit revoked".to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    turn.last_error
+                };
 
             match effective_status {
                 "answered" => answered.push(turn.actor.clone()),
@@ -2793,7 +2820,7 @@ impl ContextTx<'_> {
         let mut selected: Vec<(String, i64)> = Vec::new();
         if let Some(ref target_actor) = actor {
             let Some((a, status, attempts, has_open)) =
-                turns.into_iter().find(|(a, _, _, _)| a == target_actor)
+                turns.iter().find(|(a, _, _, _)| a == target_actor)
             else {
                 bail!("actor '{target_actor}' is not required on message {seq}");
             };
@@ -2802,37 +2829,37 @@ impl ContextTx<'_> {
                 "required reply for '{a}' is already answered"
             );
             ensure!(
-                self.validate_agent_actor(room, &a, true, "required actor")
+                self.validate_agent_actor(room, a, true, "required actor")
                     .is_ok()
-                    && eff.allows(&a),
+                    && eff.allows(a),
                 "actor '{a}' is not eligible to reply"
             );
-            ensure!(!has_open, "actor '{a}' already has an active claim");
-            if attempts >= max_retries {
+            ensure!(!*has_open, "actor '{a}' already has an active claim");
+            if *attempts >= max_retries {
                 ensure!(
                     max_retries < MAX_TOTAL_RETRY_ATTEMPTS,
                     "maximum retry ceiling ({MAX_TOTAL_RETRY_ATTEMPTS}) reached"
                 );
             }
-            selected.push((a, attempts));
+            selected.push((a.clone(), *attempts));
         } else {
             let mut hit_ceiling = false;
-            for (a, status, attempts, has_open) in turns {
-                if status == "answered" || has_open {
+            for (a, status, attempts, has_open) in &turns {
+                if status == "answered" || *has_open {
                     continue;
                 }
                 if self
-                    .validate_agent_actor(room, &a, true, "required actor")
+                    .validate_agent_actor(room, a, true, "required actor")
                     .is_err()
-                    || !eff.allows(&a)
+                    || !eff.allows(a)
                 {
                     continue;
                 }
-                if attempts >= MAX_TOTAL_RETRY_ATTEMPTS {
+                if *attempts >= MAX_TOTAL_RETRY_ATTEMPTS {
                     hit_ceiling = true;
                     continue;
                 }
-                selected.push((a, attempts));
+                selected.push((a.clone(), *attempts));
             }
             if selected.is_empty() {
                 if hit_ceiling {
@@ -2895,6 +2922,33 @@ impl ContextTx<'_> {
                 )?
                 .execute(params![seq, a])?;
             reset_actors.push(a);
+        }
+
+        if extend_deadline.is_some() {
+            for (a, status, _, _) in &turns {
+                if status == "answered" || status == "failed" || reset_actors.contains(a) {
+                    continue;
+                }
+                if self
+                    .validate_agent_actor(room, a, true, "required actor")
+                    .is_err()
+                {
+                    self.db
+                        .prepare_cached(
+                            "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                             WHERE target_seq=?1 AND actor=?2 AND status IN ('pending','claimed')",
+                        )?
+                        .execute(params![seq, a])?;
+                } else if !eff.allows(a) {
+                    self.db
+                        .prepare_cached(
+                            "UPDATE required_turns SET status='failed', last_error='excluded by reply policy' \
+                             WHERE target_seq=?1 AND actor=?2 AND status IN ('pending','claimed')",
+                        )?
+                        .execute(params![seq, a])?;
+                }
+            }
+            self.reconcile_revoked_required_turns(None, Some(room))?;
         }
 
         if !thread_auto {

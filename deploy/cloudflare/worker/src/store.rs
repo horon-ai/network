@@ -1714,11 +1714,18 @@ impl<D: SqlDb> ContextOp<'_, D> {
                  END \
              WHERE status = 'claimed' \
                AND (?1 IS NULL OR actor = ?1) \
-               AND (?2 IS NULL OR target_seq IN (SELECT target_seq FROM required_tasks WHERE room = ?2)) \
+               AND target_seq IN (\
+                   SELECT tk.target_seq FROM required_tasks tk \
+                   JOIN threads th ON th.root = tk.root \
+                   WHERE (?2 IS NULL OR tk.room = ?2) \
+                     AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                     AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3)\
+               ) \
                AND NOT EXISTS(SELECT 1 FROM permits p WHERE p.id = required_turns.last_permit AND p.status = 'open')",
             &[
                 actor.map_or(SqlVal::Null, SqlVal::from),
                 room.map_or(SqlVal::Null, SqlVal::from),
+                SqlVal::from(self.at),
             ],
         )?;
         Ok(())
@@ -1831,9 +1838,11 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 "SELECT coalesce(sum(max(0, tk.max_retries - rt.attempts)), 0) \
                  FROM required_turns rt \
                  JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                 JOIN threads th ON th.root = tk.root \
                  WHERE tk.root=?1 AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                   AND th.stopped IS NULL AND tk.deadline > ?2 AND NOT (th.auto = 1 AND th.expires <= ?2) \
                    AND rt.status IN ('pending','claimed')",
-                &[SqlVal::from(root)],
+                &[SqlVal::from(root), SqlVal::from(self.at)],
             )?
             .single()?
             .col(0)?
@@ -1922,11 +1931,18 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     revoked += 1;
                     self.db.exec(
                         "UPDATE required_turns SET status='failed', last_error='excluded by reply policy' \
-                         WHERE target_seq=?1 AND actor=?2 AND last_permit=?3 AND status='claimed'",
+                         WHERE target_seq=?1 AND actor=?2 AND last_permit=?3 AND status='claimed' \
+                           AND target_seq IN (\
+                               SELECT tk.target_seq FROM required_tasks tk \
+                               JOIN threads th ON th.root = tk.root \
+                               WHERE tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                                 AND tk.deadline > ?4 AND NOT (th.auto = 1 AND th.expires <= ?4)\
+                           )",
                         &[
                             SqlVal::from(parent),
                             SqlVal::from(actor.as_str()),
                             SqlVal::from(permit_id.as_str()),
+                            SqlVal::from(self.at),
                         ],
                     )?;
                 }
@@ -1941,11 +1957,17 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .exec(
                         "SELECT tk.target_seq, tk.root, rt.actor \
                          FROM required_tasks tk \
+                         JOIN threads th ON th.root = tk.root \
                          JOIN required_turns rt ON rt.target_seq=tk.target_seq \
                          WHERE tk.room=?1 AND tk.target_seq=?2 \
-                           AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                           AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                           AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3) \
                            AND rt.status IN ('pending','claimed')",
-                        &[SqlVal::from(room), SqlVal::from(target_seq)],
+                        &[
+                            SqlVal::from(room),
+                            SqlVal::from(target_seq),
+                            SqlVal::from(self.at),
+                        ],
                     )?
                     .rows
             }
@@ -1954,11 +1976,17 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .exec(
                         "SELECT tk.target_seq, tk.root, rt.actor \
                          FROM required_tasks tk \
+                         JOIN threads th ON th.root = tk.root \
                          JOIN required_turns rt ON rt.target_seq=tk.target_seq \
                          WHERE tk.room=?1 AND tk.root=?2 \
-                           AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                           AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                           AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3) \
                            AND rt.status IN ('pending','claimed')",
-                        &[SqlVal::from(room), SqlVal::from(target_seq)],
+                        &[
+                            SqlVal::from(room),
+                            SqlVal::from(target_seq),
+                            SqlVal::from(self.at),
+                        ],
                     )?
                     .rows
             }
@@ -1967,11 +1995,13 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .exec(
                         "SELECT tk.target_seq, tk.root, rt.actor \
                          FROM required_tasks tk \
+                         JOIN threads th ON th.root = tk.root \
                          JOIN required_turns rt ON rt.target_seq=tk.target_seq \
                          WHERE tk.room=?1 \
-                           AND tk.completed_at IS NULL AND tk.closed_reason IS NULL \
+                           AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                           AND tk.deadline > ?2 AND NOT (th.auto = 1 AND th.expires <= ?2) \
                            AND rt.status IN ('pending','claimed')",
-                        &[SqlVal::from(room)],
+                        &[SqlVal::from(room), SqlVal::from(self.at)],
                     )?
                     .rows
             }
@@ -3828,13 +3858,18 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 turn.status.as_str()
             };
 
-            let last_error = if lease_expired && turn.last_error.is_none() {
-                Some("permit lease expired".to_owned())
-            } else if permit_closed && turn.last_error.is_none() {
-                Some("permit revoked".to_owned())
-            } else {
-                turn.last_error
-            };
+            let last_error =
+                if !past_deadline && stopped_reason.is_none() && turn.last_error.is_none() {
+                    if lease_expired {
+                        Some("permit lease expired".to_owned())
+                    } else if permit_closed {
+                        Some("permit revoked".to_owned())
+                    } else {
+                        None
+                    }
+                } else {
+                    turn.last_error
+                };
 
             match effective_status {
                 "answered" => answered.push(turn.actor.clone()),
@@ -4088,7 +4123,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
         let mut selected: Vec<(String, i64)> = Vec::new();
         if let Some(ref target_actor) = actor {
             let Some((a, status, attempts, has_open)) =
-                turns.into_iter().find(|(a, _, _, _)| a == target_actor)
+                turns.iter().find(|(a, _, _, _)| a == target_actor)
             else {
                 bail!("actor '{target_actor}' is not required on message {seq}");
             };
@@ -4097,37 +4132,37 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 "required reply for '{a}' is already answered"
             );
             ensure!(
-                self.validate_agent_actor(room, &a, true, "required actor")
+                self.validate_agent_actor(room, a, true, "required actor")
                     .is_ok()
-                    && eff.allows(&a),
+                    && eff.allows(a),
                 "actor '{a}' is not eligible to reply"
             );
-            ensure!(!has_open, "actor '{a}' already has an active claim");
-            if attempts >= max_retries {
+            ensure!(!*has_open, "actor '{a}' already has an active claim");
+            if *attempts >= max_retries {
                 ensure!(
                     max_retries < MAX_TOTAL_RETRY_ATTEMPTS,
                     "maximum retry ceiling ({MAX_TOTAL_RETRY_ATTEMPTS}) reached"
                 );
             }
-            selected.push((a, attempts));
+            selected.push((a.clone(), *attempts));
         } else {
             let mut hit_ceiling = false;
-            for (a, status, attempts, has_open) in turns {
-                if status == "answered" || has_open {
+            for (a, status, attempts, has_open) in &turns {
+                if status == "answered" || *has_open {
                     continue;
                 }
                 if self
-                    .validate_agent_actor(room, &a, true, "required actor")
+                    .validate_agent_actor(room, a, true, "required actor")
                     .is_err()
-                    || !eff.allows(&a)
+                    || !eff.allows(a)
                 {
                     continue;
                 }
-                if attempts >= MAX_TOTAL_RETRY_ATTEMPTS {
+                if *attempts >= MAX_TOTAL_RETRY_ATTEMPTS {
                     hit_ceiling = true;
                     continue;
                 }
-                selected.push((a, attempts));
+                selected.push((a.clone(), *attempts));
             }
             if selected.is_empty() {
                 if hit_ceiling {
@@ -4193,6 +4228,31 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 &[SqlVal::from(seq), SqlVal::from(a.as_str())],
             )?;
             reset_actors.push(a);
+        }
+
+        if extend_deadline.is_some() {
+            for (a, status, _, _) in &turns {
+                if status == "answered" || status == "failed" || reset_actors.contains(a) {
+                    continue;
+                }
+                if self
+                    .validate_agent_actor(room, a, true, "required actor")
+                    .is_err()
+                {
+                    self.db.exec(
+                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                         WHERE target_seq=?1 AND actor=?2 AND status IN ('pending','claimed')",
+                        &[SqlVal::from(seq), SqlVal::from(a.as_str())],
+                    )?;
+                } else if !eff.allows(a) {
+                    self.db.exec(
+                        "UPDATE required_turns SET status='failed', last_error='excluded by reply policy' \
+                         WHERE target_seq=?1 AND actor=?2 AND status IN ('pending','claimed')",
+                        &[SqlVal::from(seq), SqlVal::from(a.as_str())],
+                    )?;
+                }
+            }
+            self.reconcile_revoked_required_turns(None, Some(room))?;
         }
 
         if !thread_auto {
@@ -4408,8 +4468,15 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 )?;
                 self.normalize_empty_reply_policies(None)?;
                 self.db.exec(
-                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE completed_at IS NULL AND closed_reason IS NULL)",
-                    &[SqlVal::from(id.as_str())],
+                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                     WHERE actor=?1 AND status IN ('pending','claimed') \
+                       AND target_seq IN (\
+                         SELECT tk.target_seq FROM required_tasks tk \
+                         JOIN threads th ON th.root = tk.root \
+                         WHERE tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                           AND tk.deadline > ?2 AND NOT (th.auto = 1 AND th.expires <= ?2)\
+                       )",
+                    &[SqlVal::from(id.as_str()), SqlVal::from(self.at)],
                 )?;
                 Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}))
             }
@@ -4649,8 +4716,19 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     )?;
                     self.normalize_empty_reply_policies(Some(&room))?;
                     self.db.exec(
-                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2 AND completed_at IS NULL AND closed_reason IS NULL)",
-                        &[SqlVal::from(peer.as_str()), SqlVal::from(room.as_str())],
+                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                         WHERE actor=?1 AND status IN ('pending','claimed') \
+                           AND target_seq IN (\
+                             SELECT tk.target_seq FROM required_tasks tk \
+                             JOIN threads th ON th.root = tk.root \
+                             WHERE tk.room=?2 AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                               AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3)\
+                           )",
+                        &[
+                            SqlVal::from(peer.as_str()),
+                            SqlVal::from(room.as_str()),
+                            SqlVal::from(self.at),
+                        ],
                     )?;
                 } else {
                     self.reconcile_revoked_required_turns(Some(&peer), Some(&room))?;
@@ -10793,6 +10871,635 @@ mod tests {
         assert_eq!(
             open_after_stop["result"]["closed_reason"], "human stop",
             "{open_after_stop}"
+        );
+    }
+
+    #[test]
+    fn round7_bug_r7_1_expired_required_tasks_preserve_historical_status_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+        let bot1 = Identity::generate();
+        let bot2 = Identity::generate();
+
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1), ("bot2", &bot2)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                100,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            100,
+        );
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1), ("bot2", &bot2)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"r","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                id,
+                json!({"op":"join","room":"r"}),
+                100,
+            );
+        }
+
+        // Task 1: auto=1 approved thread where th.expires (121) < tk.deadline (401).
+        let (m_auto, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"auto expired task","id":"r7-1-w-auto","require":["bot0","bot1"],"deadline":300,"max_retries":2}),
+            101,
+        );
+        let seq_auto = m_auto["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"approve","room":"r","root":seq_auto,"turns":4,"depth":2,"ttl":20,"tokens":16384,"micros":40000}),
+            101,
+        );
+        let (p_auto_b0, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq_auto,"kind":"reply"}),
+            102,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"send","room":"r","parent":seq_auto,"text":"bot0 auto answer","permit":p_auto_b0["result"]["permit"],"id":"r7-1-w-auto-a0"}),
+            102,
+        );
+
+        // Task 2: auto=0 required task where bot2 claims (max_retries=1) and never replies, bot1 stays pending.
+        let (m_manual, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"manual expired task","id":"r7-1-w-manual","require":["bot1","bot2"],"deadline":20,"max_retries":1}),
+            103,
+        );
+        let seq_manual = m_manual["result"]["seq"].as_i64().unwrap();
+        let (p_bot2_res, _) = sealed_json(
+            &store,
+            &relay,
+            &bot2,
+            "bot2",
+            json!({"op":"claim","room":"r","parent":seq_manual,"kind":"reply"}),
+            104,
+        );
+        let p_bot2 = p_bot2_res["result"]["permit"].as_str().unwrap().to_owned();
+
+        let assert_preserved = |t: i64, label: &str| {
+            let (st_auto, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"required_status","room":"r","message":seq_auto}),
+                t,
+            );
+            assert_eq!(
+                st_auto["result"]["status"], "expired",
+                "{label} auto: {st_auto}"
+            );
+            assert_eq!(
+                st_auto["result"]["answered"],
+                json!(["bot0"]),
+                "{label} auto: {st_auto}"
+            );
+            assert_eq!(
+                st_auto["result"]["expired"],
+                json!(["bot1"]),
+                "{label} auto: {st_auto}"
+            );
+            assert_eq!(
+                st_auto["result"]["failed"],
+                json!([]),
+                "{label} auto: {st_auto}"
+            );
+            let auto_b1 = st_auto["result"]["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|turn| turn["actor"] == "bot1")
+                .unwrap();
+            assert_eq!(auto_b1["status"], "expired", "{label} auto b1: {auto_b1}");
+            assert!(
+                auto_b1["last_error"].is_null(),
+                "{label} auto b1: {auto_b1}"
+            );
+
+            let (st_manual, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"required_status","room":"r","message":seq_manual}),
+                t,
+            );
+            assert_eq!(
+                st_manual["result"]["status"], "expired",
+                "{label} manual: {st_manual}"
+            );
+            assert_eq!(
+                st_manual["result"]["expired"],
+                json!(["bot1", "bot2"]),
+                "{label} manual: {st_manual}"
+            );
+            assert_eq!(
+                st_manual["result"]["failed"],
+                json!([]),
+                "{label} manual: {st_manual}"
+            );
+            for who in ["bot1", "bot2"] {
+                let turn = st_manual["result"]["turns"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .find(|tr| tr["actor"] == who)
+                    .unwrap();
+                assert_eq!(turn["status"], "expired", "{label} manual {who}: {turn}");
+                assert!(turn["last_error"].is_null(), "{label} manual {who}: {turn}");
+            }
+        };
+
+        assert_preserved(150, "baseline after expiry");
+
+        // 1. SetPolicy excluding bot1 across message, thread, and room scopes.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","message":seq_auto,"responders":["bot0"]}),
+            151,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","thread":seq_auto,"responders":["bot0"]}),
+            151,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","responders":["bot0","bot2"]}),
+            151,
+        );
+        assert_preserved(151, "after set_policy");
+
+        // 2. Role(reader) on bot1.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"r","peer":"bot1","role":"reader"}),
+            152,
+        );
+        assert_preserved(152, "after role(reader)");
+
+        // 3. Role(remove) on bot1.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"r","peer":"bot1","role":"remove"}),
+            153,
+        );
+        assert_preserved(153, "after role(remove)");
+
+        // 4. Revoke on bot1.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"revoke","id":"bot1"}),
+            154,
+        );
+        assert_preserved(154, "after revoke");
+
+        // 5. Rekey on bot2 while p_bot2's lease (104 + 120 = 224) is still valid.
+        let bot2_new = Identity::generate();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"rekey","id":"bot2","fingerprint":bot2_new.public().fingerprint()}),
+            155,
+        );
+        let (use_revoked, _) = sealed_json(
+            &store,
+            &relay,
+            &bot2_new,
+            "bot2",
+            json!({"op":"finish","permit":p_bot2,"failed":false}),
+            155,
+        );
+        assert_eq!(
+            use_revoked["error"], "permit unavailable",
+            "rekey must still revoke open permit on expired task: {use_revoked}"
+        );
+        assert_preserved(155, "after rekey");
+    }
+
+    #[test]
+    fn round7_bug_r7_1_expired_auto0_reopen_reconciles_non_selected_turns_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+        let bot1 = Identity::generate();
+        let bot2 = Identity::generate();
+        let bot3 = Identity::generate();
+
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        for (id, bot) in [
+            ("bot0", &bot0),
+            ("bot1", &bot1),
+            ("bot2", &bot2),
+            ("bot3", &bot3),
+        ] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                100,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            100,
+        );
+        for (id, bot) in [
+            ("bot0", &bot0),
+            ("bot1", &bot1),
+            ("bot2", &bot2),
+            ("bot3", &bot3),
+        ] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"r","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                id,
+                json!({"op":"join","room":"r"}),
+                100,
+            );
+        }
+
+        let (m, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"reopen target","id":"r7-1-w-reopen","require":["bot0","bot1","bot2","bot3"],"deadline":20,"max_retries":1}),
+            101,
+        );
+        let seq = m["result"]["seq"].as_i64().unwrap();
+        let (p_bot2_res, _) = sealed_json(
+            &store,
+            &relay,
+            &bot2,
+            "bot2",
+            json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+            102,
+        );
+        let p_bot2 = p_bot2_res["result"]["permit"].as_str().unwrap().to_owned();
+        sealed_json(
+            &store,
+            &relay,
+            &bot3,
+            "bot3",
+            json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+            102,
+        );
+
+        // Mutate bot1 (removed/revoked), bot2 (excluded by policy), and bot3 (rekeyed) AFTER expiry (121).
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"r","peer":"bot1","role":"remove"}),
+            151,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"revoke","id":"bot1"}),
+            151,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","responders":["bot0","bot3"]}),
+            152,
+        );
+        let (use_excluded_permit, _) = sealed_json(
+            &store,
+            &relay,
+            &bot2,
+            "bot2",
+            json!({"op":"finish","permit":p_bot2,"failed":false}),
+            152,
+        );
+        assert_eq!(
+            use_excluded_permit["error"], "permit unavailable",
+            "set_policy must revoke open permit on expired task: {use_excluded_permit}"
+        );
+
+        // At t=225, bot3's permit lease (102 + 120 = 222) has also elapsed while task is expired.
+        let (st_lease_past, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq}),
+            225,
+        );
+        assert_eq!(
+            st_lease_past["result"]["status"], "expired",
+            "{st_lease_past}"
+        );
+        assert_eq!(
+            st_lease_past["result"]["expired"],
+            json!(["bot0", "bot1", "bot2", "bot3"]),
+            "{st_lease_past}"
+        );
+        assert_eq!(
+            st_lease_past["result"]["failed"],
+            json!([]),
+            "{st_lease_past}"
+        );
+        for turn in st_lease_past["result"]["turns"].as_array().unwrap() {
+            assert_eq!(turn["status"], "expired", "{turn}");
+            assert!(turn["last_error"].is_null(), "{turn}");
+        }
+
+        let bot3_new = Identity::generate();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"rekey","id":"bot3","fingerprint":bot3_new.public().fingerprint()}),
+            226,
+        );
+
+        let (before_reopen, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq}),
+            227,
+        );
+        assert_eq!(
+            before_reopen["result"]["status"], "expired",
+            "{before_reopen}"
+        );
+        assert_eq!(
+            before_reopen["result"]["expired"],
+            json!(["bot0", "bot1", "bot2", "bot3"]),
+            "{before_reopen}"
+        );
+        assert_eq!(
+            before_reopen["result"]["failed"],
+            json!([]),
+            "{before_reopen}"
+        );
+        for turn in before_reopen["result"]["turns"].as_array().unwrap() {
+            assert_eq!(turn["status"], "expired", "{turn}");
+            assert!(turn["last_error"].is_null(), "{turn}");
+        }
+
+        let (reopened_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"retry_required","room":"r","seq":seq,"actor":"bot0","extend_deadline":60}),
+            228,
+        );
+        let reopened = &reopened_resp["result"];
+        assert_eq!(reopened["status"], "failed", "{reopened_resp}");
+        assert_eq!(reopened["pending"], json!(["bot0"]), "{reopened_resp}");
+        assert_eq!(
+            reopened["failed"],
+            json!(["bot1", "bot2", "bot3"]),
+            "{reopened_resp}"
+        );
+        assert_eq!(reopened["expired"], json!([]), "{reopened_resp}");
+
+        let turn_of = |view: &Value, who: &str| -> Value {
+            view["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tr| tr["actor"] == who)
+                .unwrap()
+                .clone()
+        };
+        assert_eq!(turn_of(reopened, "bot0")["status"], "pending");
+        assert!(turn_of(reopened, "bot0")["last_error"].is_null());
+        assert_eq!(turn_of(reopened, "bot1")["status"], "failed");
+        assert_eq!(
+            turn_of(reopened, "bot1")["last_error"],
+            "actor removed or revoked"
+        );
+        assert_eq!(turn_of(reopened, "bot2")["status"], "failed");
+        assert_eq!(
+            turn_of(reopened, "bot2")["last_error"],
+            "excluded by reply policy"
+        );
+        assert_eq!(turn_of(reopened, "bot3")["status"], "failed");
+        assert_eq!(turn_of(reopened, "bot3")["last_error"], "permit revoked");
+
+        let (p_bot0, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+            229,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"send","room":"r","parent":seq,"text":"bot0 reopened answer","permit":p_bot0["result"]["permit"],"id":"r7-1-w-reopen-a0"}),
+            229,
+        );
+        let (after_reply, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq}),
+            229,
+        );
+        assert_eq!(
+            after_reply["result"]["answered"],
+            json!(["bot0"]),
+            "{after_reply}"
+        );
+        assert_eq!(
+            after_reply["result"]["failed"],
+            json!(["bot1", "bot2", "bot3"]),
+            "{after_reply}"
+        );
+    }
+
+    #[test]
+    fn round7_bug_r7_1_expired_required_tasks_do_not_inflate_budget_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+        let bot1 = Identity::generate();
+        let bot2 = Identity::generate();
+
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1), ("bot2", &bot2)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                100,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            100,
+        );
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1), ("bot2", &bot2)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"r","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                id,
+                json!({"op":"join","room":"r"}),
+                100,
+            );
+        }
+
+        let (m1, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"first task","id":"r7-1-w-b1","require":["bot0","bot1","bot2"],"deadline":20,"max_retries":2}),
+            101,
+        );
+        let seq1 = m1["result"]["seq"].as_i64().unwrap();
+
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","parent":seq1,"text":"follow up task","id":"r7-1-w-b2","require":["bot0","bot1","bot2"],"deadline":60,"max_retries":2}),
+            130,
+        );
+
+        let (st, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"status","room":"r"}),
+            130,
+        );
+        let row = st["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["root"] == seq1)
+            .unwrap();
+        assert_eq!(
+            row["remaining"], 8,
+            "expired task must not inflate thread budget: {row}"
+        );
+        assert_eq!(
+            row["tokens"], 32768,
+            "expired task must not inflate thread tokens: {row}"
+        );
+        assert_eq!(
+            row["micros"], 80000,
+            "expired task must not inflate thread micros: {row}"
         );
     }
 }

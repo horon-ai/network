@@ -5787,3 +5787,466 @@ fn completed_required_task_keeps_null_closed_reason_after_thread_stop() {
         "{open_after_stop}"
     );
 }
+
+#[test]
+fn expired_required_tasks_preserve_historical_status_across_post_expiry_mutations() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("r7-1-a"), [33; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for id in ["bot0", "bot1", "bot2"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    // Task 1: auto=1 approved thread where th.expires (121) < tk.deadline (401).
+    let seq_auto = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"auto expired task","id":"r7-1-auto","require":["bot0","bot1"],"deadline":300,"max_retries":2}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"approve","room":"r","root":seq_auto,"turns":4,"depth":2,"ttl":20,"tokens":16384,"micros":40000}),
+    )
+    .unwrap();
+    let p_auto_b0 = call(&mut db, "bot0", 102, claim(seq_auto)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        102,
+        json!({"op":"send","room":"r","parent":seq_auto,"text":"bot0 auto answer","permit":p_auto_b0["permit"],"id":"r7-1-auto-a0"}),
+    )
+    .unwrap();
+
+    // Task 2: auto=0 required task where bot2 claims (max_retries=1) and never replies, bot1 stays pending.
+    let seq_manual = call(
+        &mut db,
+        "admin",
+        103,
+        json!({"op":"send","room":"r","text":"manual expired task","id":"r7-1-manual","require":["bot1","bot2"],"deadline":20,"max_retries":1}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p_bot2 = call(&mut db, "bot2", 104, claim(seq_manual)).unwrap()["permit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let assert_preserved = |db: &mut Store, t: i64, label: &str| {
+        let st_auto = call(
+            db,
+            "admin",
+            t,
+            json!({"op":"required_status","room":"r","message":seq_auto}),
+        )
+        .unwrap();
+        assert_eq!(st_auto["status"], "expired", "{label} auto: {st_auto}");
+        assert_eq!(
+            st_auto["answered"],
+            json!(["bot0"]),
+            "{label} auto: {st_auto}"
+        );
+        assert_eq!(
+            st_auto["expired"],
+            json!(["bot1"]),
+            "{label} auto: {st_auto}"
+        );
+        assert_eq!(st_auto["failed"], json!([]), "{label} auto: {st_auto}");
+        let auto_b1 = st_auto["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|turn| turn["actor"] == "bot1")
+            .unwrap();
+        assert_eq!(auto_b1["status"], "expired", "{label} auto b1: {auto_b1}");
+        assert!(
+            auto_b1["last_error"].is_null(),
+            "{label} auto b1: {auto_b1}"
+        );
+
+        let st_manual = call(
+            db,
+            "admin",
+            t,
+            json!({"op":"required_status","room":"r","message":seq_manual}),
+        )
+        .unwrap();
+        assert_eq!(
+            st_manual["status"], "expired",
+            "{label} manual: {st_manual}"
+        );
+        assert_eq!(
+            st_manual["expired"],
+            json!(["bot1", "bot2"]),
+            "{label} manual: {st_manual}"
+        );
+        assert_eq!(
+            st_manual["failed"],
+            json!([]),
+            "{label} manual: {st_manual}"
+        );
+        for who in ["bot1", "bot2"] {
+            let turn = st_manual["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tr| tr["actor"] == who)
+                .unwrap();
+            assert_eq!(turn["status"], "expired", "{label} manual {who}: {turn}");
+            assert!(turn["last_error"].is_null(), "{label} manual {who}: {turn}");
+        }
+    };
+
+    assert_preserved(&mut db, 150, "baseline after expiry");
+
+    // 1. SetPolicy excluding bot1 across message, thread, and room scopes.
+    call(
+        &mut db,
+        "admin",
+        151,
+        json!({"op":"set_policy","room":"r","message":seq_auto,"responders":["bot0"]}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        151,
+        json!({"op":"set_policy","room":"r","thread":seq_auto,"responders":["bot0"]}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        151,
+        json!({"op":"set_policy","room":"r","responders":["bot0","bot2"]}),
+    )
+    .unwrap();
+    assert_preserved(&mut db, 151, "after set_policy");
+
+    // 2. Role(reader) on bot1.
+    call(
+        &mut db,
+        "admin",
+        152,
+        json!({"op":"role","room":"r","peer":"bot1","role":"reader"}),
+    )
+    .unwrap();
+    assert_preserved(&mut db, 152, "after role(reader)");
+
+    // 3. Role(remove) on bot1.
+    call(
+        &mut db,
+        "admin",
+        153,
+        json!({"op":"role","room":"r","peer":"bot1","role":"remove"}),
+    )
+    .unwrap();
+    assert_preserved(&mut db, 153, "after role(remove)");
+
+    // 4. Revoke on bot1.
+    call(&mut db, "admin", 154, json!({"op":"revoke","id":"bot1"})).unwrap();
+    assert_preserved(&mut db, 154, "after revoke");
+
+    // 5. Rekey on bot2 while p_bot2's lease (104 + 120 = 224) is still valid.
+    let bot2_new_fp = key("bot2-rotated");
+    call(
+        &mut db,
+        "admin",
+        155,
+        json!({"op":"rekey","id":"bot2","fingerprint":bot2_new_fp}),
+    )
+    .unwrap();
+
+    // Security invariant: bot2's open permit MUST still be revoked.
+    let use_revoked = db
+        .apply(
+            &bot2_new_fp,
+            Request {
+                actor: "bot2".into(),
+                nonce: hex::encode(random_key()),
+                time: 155,
+                action: serde_json::from_value(
+                    json!({"op":"finish","permit":p_bot2,"failed":false}),
+                )
+                .unwrap(),
+            },
+            155,
+        )
+        .unwrap_err();
+    assert!(
+        use_revoked.to_string().contains("permit unavailable"),
+        "rekey must still revoke open permit on expired task: {use_revoked}"
+    );
+    assert_preserved(&mut db, 155, "after rekey");
+}
+
+#[test]
+fn expired_auto0_reopen_reconciles_non_selected_turns_without_resurrection() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("r7-1-b"), [34; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for id in ["bot0", "bot1", "bot2", "bot3"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    let seq = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"reopen target","id":"r7-1-reopen","require":["bot0","bot1","bot2","bot3"],"deadline":20,"max_retries":1}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p_bot2 = call(&mut db, "bot2", 102, claim(seq)).unwrap()["permit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let _p_bot3 = call(&mut db, "bot3", 102, claim(seq)).unwrap()["permit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Mutate bot1 (removed/revoked), bot2 (excluded by policy), and bot3 (rekeyed) AFTER expiry (121).
+    call(
+        &mut db,
+        "admin",
+        151,
+        json!({"op":"role","room":"r","peer":"bot1","role":"remove"}),
+    )
+    .unwrap();
+    call(&mut db, "admin", 151, json!({"op":"revoke","id":"bot1"})).unwrap();
+    call(
+        &mut db,
+        "admin",
+        152,
+        json!({"op":"set_policy","room":"r","responders":["bot0","bot3"]}),
+    )
+    .unwrap();
+    // Security invariant: set_policy must still revoke bot2's open permit within its lease.
+    let use_excluded_permit = call(
+        &mut db,
+        "bot2",
+        152,
+        json!({"op":"finish","permit":p_bot2,"failed":false}),
+    )
+    .unwrap_err();
+    assert!(
+        use_excluded_permit
+            .to_string()
+            .contains("permit unavailable"),
+        "set_policy must revoke open permit on expired task: {use_excluded_permit}"
+    );
+
+    // At t=225, bot3's permit lease (102 + 120 = 222) has also elapsed while task is expired;
+    // RequiredStatus must still report expired with null last_error (no synthetic lease-expired error).
+    let st_lease_past = call(
+        &mut db,
+        "admin",
+        225,
+        json!({"op":"required_status","room":"r","message":seq}),
+    )
+    .unwrap();
+    assert_eq!(st_lease_past["status"], "expired", "{st_lease_past}");
+    assert_eq!(
+        st_lease_past["expired"],
+        json!(["bot0", "bot1", "bot2", "bot3"]),
+        "{st_lease_past}"
+    );
+    assert_eq!(st_lease_past["failed"], json!([]), "{st_lease_past}");
+    for turn in st_lease_past["turns"].as_array().unwrap() {
+        assert_eq!(turn["status"], "expired", "{turn}");
+        assert!(turn["last_error"].is_null(), "{turn}");
+    }
+
+    let bot3_new_fp = key("bot3-rotated");
+    call(
+        &mut db,
+        "admin",
+        226,
+        json!({"op":"rekey","id":"bot3","fingerprint":bot3_new_fp}),
+    )
+    .unwrap();
+
+    // Confirm before reopen ALL 4 are expired with failed=[] and last_error=null.
+    let before_reopen = call(
+        &mut db,
+        "admin",
+        227,
+        json!({"op":"required_status","room":"r","message":seq}),
+    )
+    .unwrap();
+    assert_eq!(before_reopen["status"], "expired", "{before_reopen}");
+    assert_eq!(
+        before_reopen["expired"],
+        json!(["bot0", "bot1", "bot2", "bot3"]),
+        "{before_reopen}"
+    );
+    assert_eq!(before_reopen["failed"], json!([]), "{before_reopen}");
+    for turn in before_reopen["turns"].as_array().unwrap() {
+        assert_eq!(turn["status"], "expired", "{turn}");
+        assert!(turn["last_error"].is_null(), "{turn}");
+    }
+
+    // Reopen for bot0 with --extend-deadline: non-selected turns reconcile accurately instead of resurrecting.
+    let reopened = call(
+        &mut db,
+        "admin",
+        228,
+        json!({"op":"retry_required","room":"r","seq":seq,"actor":"bot0","extend_deadline":60}),
+    )
+    .unwrap();
+    assert_eq!(reopened["status"], "failed", "{reopened}");
+    assert_eq!(reopened["pending"], json!(["bot0"]), "{reopened}");
+    assert_eq!(
+        reopened["failed"],
+        json!(["bot1", "bot2", "bot3"]),
+        "{reopened}"
+    );
+    assert_eq!(reopened["expired"], json!([]), "{reopened}");
+
+    let turn_of = |view: &Value, who: &str| -> Value {
+        view["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tr| tr["actor"] == who)
+            .unwrap()
+            .clone()
+    };
+    assert_eq!(turn_of(&reopened, "bot0")["status"], "pending");
+    assert!(turn_of(&reopened, "bot0")["last_error"].is_null());
+    assert_eq!(turn_of(&reopened, "bot1")["status"], "failed");
+    assert_eq!(
+        turn_of(&reopened, "bot1")["last_error"],
+        "actor removed or revoked"
+    );
+    assert_eq!(turn_of(&reopened, "bot2")["status"], "failed");
+    assert_eq!(
+        turn_of(&reopened, "bot2")["last_error"],
+        "excluded by reply policy"
+    );
+    assert_eq!(turn_of(&reopened, "bot3")["status"], "failed");
+    assert_eq!(turn_of(&reopened, "bot3")["last_error"], "permit revoked");
+
+    // bot0 can claim and answer the reopened task.
+    let p_bot0 = call(&mut db, "bot0", 229, claim(seq)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        229,
+        json!({"op":"send","room":"r","parent":seq,"text":"bot0 reopened answer","permit":p_bot0["permit"],"id":"r7-1-reopen-a0"}),
+    )
+    .unwrap();
+    let after_reply = call(
+        &mut db,
+        "admin",
+        229,
+        json!({"op":"required_status","room":"r","message":seq}),
+    )
+    .unwrap();
+    assert_eq!(after_reply["answered"], json!(["bot0"]), "{after_reply}");
+    assert_eq!(
+        after_reply["failed"],
+        json!(["bot1", "bot2", "bot3"]),
+        "{after_reply}"
+    );
+}
+
+#[test]
+fn expired_required_tasks_do_not_inflate_later_thread_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("r7-1-c"), [35; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for id in ["bot0", "bot1", "bot2"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    // First required task: 3 actors * 2 max_retries = 6 slots (clamped to thread default budget 8).
+    let seq1 = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"first task","id":"r7-1-b1","require":["bot0","bot1","bot2"],"deadline":20,"max_retries":2}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // After seq1 expires (deadline=121), create a follow-up required task with 6 slots.
+    call(
+        &mut db,
+        "admin",
+        130,
+        json!({"op":"send","room":"r","parent":seq1,"text":"follow up task","id":"r7-1-b2","require":["bot0","bot1","bot2"],"deadline":60,"max_retries":2}),
+    )
+    .unwrap();
+
+    let st = call(&mut db, "admin", 130, json!({"op":"status","room":"r"})).unwrap();
+    let row = st
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["root"] == seq1)
+        .unwrap();
+    assert_eq!(
+        row["remaining"], 8,
+        "expired task must not inflate thread budget: {row}"
+    );
+    assert_eq!(
+        row["tokens"], 32768,
+        "expired task must not inflate thread tokens: {row}"
+    );
+    assert_eq!(
+        row["micros"], 80000,
+        "expired task must not inflate thread micros: {row}"
+    );
+}

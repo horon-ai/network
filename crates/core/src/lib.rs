@@ -565,9 +565,16 @@ impl ContextTx<'_> {
                     .execute([&id])?;
                 self.normalize_empty_reply_policies(None)?;
                 db.prepare_cached(
-                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE completed_at IS NULL AND closed_reason IS NULL)",
+                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                     WHERE actor=?1 AND status IN ('pending','claimed') \
+                       AND target_seq IN (\
+                         SELECT tk.target_seq FROM required_tasks tk \
+                         JOIN threads th ON th.root = tk.root \
+                         WHERE tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                           AND tk.deadline > ?2 AND NOT (th.auto = 1 AND th.expires <= ?2)\
+                       )",
                 )?
-                .execute([&id])?;
+                .execute(params![id, self.at])?;
                 return Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}));
             }
             Agents { query } => {
@@ -753,9 +760,16 @@ impl ContextTx<'_> {
                     .execute(params![room, peer])?;
                     self.normalize_empty_reply_policies(Some(&room))?;
                     db.prepare_cached(
-                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2 AND completed_at IS NULL AND closed_reason IS NULL)",
+                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                         WHERE actor=?1 AND status IN ('pending','claimed') \
+                           AND target_seq IN (\
+                             SELECT tk.target_seq FROM required_tasks tk \
+                             JOIN threads th ON th.root = tk.root \
+                             WHERE tk.room=?2 AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                               AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3)\
+                           )",
                     )?
-                    .execute(params![peer, room])?;
+                    .execute(params![peer, room, self.at])?;
                 } else {
                     self.reconcile_revoked_required_turns(Some(&peer), Some(&room))?;
                 }
