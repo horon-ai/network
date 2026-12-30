@@ -1301,7 +1301,7 @@ fn reply_policy_and_collect_required_e2e() {
         "--adapter",
         "omp=fail-once",
         "--retry-wait",
-        "0",
+        "2",
     ]);
     assert_eq!(first_collect["status"]["complete"], false);
     assert_eq!(first_collect["status"]["status"], "failed");
@@ -1663,4 +1663,423 @@ fn reply_policy_denials_e2e() {
     let narrowed_pol = n.ok(&["policy", "restricted", "--message", &narrowed_seq]);
     assert_eq!(narrowed_pol["effective"]["source"], "message");
     assert_eq!(narrowed_pol["effective"]["responders"], json!(["omp"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_aborts_immediately_on_sigint_without_running_remaining_agents() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    let n = Node::new();
+    n.setup();
+    n.ok(&["create", "sig-room", "--responders", "horon,omp"]);
+    for agent in ["horon", "omp"] {
+        n.ok(&["invite", "sig-room", agent]);
+        n.ok(&["--as", agent, "join", "sig-room"]);
+    }
+    let m1 = n.ok(&[
+        "send",
+        "sig-room",
+        "cancel mid-collect",
+        "--id",
+        "sig-1",
+        "--require-all",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+
+    let started_marker = n.home.join("slow-started.flag");
+    let second_marker = n.home.join("second-agent-ran.flag");
+    let slow_plugin = n.home.join("slow-plugin.sh");
+    fs::write(
+        &slow_plugin,
+        "#!/bin/sh\nread -r _line\ntouch \"$1\"\nsleep 30\nprintf '{\"type\":\"done\",\"text\":\"too late\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&slow_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let second_plugin = n.home.join("second-plugin.sh");
+    fs::write(
+        &second_plugin,
+        "#!/bin/sh\nread -r _line\ntouch \"$1\"\nprintf '{\"type\":\"done\",\"text\":\"must not run\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&second_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "slow-bot": {
+                    "command": slow_plugin,
+                    "args": [started_marker],
+                    "timeout_secs": 30
+                },
+                "second-bot": {
+                    "command": second_plugin,
+                    "args": [second_marker],
+                    "timeout_secs": 10
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let child = n
+        .cmd()
+        .args([
+            "collect",
+            "sig-room",
+            &m1_s,
+            "--adapter",
+            "horon=slow-bot",
+            "--adapter",
+            "omp=second-bot",
+            "--retry-wait",
+            "2",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    // Wait until the first adapter (`horon`) has actually spawned its slow plugin.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !started_marker.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "slow plugin never started within 10s"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let sig_status = Command::new("kill")
+        .args(["-INT", &child.id().to_string()])
+        .status()
+        .unwrap();
+    assert!(sig_status.success(), "failed to send SIGINT to collect");
+
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        !output.status.success(),
+        "collect must exit non-zero on SIGINT, stdout={}, stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let err: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(
+        err["error"].as_str().unwrap().contains("cancelled"),
+        "expected cancelled error, got: {err}"
+    );
+    assert!(
+        !second_marker.exists(),
+        "collect must abort immediately on SIGINT without invoking remaining agent `omp`"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn e2ee_missing_epoch_key_blocks_adapter_and_mcp_send_before_claim() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let n = Node::new();
+    n.setup();
+    n.ok(&["create", "vault-rot", "--e2ee"]);
+    for agent in ["omp", "horon", "claude"] {
+        n.ok(&["invite", "vault-rot", agent]);
+        n.ok(&["--as", agent, "join", "vault-rot"]);
+    }
+    let m1 = n.ok(&["send", "vault-rot", "epoch-1-prompt", "--id", "rot-1"])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+
+    // Start and warm an MCP session for `omp` on epoch 1 BEFORE revoking `claude`.
+    let mut mcp_child = n
+        .cmd()
+        .args(["--as", "omp", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut mcp_in = mcp_child.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp_child.stdout.take().unwrap());
+    let warm_hist = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        1,
+        "tools/call",
+        json!({"name": "history", "arguments": {"room": "vault-rot", "after": 0}}),
+    );
+    assert_eq!(warm_hist["result"]["isError"], false);
+    assert!(
+        warm_hist["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("epoch-1-prompt")
+    );
+
+    // Revoking `claude` rotates the room to epoch 2 without running `sync-keys`.
+    n.ok(&["revoke", "claude"]);
+
+    let status_row = || -> Value {
+        n.ok(&["status", "vault-rot"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["root"] == m1)
+            .cloned()
+            .unwrap()
+    };
+    let before = status_row();
+    let before_remaining = before["remaining"].as_i64().unwrap();
+    assert_eq!(before["failures"], 0);
+
+    let marker = n.home.join("e2ee-adapter-spawned.marker");
+    let marker_plugin = n.home.join("e2ee-marker-plugin.sh");
+    fs::write(
+        &marker_plugin,
+        "#!/bin/sh\ntouch \"$1\"\nread -r _line\nprintf '{\"type\":\"done\",\"text\":\"must not run\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&marker_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "marker-bot": {
+                    "command": marker_plugin,
+                    "args": [marker],
+                    "timeout_secs": 10
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. `adapter` must fail with missing E2EE key BEFORE claiming a permit or spawning the plugin.
+    let adapter_err = n.deny_err(&["--as", "omp", "adapter", "marker-bot", "vault-rot", &m1_s]);
+    assert!(
+        adapter_err.contains("missing E2EE key"),
+        "expected missing E2EE key error from adapter, got: {adapter_err}"
+    );
+    assert!(
+        !marker.exists(),
+        "adapter must not spawn plugin when current E2EE epoch key is missing"
+    );
+    let after_adapter = status_row();
+    assert_eq!(
+        after_adapter["remaining"].as_i64().unwrap(),
+        before_remaining,
+        "adapter must not spend a permit when E2EE epoch key is missing"
+    );
+    assert_eq!(after_adapter["failures"], 0);
+
+    // 2. Warmed MCP `send` (with stale epoch-1 cache) must also fail BEFORE claiming a permit.
+    let mcp_send = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        2,
+        "tools/call",
+        json!({
+            "name": "send",
+            "arguments": {"room": "vault-rot", "parent": m1, "text": "must fail pre-claim"}
+        }),
+    );
+    assert_eq!(mcp_send["result"]["isError"], true);
+    let mcp_err = mcp_send["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        mcp_err.contains("missing E2EE key"),
+        "expected missing E2EE key error from MCP send, got: {mcp_err}"
+    );
+    let after_mcp = status_row();
+    assert_eq!(
+        after_mcp["remaining"].as_i64().unwrap(),
+        before_remaining,
+        "MCP send must not spend a permit when E2EE epoch key is missing"
+    );
+    assert_eq!(after_mcp["failures"], 0);
+
+    drop(mcp_in);
+    assert!(mcp_child.wait().unwrap().success());
+}
+
+#[test]
+fn collect_rejects_retry_wait_below_relay_cooldown() {
+    let n = Node::new();
+    n.setup();
+    n.ok(&["create", "cool", "--responders", "omp"]);
+    n.ok(&["invite", "cool", "omp"]);
+    n.ok(&["--as", "omp", "join", "cool"]);
+    let m1 = n.ok(&[
+        "send",
+        "cool",
+        "need omp",
+        "--id",
+        "cool-1",
+        "--require",
+        "omp",
+        "--max-retries",
+        "1",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+
+    for wait in ["0", "1"] {
+        let err = n.deny_err(&[
+            "collect",
+            "cool",
+            &m1_s,
+            "--adapter",
+            "omp=missing-plugin",
+            "--retry-wait",
+            wait,
+        ]);
+        assert!(
+            err.contains("cooldown") && err.contains("2") && err.contains("30"),
+            "expected cooldown range error for --retry-wait {wait}, got: {err}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_skips_permanent_preclaim_errors_and_does_not_sleep_past_deadline() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        time::{Duration, Instant},
+    };
+
+    let n = Node::new();
+    n.setup();
+    n.ok(&["create", "fast", "--responders", "horon,omp"]);
+    for agent in ["horon", "omp"] {
+        n.ok(&["invite", "fast", agent]);
+        n.ok(&["--as", agent, "join", "fast"]);
+    }
+
+    let ok_plugin = n.home.join("ok-fast.sh");
+    fs::write(
+        &ok_plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"done\",\"text\":\"healthy omp answer\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ok_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_plugin = n.home.join("fail-fast.sh");
+    fs::write(
+        &fail_plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"error\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fail_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "ok-omp": {"command": ok_plugin, "timeout_secs": 10},
+                "fail-omp": {"command": fail_plugin, "timeout_secs": 10}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Permanent pre-claim failure (`horon=missing-plugin`) must be attempted once, not 5x,
+    //    and must not sleep 5s per round when no retryable actors remain.
+    let m1 = n.ok(&[
+        "send",
+        "fast",
+        "preclaim failure check",
+        "--id",
+        "fast-1",
+        "--require-all",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+
+    let t1 = Instant::now();
+    let collected = n.ok(&[
+        "collect",
+        "fast",
+        &m1_s,
+        "--adapter",
+        "omp=ok-omp",
+        "--adapter",
+        "horon=missing-plugin",
+        "--retry-wait",
+        "5",
+    ]);
+    let elapsed_1 = t1.elapsed();
+    let runs = collected["runs"].as_array().unwrap();
+    let horon_errors = runs
+        .iter()
+        .filter(|r| r["actor"] == "horon" && r["ok"] == false)
+        .count();
+    let omp_oks = runs
+        .iter()
+        .filter(|r| r["actor"] == "omp" && r["ok"] == true)
+        .count();
+    assert_eq!(
+        horon_errors, 1,
+        "pre-claim failure for horon must not retry 5x: {runs:?}"
+    );
+    assert_eq!(omp_oks, 1, "healthy omp must still complete: {runs:?}");
+    assert!(
+        elapsed_1 < Duration::from_secs(4),
+        "collect should return immediately without sleeping when only non-retryable actors remain (took {elapsed_1:?})"
+    );
+
+    // 2. When `retry_wait` (30s) exceeds the remaining deadline (10s), collect must break
+    //    immediately instead of sleeping past the deadline.
+    let m2 = n.ok(&[
+        "send",
+        "fast",
+        "short deadline check",
+        "--id",
+        "fast-2",
+        "--responders",
+        "omp",
+        "--require",
+        "omp",
+        "--deadline",
+        "10",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m2_s = m2.to_string();
+
+    let t2 = Instant::now();
+    let short_collect = n.ok(&[
+        "collect",
+        "fast",
+        &m2_s,
+        "--adapter",
+        "omp=fail-omp",
+        "--retry-wait",
+        "30",
+    ]);
+    let elapsed_2 = t2.elapsed();
+    assert_eq!(short_collect["runs"].as_array().unwrap().len(), 1);
+    assert!(
+        elapsed_2 < Duration::from_secs(5),
+        "collect must not sleep 30s past a 10s deadline (took {elapsed_2:?})"
+    );
 }

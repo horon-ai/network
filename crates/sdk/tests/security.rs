@@ -2265,7 +2265,7 @@ async fn policy_actions_idempotent_retry_classification() {
         .unwrap()
     };
 
-    // Idempotent policy actions retry after a single transport drop and succeed on attempt 2.
+    // Read-only policy queries retry after a single transport drop and succeed on attempt 2.
     for action in [
         Action::Policy {
             room: "retry-pol".into(),
@@ -2281,11 +2281,6 @@ async fn policy_actions_idempotent_retry_classification() {
             thread: None,
             message: Some(msg_seq),
         },
-        Action::ClearPolicy {
-            room: "retry-pol".into(),
-            thread: None,
-            message: None,
-        },
     ] {
         attempts.store(0, Ordering::SeqCst);
         drop_next.store(true, Ordering::SeqCst);
@@ -2297,7 +2292,7 @@ async fn policy_actions_idempotent_retry_classification() {
         assert_eq!(attempts.load(Ordering::SeqCst), 2);
     }
 
-    // Mutating policy actions (SetPolicy, RetryRequired) must NOT auto-retry on transport drop.
+    // Mutating policy actions (SetPolicy, ClearPolicy, RetryRequired) must NOT auto-retry on transport drop.
     for action in [
         Action::SetPolicy {
             room: "retry-pol".into(),
@@ -2309,6 +2304,11 @@ async fn policy_actions_idempotent_retry_classification() {
             no_require: false,
             deadline: None,
             max_retries: None,
+        },
+        Action::ClearPolicy {
+            room: "retry-pol".into(),
+            thread: None,
+            message: None,
         },
         Action::RetryRequired {
             room: "retry-pol".into(),
@@ -2328,6 +2328,214 @@ async fn policy_actions_idempotent_retry_classification() {
     }
 
     proxy_task.abort();
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn e2ee_missing_epoch_key_fails_in_single_sync() {
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let alice_id = Identity::generate();
+    let alice_bytes = serde_json::to_vec(&alice_id).unwrap();
+    let bob_id = Identity::generate();
+
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    for (id, fp) in [
+        ("alice", alice_id.public().fingerprint()),
+        ("bob", bob_id.public().fingerprint()),
+    ] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: fp,
+                human: true,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let alice = Client::new(endpoint.clone(), "alice".into(), alice_id).unwrap();
+    let bob = Client::new(endpoint.clone(), "bob".into(), bob_id).unwrap();
+
+    admin
+        .call(Action::Create {
+            room: "vault".into(),
+            e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    for peer in ["alice", "bob"] {
+        admin
+            .call(Action::Invite {
+                room: "vault".into(),
+                peer: peer.into(),
+            })
+            .await
+            .unwrap();
+    }
+    alice
+        .call(Action::Join {
+            room: "vault".into(),
+        })
+        .await
+        .unwrap();
+    bob.call(Action::Join {
+        room: "vault".into(),
+    })
+    .await
+    .unwrap();
+
+    // Message #1 distributes epoch 1; warm Alice caches epoch 1 via history.
+    admin
+        .call(Action::Send {
+            room: "vault".into(),
+            text: "epoch-1-msg".into(),
+            parent: None,
+            id: Some("e1-m1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    let hist = alice
+        .call(Action::History {
+            room: "vault".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist[0]["decrypted"], true);
+    alice.ensure_e2ee_send_ready("vault").await.unwrap();
+
+    // Known plaintext room skips the Keys RPC on ensure_e2ee_send_ready (0 extra RPCs).
+    admin
+        .call(Action::Create {
+            room: "plain".into(),
+            e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "plain".into(),
+            peer: "alice".into(),
+        })
+        .await
+        .unwrap();
+    alice
+        .call(Action::Join {
+            room: "plain".into(),
+        })
+        .await
+        .unwrap();
+    let plain_before = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    alice.ensure_e2ee_send_ready("plain").await.unwrap();
+    let plain_after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        plain_after - plain_before,
+        1,
+        "already-known plaintext room must skip Keys RPC on ensure_e2ee_send_ready"
+    );
+
+    // Revoking Bob bumps the room to epoch 2 without distributing epoch-2 keys yet.
+    admin
+        .call(Action::Revoke { id: "bob".into() })
+        .await
+        .unwrap();
+
+    // Warm Alice (still caching epoch 1) detects missing epoch 2 in a single Keys RPC.
+    let pre_before = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    let pre_err = alice.ensure_e2ee_send_ready("vault").await.unwrap_err();
+    let pre_after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        pre_err.is::<Rejected>() && pre_err.to_string().contains("missing E2EE key"),
+        "warm client ensure_e2ee_send_ready must catch stale epoch after revoke, got: {pre_err:#}"
+    );
+    assert_eq!(
+        pre_after - pre_before,
+        2,
+        "ensure_e2ee_send_ready must issue one Keys RPC"
+    );
+
+    // Cold client sending when epoch-2 key is missing must fail after a single Keys sync
+    // (1 Keys RPC + 1 trailing Metrics RPC = +2), not duplicate sync_room_keys (+3).
+    let cold_alice = Client::new(
+        endpoint,
+        "alice".into(),
+        serde_json::from_slice(&alice_bytes).unwrap(),
+    )
+    .unwrap();
+    let before = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    let err = cold_alice
+        .call(Action::Send {
+            room: "vault".into(),
+            text: "epoch-2-blocked".into(),
+            parent: Some(1),
+            id: Some("e2-blocked".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        err.is::<Rejected>() && err.to_string().contains("missing E2EE key"),
+        "expected Rejected missing E2EE key error, got: {err:#}"
+    );
+    assert_eq!(
+        after - before,
+        2,
+        "missing E2EE key send must issue only one Keys RPC, not two"
+    );
+
+    // Once the room owner runs sync_room_keys, ensure_e2ee_send_ready succeeds for Alice.
+    admin.sync_room_keys("vault").await.unwrap();
+    alice.ensure_e2ee_send_ready("vault").await.unwrap();
+
     admin.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }

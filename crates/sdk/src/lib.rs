@@ -80,12 +80,12 @@ struct E2eeCache {
     unavailable_past_epochs: HashMap<String, HashSet<i64>>,
 }
 
-/// Actions safe to retry once on a transient handover reset without causing duplicates.
+/// Actions safe to retry on a transient handover reset without causing duplicates.
 ///
 /// `Send` is safe because [`Client::call`] always pins a stable `client_id` before sending,
 /// and the relay deduplicates `(actor, client_id)` atomically inside SQLite.
-/// Read-only policy queries and `ClearPolicy` are also idempotent; mutating policy writes
-/// (`SetPolicy`, `RetryRequired`) are intentionally excluded.
+/// Read-only policy queries (`Policy`, `PolicyAudit`, `RequiredStatus`) are also safe to retry;
+/// mutating policy writes (`SetPolicy`, `ClearPolicy`, `RetryRequired`) are intentionally excluded.
 fn is_idempotent_for_retry(action: &Action) -> bool {
     matches!(
         action,
@@ -104,7 +104,6 @@ fn is_idempotent_for_retry(action: &Action) -> bool {
             | Action::Policy { .. }
             | Action::PolicyAudit { .. }
             | Action::RequiredStatus { .. }
-            | Action::ClearPolicy { .. }
             | Action::Send { id: Some(_), .. }
     )
 }
@@ -407,6 +406,36 @@ impl Client {
         }))
     }
 
+    /// Ensures that if `room` is end-to-end encrypted, this client holds the active epoch key.
+    ///
+    /// Refreshes room keys from the relay whenever `room` is not already known to be plaintext,
+    /// catching stale cached epochs after member revocation or rekeying before a caller reserves
+    /// a non-refundable turn permit or spawns an external adapter.
+    pub async fn ensure_e2ee_send_ready(&self, room: &str) -> Result<()> {
+        if self.e2ee.lock().await.room_mode.get(room).copied() == Some(false) {
+            return Ok(());
+        }
+        let synced = self.sync_room_keys(room).await?;
+        if synced["e2ee"] != true {
+            return Ok(());
+        }
+        let ep = synced["epoch"].as_i64().unwrap_or(1);
+        let has_key = self
+            .e2ee
+            .lock()
+            .await
+            .keys
+            .get(room)
+            .is_some_and(|epochs| epochs.contains_key(&ep));
+        ensure!(
+            has_key,
+            Rejected(format!(
+                "missing E2EE key for room '{room}' epoch {ep}; ask the room owner to run sync-keys"
+            ))
+        );
+        Ok(())
+    }
+
     pub async fn call(&self, action: Action) -> Result<Value> {
         match action {
             Action::Create { ref room, e2ee, .. } => {
@@ -528,12 +557,20 @@ impl Client {
                         let flag = synced["e2ee"].as_bool().unwrap_or(false);
                         let pair = if flag {
                             let ep = synced["epoch"].as_i64().unwrap_or(1);
-                            let cache = self.e2ee.lock().await;
-                            cache
-                                .keys
-                                .get(&room)
-                                .and_then(|epochs| epochs.get(&ep))
-                                .map(|k| (ep, Zeroizing::new(**k)))
+                            let k = {
+                                let cache = self.e2ee.lock().await;
+                                cache
+                                    .keys
+                                    .get(&room)
+                                    .and_then(|epochs| epochs.get(&ep))
+                                    .map(|k| Zeroizing::new(**k))
+                            }
+                            .ok_or_else(|| {
+                                anyhow::Error::new(Rejected(format!(
+                                    "missing E2EE key for room '{room}' epoch {ep}; ask the room owner to run sync-keys"
+                                )))
+                            })?;
+                            Some((ep, k))
                         } else {
                             None
                         };

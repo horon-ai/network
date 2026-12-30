@@ -182,6 +182,99 @@ fn check_non_owner_narrowing(
     Ok(())
 }
 
+fn intersect_responders(
+    cur_mode: &str,
+    cur: &[String],
+    child_mode: &str,
+    child: &[String],
+) -> (String, Vec<String>) {
+    if cur_mode == "none" || child_mode == "none" {
+        return ("none".into(), Vec::new());
+    }
+    if cur_mode == "all" {
+        return (child_mode.to_owned(), child.to_vec());
+    }
+    if child_mode == "all" {
+        return (cur_mode.to_owned(), cur.to_vec());
+    }
+    let inter: Vec<String> = cur
+        .iter()
+        .filter(|actor| allows_mode("allowlist", child, actor))
+        .cloned()
+        .collect();
+    if inter.is_empty() {
+        ("none".into(), Vec::new())
+    } else {
+        ("allowlist".into(), inter)
+    }
+}
+
+fn apply_policy_layer(
+    cur: EffectivePolicy,
+    layer: StoredPolicy,
+    room_owner: &str,
+) -> EffectivePolicy {
+    if layer.updated_by == room_owner {
+        return EffectivePolicy::from_stored(layer);
+    }
+    let (mode, responders) =
+        intersect_responders(&cur.mode, &cur.responders, &layer.mode, &layer.responders);
+    let cur_effectively_none =
+        cur.mode == "none" || (cur.mode == "allowlist" && cur.responders.is_empty());
+    let matches_cur = (mode == cur.mode && responders == cur.responders)
+        || (mode == "none" && cur_effectively_none);
+    let clamped_to_parent = (mode != layer.mode || responders != layer.responders) && matches_cur;
+    let source = if clamped_to_parent {
+        cur.source
+    } else {
+        layer.scope
+    };
+    let (require_mode, required) = if mode == "none" {
+        ("none".into(), Vec::new())
+    } else if layer.require_mode == "explicit" {
+        let kept: Vec<String> = layer
+            .required
+            .into_iter()
+            .filter(|a| allows_mode(&mode, &responders, a))
+            .collect();
+        if kept.is_empty() {
+            ("none".into(), Vec::new())
+        } else {
+            ("explicit".into(), kept)
+        }
+    } else {
+        (layer.require_mode, layer.required)
+    };
+    EffectivePolicy {
+        source,
+        mode,
+        responders,
+        require_mode,
+        required,
+        deadline_secs: layer.deadline_secs,
+        max_retries: layer.max_retries,
+    }
+}
+
+fn resolve_effective_policy(
+    room_owner: &str,
+    room_policy: Option<StoredPolicy>,
+    thread_policy: Option<StoredPolicy>,
+    message_policy: Option<StoredPolicy>,
+) -> EffectivePolicy {
+    let mut eff = match room_policy {
+        Some(p) => EffectivePolicy::from_stored(p),
+        None => EffectivePolicy::default_policy(),
+    };
+    if let Some(p) = thread_policy {
+        eff = apply_policy_layer(eff, p, room_owner);
+    }
+    if let Some(p) = message_policy {
+        eff = apply_policy_layer(eff, p, room_owner);
+    }
+    eff
+}
+
 struct RequiredSlot {
     status: String,
     attempts: i64,
@@ -327,26 +420,35 @@ impl ContextTx<'_> {
         }))
     }
 
+    fn room_owner(&self, room: &str) -> Result<String> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT owner FROM rooms WHERE id=?1")?
+            .query_row([room], |r| r.get(0))?)
+    }
+
     fn effective_policy(
         &self,
         room: &str,
         root: Option<i64>,
         message: Option<i64>,
     ) -> Result<EffectivePolicy> {
-        if let Some(m) = message
-            && let Some(p) = self.load_stored_policy("message", room, m)?
-        {
-            return Ok(EffectivePolicy::from_stored(p));
-        }
-        if let Some(r) = root
-            && let Some(p) = self.load_stored_policy("thread", room, r)?
-        {
-            return Ok(EffectivePolicy::from_stored(p));
-        }
-        if let Some(p) = self.load_stored_policy("room", room, 0)? {
-            return Ok(EffectivePolicy::from_stored(p));
-        }
-        Ok(EffectivePolicy::default_policy())
+        let room_owner = self.room_owner(room)?;
+        let room_policy = self.load_stored_policy("room", room, 0)?;
+        let thread_policy = root
+            .map(|r| self.load_stored_policy("thread", room, r))
+            .transpose()?
+            .flatten();
+        let message_policy = message
+            .map(|m| self.load_stored_policy("message", room, m))
+            .transpose()?
+            .flatten();
+        Ok(resolve_effective_policy(
+            &room_owner,
+            room_policy,
+            thread_policy,
+            message_policy,
+        ))
     }
 
     pub(super) fn ensure_responder_allowed(
@@ -548,6 +650,33 @@ impl ContextTx<'_> {
         Ok(())
     }
 
+    pub(super) fn reconcile_revoked_required_turns(
+        &self,
+        actor: Option<&str>,
+        room: Option<&str>,
+    ) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "UPDATE required_turns \
+                 SET status = CASE \
+                         WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                         THEN 'failed' \
+                         ELSE 'pending' \
+                     END, \
+                     last_error = CASE \
+                         WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                         THEN 'permit revoked' \
+                         ELSE 'permit revoked; retry available' \
+                     END \
+                 WHERE status = 'claimed' \
+                   AND (?1 IS NULL OR actor = ?1) \
+                   AND (?2 IS NULL OR target_seq IN (SELECT target_seq FROM required_tasks WHERE room = ?2)) \
+                   AND NOT EXISTS(SELECT 1 FROM permits p WHERE p.id = required_turns.last_permit AND p.status = 'open')",
+            )?
+            .execute(params![actor, room])?;
+        Ok(())
+    }
+
     fn revoke_disallowed_open_permits(
         &self,
         room: &str,
@@ -608,6 +737,9 @@ impl ContextTx<'_> {
                 }
             }
         }
+        if revoked > 0 {
+            self.reconcile_revoked_required_turns(None, Some(room))?;
+        }
         Ok(revoked)
     }
 
@@ -634,16 +766,75 @@ impl ContextTx<'_> {
                 deadline,
                 spec.max_retries
             ])?;
-        let mut ins = self.db.prepare_cached(
-            "INSERT INTO required_turns(target_seq,actor,status,attempts) VALUES(?1,?2,'pending',0)",
-        )?;
+        let mut all_answered = !spec.actors.is_empty();
         for actor in &spec.actors {
-            ins.execute(params![target_seq, actor])?;
+            let existing_reply: Option<(i64, i64)> = self
+                .db
+                .prepare_cached(
+                    "SELECT seq, stamp FROM messages WHERE parent=?1 AND actor=?2 ORDER BY seq DESC LIMIT 1",
+                )?
+                .query_row(params![target_seq, actor], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?;
+            if let Some((reply_seq, answered_at)) = existing_reply {
+                let prior_permits: i64 = self
+                    .db
+                    .prepare_cached(
+                        "SELECT count(*) FROM permits WHERE actor=?1 AND parent=?2 AND kind='reply'",
+                    )?
+                    .query_row(params![actor, target_seq], |r| r.get(0))?;
+                let attempts = prior_permits.max(1);
+                self.db
+                    .prepare_cached(
+                        "INSERT INTO required_turns(target_seq,actor,status,attempts,reply_seq,answered_at) \
+                         VALUES(?1,?2,'answered',?3,?4,?5)",
+                    )?
+                    .execute(params![target_seq, actor, attempts, reply_seq, answered_at])?;
+                continue;
+            }
+            all_answered = false;
+            let active_open: Option<(String, i64)> = self
+                .db
+                .prepare_cached(
+                    "SELECT id, stamp FROM permits \
+                     WHERE actor=?1 AND parent=?2 AND kind='reply' AND status='open' AND stamp>?3 \
+                     ORDER BY attempt DESC LIMIT 1",
+                )?
+                .query_row(
+                    params![actor, target_seq, self.at - PERMIT_LEASE_SECS],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((permit_id, claimed_at)) = active_open {
+                self.db
+                    .prepare_cached(
+                        "INSERT INTO required_turns(target_seq,actor,status,attempts,last_permit,claimed_at) \
+                         VALUES(?1,?2,'claimed',1,?3,?4)",
+                    )?
+                    .execute(params![target_seq, actor, permit_id, claimed_at])?;
+            } else {
+                self.db
+                    .prepare_cached(
+                        "INSERT INTO required_turns(target_seq,actor,status,attempts) \
+                         VALUES(?1,?2,'pending',0)",
+                    )?
+                    .execute(params![target_seq, actor])?;
+            }
         }
+        if all_answered {
+            self.db
+                .prepare_cached("UPDATE required_tasks SET completed_at=?1 WHERE target_seq=?2")?
+                .execute(params![self.at, target_seq])?;
+        }
+        let spent: i64 = self
+            .db
+            .prepare_cached("SELECT count(*) FROM permits WHERE root=?1")?
+            .query_row([root], |r| r.get(0))?;
         let required_count = spec.actors.len() as i64;
-        let needed_budget = (required_count * spec.max_retries).clamp(8, MAX_REQUIRED_BUDGET);
-        let needed_tokens = needed_budget * CALL_TOKENS;
-        let needed_micros = needed_budget * CALL_MICROS;
+        let needed_budget =
+            (spent + required_count * spec.max_retries).clamp(8, MAX_REQUIRED_BUDGET);
+        let needed_remaining = (needed_budget - spent).max(0);
+        let needed_tokens = needed_remaining * CALL_TOKENS;
+        let needed_micros = needed_remaining * CALL_MICROS;
         self.db
             .prepare_cached(
                 "UPDATE threads SET budget=max(budget,?1), tokens=max(tokens,?2), micros=max(micros,?3), expires=max(expires,?4) \
@@ -845,14 +1036,15 @@ impl ContextTx<'_> {
         if required_task.is_some()
             && let Some(root) = root_opt
         {
-            let stopped: Option<String> = self
+            let (stopped, auto, expires): (Option<String>, bool, i64) = self
                 .db
-                .prepare_cached("SELECT stopped FROM threads WHERE root=?1")?
-                .query_row([root], |r| r.get(0))?;
+                .prepare_cached("SELECT stopped, auto, expires FROM threads WHERE root=?1")?
+                .query_row([root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             ensure!(
                 stopped.is_none(),
                 "cannot require replies on a stopped thread"
             );
+            ensure!(!(auto && self.at >= expires), "approved thread expired");
         }
 
         let message_policy = if has_msg_responders {
@@ -908,6 +1100,146 @@ impl ContextTx<'_> {
             return Ok(Some(summary));
         }
         Ok(None)
+    }
+
+    pub(super) fn verify_duplicate_send_policy(
+        &self,
+        room: &str,
+        seq: i64,
+        parent: Option<i64>,
+        root: i64,
+        opts: SendPolicyOpts,
+    ) -> Result<Option<Value>> {
+        let req_flags = usize::from(opts.require_all)
+            + usize::from(opts.require.is_some())
+            + usize::from(opts.no_require);
+        ensure!(
+            req_flags <= 1,
+            "choose at most one of require_all, require, or no_require"
+        );
+        if let Some(secs) = opts.deadline {
+            validate_deadline(secs, "deadline")?;
+        }
+        if let Some(retries) = opts.max_retries {
+            validate_max_retries(retries)?;
+        }
+
+        let parent_policy = self.effective_policy(room, parent.map(|_| root), None)?;
+        let is_owner = self.owner(room).is_ok();
+        let stored_msg_policy = self.load_stored_policy("message", room, seq)?;
+        let (eff_mode, eff_responders) = match opts.responders {
+            Some(raw) => {
+                let (mode, list) = self.parse_responders(room, raw, true)?;
+                if !is_owner {
+                    check_non_owner_narrowing(&parent_policy, &mode, &list)?;
+                }
+                let Some(stored) = stored_msg_policy else {
+                    bail!("message ID reused with different content");
+                };
+                ensure!(
+                    stored.mode == mode && stored.responders == list,
+                    "message ID reused with different content"
+                );
+                (mode, list)
+            }
+            None => {
+                ensure!(
+                    stored_msg_policy.is_none(),
+                    "message ID reused with different content"
+                );
+                (parent_policy.mode.clone(), parent_policy.responders.clone())
+            }
+        };
+
+        let parsed_require = if opts.require_all {
+            ensure!(
+                eff_mode != "none",
+                "cannot require replies when responder policy is 'none'"
+            );
+            None
+        } else if let Some(raw_req) = opts.require {
+            ensure!(
+                eff_mode != "none",
+                "cannot require replies when responder policy is 'none'"
+            );
+            Some(self.parse_required_list(room, raw_req, &eff_mode, &eff_responders)?)
+        } else {
+            None
+        };
+
+        let stored_task: Option<(String, i64, i64, i64)> = self
+            .db
+            .prepare_cached(
+                "SELECT mode, created_at, deadline, max_retries FROM required_tasks WHERE target_seq=?1",
+            )?
+            .query_row([seq], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .optional()?;
+        let stored_actors = if stored_task.is_some() {
+            let mut q = self.db.prepare_cached(
+                "SELECT actor FROM required_turns WHERE target_seq=?1 ORDER BY actor",
+            )?;
+            q.query_map([seq], |r| r.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+
+        if opts.require_all {
+            let Some((mode, created_at, deadline, max_retries)) = &stored_task else {
+                bail!("message ID reused with different content");
+            };
+            ensure!(
+                mode == "all"
+                    && opts.deadline.is_none_or(|d| d == *deadline - *created_at)
+                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                "message ID reused with different content"
+            );
+        } else if let Some(req_actors) = parsed_require {
+            let Some((mode, created_at, deadline, max_retries)) = &stored_task else {
+                bail!("message ID reused with different content");
+            };
+            ensure!(
+                mode == "explicit"
+                    && stored_actors == req_actors
+                    && opts.deadline.is_none_or(|d| d == *deadline - *created_at)
+                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                "message ID reused with different content"
+            );
+        } else if opts.no_require {
+            ensure!(
+                opts.deadline.is_none() && opts.max_retries.is_none(),
+                "deadline and max_retries require --require-all, --require, or a room default require policy"
+            );
+            ensure!(
+                stored_task.is_none(),
+                "message ID reused with different content"
+            );
+        } else if let Some((mode, created_at, deadline, max_retries)) = &stored_task {
+            ensure!(
+                parent.is_none()
+                    && parent_policy.require_mode != "none"
+                    && parent_policy.require_mode == *mode
+                    && opts.deadline.is_none_or(|d| d == *deadline - *created_at)
+                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                "message ID reused with different content"
+            );
+        } else {
+            ensure!(
+                opts.deadline.is_none() && opts.max_retries.is_none(),
+                "deadline and max_retries require --require-all, --require, or a room default require policy"
+            );
+        }
+
+        Ok(
+            stored_task.map(|(mode, _created_at, deadline, max_retries)| {
+                json!({
+                    "mode": mode,
+                    "actors": stored_actors,
+                    "deadline": deadline,
+                    "max_retries": max_retries,
+                })
+            }),
+        )
     }
 
     pub(super) fn check_required_send_deadline(&self, parent: i64) -> Result<()> {
@@ -1090,10 +1422,20 @@ impl ContextTx<'_> {
                      WHERE tk.root=?1",
                 )?
                 .query_row([root], |r| r.get(0))?;
+            let (actor_required_slots, actor_required_attempts): (i64, i64) = db
+                .prepare_cached(
+                    "SELECT coalesce(sum(tk.max_retries), 0), coalesce(sum(rt.attempts), 0) \
+                     FROM required_turns rt \
+                     JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                     WHERE tk.root=?1 AND rt.actor=?2",
+                )?
+                .query_row(params![root, me], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let pre_or_non_required_own = (own - actor_required_attempts).max(0);
             let r = slot.required_count;
             let m = slot.max_retries;
             let r_root = r_root.max(r);
-            if own >= 3.max(m)
+            if own
+                >= 3.max((pre_or_non_required_own + actor_required_slots).min(MAX_REQUIRED_BUDGET))
                 || (own == 0 && participants >= 6.max(r_root))
                 || (own_on_parent == 0 && distinct_parent_actors >= 4.max(r))
                 || parent_permits >= 4.max(r * m)
@@ -1109,12 +1451,19 @@ impl ContextTx<'_> {
                  WHERE actor=?1 AND parent=?2 AND kind='reply' AND status='open' AND stamp<=?3",
             )?
             .execute(params![me, parent, self.at - PERMIT_LEASE_SECS])?;
+            let prior_max_permit_attempt: i64 = db
+                .prepare_cached(
+                    "SELECT coalesce(max(attempt), 0) FROM permits \
+                     WHERE actor=?1 AND parent=?2 AND kind='reply'",
+                )?
+                .query_row(params![me, parent], |r| r.get(0))?;
             let next_attempt = slot.attempts + 1;
+            let permit_attempt = slot.attempts.max(prior_max_permit_attempt) + 1;
             let id = hex::encode(random_key());
             db.prepare_cached(
                 "INSERT INTO permits(id,actor,root,parent,kind,stamp,status,attempt) VALUES(?1,?2,?3,?4,?5,?6,'open',?7)",
             )?
-            .execute(params![id, me, root, parent, kind, self.at, next_attempt])
+            .execute(params![id, me, root, parent, kind, self.at, permit_attempt])
             .context("already claimed this parent")?;
             db.prepare_cached(
                 "UPDATE threads SET tokens=tokens-?1,micros=micros-?2 WHERE root=?3",
@@ -1195,18 +1544,16 @@ impl ContextTx<'_> {
             .optional()?
             .context("permit unavailable")?;
         if failed {
-            let mut threshold: i64 = 2;
             if kind == "reply"
-                && let Some((attempts, max_retries, required_count)) = db
+                && let Some((attempts, max_retries)) = db
                     .prepare_cached(
-                        "SELECT rt.attempts, tk.max_retries, \
-                                (SELECT count(*) FROM required_turns WHERE target_seq=rt.target_seq) \
+                        "SELECT rt.attempts, tk.max_retries \
                          FROM required_turns rt \
                          JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
                          WHERE rt.target_seq=?1 AND rt.actor=?2 AND rt.last_permit=?3",
                     )?
                     .query_row(params![parent, self.actor, id], |r| {
-                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?))
+                        Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
                     })
                     .optional()?
             {
@@ -1223,8 +1570,20 @@ impl ContextTx<'_> {
                     )?
                     .execute(params![parent, self.actor])?;
                 }
-                threshold = 2.max(required_count * (max_retries - 1) + 1);
             }
+            let total_required_slots: i64 = db
+                .prepare_cached(
+                    "SELECT coalesce(sum(tk.max_retries), 0) \
+                     FROM required_turns rt \
+                     JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                     WHERE tk.root=?1",
+                )?
+                .query_row([root], |r| r.get(0))?;
+            let threshold = if total_required_slots > 0 {
+                2.max(total_required_slots + 1)
+            } else {
+                2
+            };
             let n: i64 = db
                 .prepare_cached(
                     "UPDATE threads SET failures=failures+1 WHERE root=?1 RETURNING failures",
@@ -1425,14 +1784,15 @@ impl ContextTx<'_> {
                 "required replies can only target a human message"
             );
             let task_root = root_for_parent.unwrap_or(target_seq);
-            let stopped: Option<String> = self
+            let (stopped, auto, expires): (Option<String>, bool, i64) = self
                 .db
-                .prepare_cached("SELECT stopped FROM threads WHERE root=?1")?
-                .query_row([task_root], |r| r.get(0))?;
+                .prepare_cached("SELECT stopped, auto, expires FROM threads WHERE root=?1")?
+                .query_row([task_root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
             ensure!(
                 stopped.is_none(),
                 "cannot require replies on a stopped thread"
             );
+            ensure!(!(auto && self.at >= expires), "approved thread expired");
             let exists: bool = self
                 .db
                 .prepare_cached("SELECT EXISTS(SELECT 1 FROM required_tasks WHERE target_seq=?1)")?
@@ -1595,15 +1955,13 @@ impl ContextTx<'_> {
             .transpose()?
             .flatten();
 
-        let effective = if let Some(p) = message_policy.clone() {
-            EffectivePolicy::from_stored(p)
-        } else if let Some(p) = thread_policy.clone() {
-            EffectivePolicy::from_stored(p)
-        } else if let Some(p) = room_policy.clone() {
-            EffectivePolicy::from_stored(p)
-        } else {
-            EffectivePolicy::default_policy()
-        };
+        let room_owner = self.room_owner(room)?;
+        let effective = resolve_effective_policy(
+            &room_owner,
+            room_policy.clone(),
+            thread_policy.clone(),
+            message_policy.clone(),
+        );
 
         let is_writer = self.member(room, true).is_ok();
         let allowed_for_caller = if self.human {
@@ -1763,6 +2121,7 @@ impl ContextTx<'_> {
         let mut pending = Vec::new();
         let mut failed = Vec::new();
         let mut expired = Vec::new();
+        let mut stopped = Vec::new();
         let mut missing = Vec::new();
         let mut turns_json = Vec::with_capacity(turn_rows.len());
 
@@ -1771,6 +2130,7 @@ impl ContextTx<'_> {
                 && turn
                     .open_permit_stamp
                     .is_some_and(|s| s <= self.at - PERMIT_LEASE_SECS);
+            let permit_closed = turn.status == "claimed" && turn.open_permit_stamp.is_none();
             let effective_status = if turn.status == "answered" {
                 "answered"
             } else if turn.status == "failed" {
@@ -1783,7 +2143,7 @@ impl ContextTx<'_> {
                 }
             } else if past_deadline {
                 "expired"
-            } else if lease_expired {
+            } else if lease_expired || permit_closed {
                 if turn.attempts >= task.max_retries {
                     "failed"
                 } else {
@@ -1795,6 +2155,8 @@ impl ContextTx<'_> {
 
             let last_error = if lease_expired && turn.last_error.is_none() {
                 Some("permit lease expired".to_owned())
+            } else if permit_closed && turn.last_error.is_none() {
+                Some("permit revoked".to_owned())
             } else {
                 turn.last_error
             };
@@ -1807,6 +2169,10 @@ impl ContextTx<'_> {
                 }
                 "expired" => {
                     expired.push(turn.actor.clone());
+                    missing.push(turn.actor.clone());
+                }
+                "stopped" => {
+                    stopped.push(turn.actor.clone());
                     missing.push(turn.actor.clone());
                 }
                 _ => {
@@ -1857,6 +2223,7 @@ impl ContextTx<'_> {
             "pending": pending,
             "failed": failed,
             "expired": expired,
+            "stopped": stopped,
             "missing": missing,
             "turns": turns_json,
         })))
@@ -1964,13 +2331,17 @@ impl ContextTx<'_> {
             "room owner or task creator required"
         );
 
-        let (thread_stopped, thread_auto): (Option<String>, bool) = self
+        let (thread_stopped, thread_auto, thread_expires): (Option<String>, bool, i64) = self
             .db
-            .prepare_cached("SELECT stopped, auto FROM threads WHERE root=?1")?
-            .query_row([root], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            .prepare_cached("SELECT stopped, auto, expires FROM threads WHERE root=?1")?
+            .query_row([root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
         ensure!(
             thread_stopped.is_none(),
             "thread stopped, cannot retry required task"
+        );
+        ensure!(
+            !(thread_auto && self.at >= thread_expires),
+            "approved thread expired"
         );
         ensure!(completed_at.is_none(), "required task already completed");
         ensure!(closed_reason.is_none(), "required task closed");
@@ -2103,24 +2474,33 @@ impl ContextTx<'_> {
         }
 
         if !thread_auto {
-            let granted_slots = reset_actors.len() as i64;
-            let (cur_budget, cur_tokens, cur_micros): (i64, i64, i64) = self
+            let spent: i64 = self
                 .db
-                .prepare_cached("SELECT budget, tokens, micros FROM threads WHERE root=?1")?
-                .query_row([root], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
-            let new_budget = (cur_budget + granted_slots).min(MAX_REQUIRED_BUDGET);
-            let added = (new_budget - cur_budget).max(0);
-            if added > 0 {
-                let new_tokens =
-                    (cur_tokens + added * CALL_TOKENS).min(MAX_REQUIRED_BUDGET * CALL_TOKENS);
-                let new_micros =
-                    (cur_micros + added * CALL_MICROS).min(MAX_REQUIRED_BUDGET * CALL_MICROS);
-                self.db
-                    .prepare_cached(
-                        "UPDATE threads SET budget=?1, tokens=?2, micros=?3 WHERE root=?4 AND auto=0 AND stopped IS NULL",
-                    )?
-                    .execute(params![new_budget, new_tokens, new_micros, root])?;
-            }
+                .prepare_cached("SELECT count(*) FROM permits WHERE root=?1")?
+                .query_row([root], |r| r.get(0))?;
+            let remaining_required: i64 = self
+                .db
+                .prepare_cached(
+                    "SELECT coalesce(sum(max(0, tk.max_retries - rt.attempts)), 0) \
+                     FROM required_turns rt \
+                     JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                     WHERE tk.root=?1 AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND rt.status='pending'",
+                )?
+                .query_row([root], |r| r.get(0))?;
+            let granted_slots = (reset_actors.len() as i64).max(remaining_required);
+            let needed_budget = (spent + granted_slots).min(MAX_REQUIRED_BUDGET);
+            let needed_remaining = (needed_budget - spent).max(0);
+            self.db
+                .prepare_cached(
+                    "UPDATE threads SET budget=max(budget,?1), tokens=max(tokens,?2), micros=max(micros,?3) \
+                     WHERE root=?4 AND auto=0 AND stopped IS NULL",
+                )?
+                .execute(params![
+                    needed_budget,
+                    needed_remaining * CALL_TOKENS,
+                    needed_remaining * CALL_MICROS,
+                    root
+                ])?;
         }
 
         self.record_policy_audit(
@@ -2183,7 +2563,18 @@ impl ContextTx<'_> {
                     "human stop"
                 } else {
                     if !self.human {
-                        self.ensure_responder_allowed(room, Some(root), None)?;
+                        let has_active_open: bool = self
+                            .db
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM permits WHERE actor=?1 AND root=?2 AND status='open' AND stamp>?3)",
+                            )?
+                            .query_row(
+                                params![self.actor, root, self.at - PERMIT_LEASE_SECS],
+                                |r| r.get(0),
+                            )?;
+                        if !has_active_open {
+                            self.ensure_responder_allowed(room, Some(root), Some(root))?;
+                        }
                     }
                     "human handoff"
                 };

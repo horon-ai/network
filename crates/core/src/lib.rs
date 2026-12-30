@@ -464,6 +464,7 @@ impl ContextTx<'_> {
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
                 )?
                 .execute([&id])?;
+                self.reconcile_revoked_required_turns(Some(&id), None)?;
                 db.prepare_cached(
                     "DELETE FROM room_keys WHERE recipient=?1 OR room IN (SELECT id FROM rooms WHERE owner=?1)",
                 )?
@@ -694,6 +695,8 @@ impl ContextTx<'_> {
                         "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2)",
                     )?
                     .execute(params![peer, room])?;
+                } else {
+                    self.reconcile_revoked_required_turns(Some(&peer), Some(&room))?;
                 }
             }
             Filter { peer, mode } => {

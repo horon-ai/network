@@ -271,13 +271,36 @@ impl ContextTx<'_> {
                 {
                     ensure!(original == room, "message ID already used");
                     let seq = row.seq;
+                    let msg_root = row.root;
                     let mut keys = RoomKeyCache::new(self, &room);
                     let old = decrypt_row(&mut keys, &room, row)?;
                     ensure!(
                         old["parent"] == json!(parent) && old["untrusted"] == data,
                         "message ID reused with different content"
                     );
-                    return Ok(json!({"seq": seq, "root": old["root"], "duplicate": true}));
+                    let dup_required = if self.human {
+                        self.verify_duplicate_send_policy(
+                            &room,
+                            seq,
+                            parent,
+                            msg_root,
+                            policy::SendPolicyOpts {
+                                responders,
+                                require_all,
+                                require,
+                                no_require,
+                                deadline,
+                                max_retries,
+                            },
+                        )?
+                    } else {
+                        None
+                    };
+                    let mut response = json!({"seq": seq, "root": old["root"], "duplicate": true});
+                    if let Some(req_summary) = dup_required {
+                        response["required"] = req_summary;
+                    }
+                    return Ok(response);
                 }
                 if room_e2ee && let Some(expected) = client_epoch {
                     ensure!(

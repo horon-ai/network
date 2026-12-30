@@ -226,7 +226,7 @@ enum Cmd {
         /// Override actor-to-adapter mapping (`actor=adapter`, repeatable).
         #[arg(long = "adapter", value_name = "ACTOR=KIND")]
         adapters: Vec<String>,
-        /// Seconds to wait before retrying failed required agents (0-30, default 2).
+        /// Seconds to wait before retrying failed required agents (2-30, default 2).
         #[arg(long, default_value_t = 2)]
         retry_wait: u64,
     },

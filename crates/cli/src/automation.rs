@@ -3,10 +3,24 @@ use anyhow::{Context, Result, bail, ensure};
 use horon_network_core::valid_id;
 use horon_network_sdk::{Action, Client, random_id};
 use serde_json::{Value, json};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 const MAX_COLLECT_ROUNDS: usize = 5;
+const MIN_COLLECT_RETRY_WAIT_SECS: u64 = 2;
 const MAX_COLLECT_RETRY_WAIT_SECS: u64 = 30;
+
+#[derive(Debug)]
+struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
 
 async fn reserve(c: &Client, room: &str, parent: i64, kind: &str) -> Result<String> {
     let lease = c
@@ -65,10 +79,13 @@ pub async fn adapter(
     let prompt = msg["untrusted"]["text"].as_str().context("missing text")?;
     let config = home.path("plugins.json");
     horon_network_adapters::validate_target(&config, kind, prompt).await?;
+    client.ensure_e2ee_send_ready(room).await?;
     let permit = reserve(&client, room, parent, "reply").await?;
     let answer = tokio::select! {
-        _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("cancelled")),
-        r=tokio::time::timeout(Duration::from_secs(90),horon_network_adapters::run(&config,kind,prompt))=>r.context("agent timeout").and_then(|v|v),
+        _ = tokio::signal::ctrl_c() => Err(anyhow::Error::new(Cancelled)),
+        r = tokio::time::timeout(Duration::from_secs(90), horon_network_adapters::run(&config, kind, prompt)) => {
+            r.context("agent timeout").and_then(|v| v)
+        }
     };
     let result = match answer {
         Ok(text) if !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0') => {
@@ -122,6 +139,18 @@ fn pending_required_actors(status: &Value) -> Vec<String> {
         })
         .collect()
 }
+fn turn_attempts(status: &Value) -> HashMap<String, i64> {
+    status["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|turn| {
+            let actor = turn["actor"].as_str()?;
+            let attempts = turn["attempts"].as_i64()?;
+            Some((actor.to_owned(), attempts))
+        })
+        .collect()
+}
 pub async fn collect(
     home: &Home,
     room: &str,
@@ -131,8 +160,8 @@ pub async fn collect(
 ) -> Result<Value> {
     ensure!(seq > 0, "use a positive message sequence");
     ensure!(
-        retry_wait <= MAX_COLLECT_RETRY_WAIT_SECS,
-        "retry-wait must be between 0 and {MAX_COLLECT_RETRY_WAIT_SECS} seconds"
+        (MIN_COLLECT_RETRY_WAIT_SECS..=MAX_COLLECT_RETRY_WAIT_SECS).contains(&retry_wait),
+        "retry-wait must be between {MIN_COLLECT_RETRY_WAIT_SECS} and {MAX_COLLECT_RETRY_WAIT_SECS} seconds to respect the relay cooldown"
     );
     let mut overrides = HashMap::new();
     for spec in adapters {
@@ -154,6 +183,7 @@ pub async fn collect(
 
     let admin = home.client("admin")?;
     let mut runs = Vec::new();
+    let mut non_retryable = HashSet::new();
     let mut final_status = admin
         .call(Action::RequiredStatus {
             room: room.into(),
@@ -172,10 +202,15 @@ pub async fn collect(
                 })
                 .await?;
         }
-        let pending = pending_required_actors(&final_status);
+        let pending: Vec<String> = pending_required_actors(&final_status)
+            .into_iter()
+            .filter(|actor| !non_retryable.contains(actor))
+            .collect();
         if pending.is_empty() {
             break;
         }
+        let prev_attempts = turn_attempts(&final_status);
+        let mut round_errors = Vec::new();
         for actor in pending {
             let kind = overrides
                 .get(&actor)
@@ -188,12 +223,17 @@ pub async fn collect(
                     "ok": true,
                     "seq": replied["seq"],
                 })),
-                Err(err) => runs.push(json!({
-                    "actor": actor,
-                    "kind": kind,
-                    "ok": false,
-                    "error": format!("{err:#}"),
-                })),
+                Err(err) if err.is::<Cancelled>() => return Err(err),
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    round_errors.push((actor.clone(), msg.clone()));
+                    runs.push(json!({
+                        "actor": actor,
+                        "kind": kind,
+                        "ok": false,
+                        "error": msg,
+                    }));
+                }
             }
         }
         final_status = admin
@@ -203,15 +243,30 @@ pub async fn collect(
                 message: Some(seq),
             })
             .await?;
-        let remaining = pending_required_actors(&final_status);
+        let new_attempts = turn_attempts(&final_status);
+        for (actor, msg) in round_errors {
+            let prev = prev_attempts.get(&actor).copied().unwrap_or(0);
+            let curr = new_attempts.get(&actor).copied().unwrap_or(0);
+            if curr == prev && !msg.contains("cooldown") {
+                non_retryable.insert(actor);
+            }
+        }
+        let remaining: Vec<String> = pending_required_actors(&final_status)
+            .into_iter()
+            .filter(|actor| !non_retryable.contains(actor))
+            .collect();
         if remaining.is_empty() || round + 1 >= MAX_COLLECT_ROUNDS {
             break;
         }
-        if retry_wait > 0 {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => bail!("cancelled"),
-                _ = tokio::time::sleep(Duration::from_secs(retry_wait)) => {}
-            }
+        if final_status["deadline"]
+            .as_i64()
+            .is_some_and(|d| horon_network_sdk::now().saturating_add(retry_wait as i64) >= d)
+        {
+            break;
+        }
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Err(anyhow::Error::new(Cancelled)),
+            _ = tokio::time::sleep(Duration::from_secs(retry_wait)) => {}
         }
     }
 
@@ -299,6 +354,7 @@ async fn handle(home: &Home, client: &Client, name: &str, args: Value) -> Result
                 !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
                 "invalid message length"
             );
+            client.ensure_e2ee_send_ready(room).await?;
             let permit = reserve(client, room, parent, "reply").await?;
             let result = client
                 .call(response(room.into(), parent, text.into(), permit.clone()))
