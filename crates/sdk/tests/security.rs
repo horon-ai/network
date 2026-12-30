@@ -743,3 +743,121 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
         );
     }
 }
+
+#[tokio::test]
+async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_restart() {
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let zoe_id = Identity::generate();
+    let zoe_bytes = serde_json::to_vec(&zoe_id).unwrap();
+    let zoe_fp = zoe_id.public().fingerprint();
+    let alice_id = Identity::generate();
+    let alice_fp = alice_id.public().fingerprint();
+    let aaron_id = Identity::generate();
+    let aaron_fp = aaron_id.public().fingerprint();
+
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    for (id, fp) in [("zoe", zoe_fp), ("alice", alice_fp), ("aaron", aaron_fp)] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: fp,
+                human: true,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let zoe = Client::new(endpoint.clone(), "zoe".into(), zoe_id).unwrap();
+    let alice = Client::new(endpoint.clone(), "alice".into(), alice_id).unwrap();
+    let aaron = Client::new(endpoint.clone(), "aaron".into(), aaron_id).unwrap();
+
+    // Zoe (alphabetically after Alice & Aaron) owns an E2EE room.
+    zoe.call(Action::Create {
+        room: "zoe-vault".into(),
+        e2ee: true,
+    })
+    .await
+    .unwrap();
+    zoe.call(Action::Invite {
+        room: "zoe-vault".into(),
+        peer: "alice".into(),
+    })
+    .await
+    .unwrap();
+    alice
+        .call(Action::Join {
+            room: "zoe-vault".into(),
+        })
+        .await
+        .unwrap();
+    zoe.call(Action::Send {
+        room: "zoe-vault".into(),
+        text: "zoe-msg-1".into(),
+        parent: None,
+        id: Some("z1".into()),
+        permit: None,
+        link: None,
+        attachment: None,
+        ciphertext: None,
+    })
+    .await
+    .unwrap();
+
+    // Simulate a fresh CLI process for Zoe (empty in-memory key cache) adding Aaron later.
+    let zoe_restarted = Client::new(
+        endpoint,
+        "zoe".into(),
+        serde_json::from_slice(&zoe_bytes).unwrap(),
+    )
+    .unwrap();
+    zoe_restarted
+        .call(Action::Invite {
+            room: "zoe-vault".into(),
+            peer: "aaron".into(),
+        })
+        .await
+        .unwrap();
+    aaron
+        .call(Action::Join {
+            room: "zoe-vault".into(),
+        })
+        .await
+        .unwrap();
+    zoe_restarted
+        .call(Action::Send {
+            room: "zoe-vault".into(),
+            text: "zoe-msg-2".into(),
+            parent: None,
+            id: Some("z2".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+
+    // Both Alice and Aaron decrypt both messages under the single consistent epoch-1 key.
+    for client in [&alice, &aaron, &zoe_restarted] {
+        let hist = client
+            .call(Action::History {
+                room: "zoe-vault".into(),
+                after: 0,
+                thread: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(hist[0]["decrypted"], true);
+        assert_eq!(hist[0]["untrusted"]["text"], "zoe-msg-1");
+        assert_eq!(hist[1]["decrypted"], true);
+        assert_eq!(hist[1]["untrusted"]["text"], "zoe-msg-2");
+    }
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}

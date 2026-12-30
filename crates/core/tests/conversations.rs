@@ -628,7 +628,10 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
         .is_err()
     );
 
-    // Owner publishes wrapped room key; non-owner publish is rejected.
+    // Owner must publish its own wrapped key first; non-owner or premature member publish is rejected.
+    let wrapped_admin =
+        horon_network_crypto::wrap_room_key(&admin, &admin.public(), "vault", 1, &room_key)
+            .unwrap();
     let wrapped =
         horon_network_crypto::wrap_room_key(&admin, &alice.public(), "vault", 1, &room_key)
             .unwrap();
@@ -642,6 +645,24 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
         )
         .is_err()
     );
+    assert!(
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            202,
+            json!({"op":"publish_key","room":"vault","epoch":1,"recipient":"alice","wrapped":serde_json::to_value(&wrapped).unwrap()})
+        )
+        .is_err()
+    );
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        202,
+        json!({"op":"publish_key","room":"vault","epoch":1,"recipient":"admin","wrapped":serde_json::to_value(&wrapped_admin).unwrap()}),
+    )
+    .unwrap();
     send_req(
         &mut db,
         &admin,

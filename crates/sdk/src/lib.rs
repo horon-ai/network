@@ -266,48 +266,73 @@ impl Client {
             }));
         }
 
-        // Room owner ensures a key exists for current_epoch and wraps it for active members.
+        // Room owner persists its own wrapped epoch key FIRST before distributing to any other
+        // member, preventing split-brain keys if a crash or network drop interrupts sync mid-way.
+        let owner_has_key_on_relay = info["members"].as_array().is_some_and(|members| {
+            members.iter().any(|m| {
+                m["id"].as_str() == Some(self.actor.as_str())
+                    && m["has_current_key"].as_bool() == Some(true)
+            })
+        });
         let epoch_key = {
-            let mut cache = self.e2ee.lock().await;
+            let cache = self.e2ee.lock().await;
             if let Some(existing) = cache.keys.get(&(room.to_owned(), current_epoch)) {
                 Zeroizing::new(**existing)
             } else {
-                let fresh = Zeroizing::new(random_key());
-                cache
-                    .keys
-                    .insert((room.to_owned(), current_epoch), Zeroizing::new(*fresh));
-                fresh
+                Zeroizing::new(random_key())
             }
         };
 
         let mut published = 0usize;
+        if !owner_has_key_on_relay {
+            let wrapped_self = wrap_room_key(
+                &self.identity,
+                &self.identity.public(),
+                room,
+                current_epoch,
+                &epoch_key,
+            )?;
+            self.raw_call(Action::PublishKey {
+                room: room.to_owned(),
+                epoch: current_epoch,
+                recipient: self.actor.clone(),
+                wrapped: serde_json::to_value(&wrapped_self)?,
+            })
+            .await?;
+            self.e2ee
+                .lock()
+                .await
+                .keys
+                .insert((room.to_owned(), current_epoch), Zeroizing::new(*epoch_key));
+            published += 1;
+        }
+
         let mut pending_members = Vec::new();
         if let Some(members) = info["members"].as_array() {
             for member in members {
                 let role = member["role"].as_str().unwrap_or("");
-                if role == "invited" || member["has_current_key"].as_bool() == Some(true) {
+                let member_id = member["id"].as_str().context("missing member id")?;
+                if member_id == self.actor
+                    || role == "invited"
+                    || member["has_current_key"].as_bool() == Some(true)
+                {
                     continue;
                 }
-                let member_id = member["id"].as_str().context("missing member id")?;
                 let expected_fp = member["fingerprint"]
                     .as_str()
                     .context("missing member fingerprint")?;
-                let recipient_pub = if member_id == self.actor {
-                    self.identity.public()
-                } else if member["public"].is_null() {
+                if member["public"].is_null() {
                     pending_members.push(member_id.to_owned());
                     continue;
-                } else {
-                    let parsed: Public = serde_json::from_value(member["public"].clone())
-                        .context("invalid member public key")?;
-                    ensure!(
-                        parsed.fingerprint() == expected_fp,
-                        Rejected(format!(
-                            "member '{member_id}' public key does not match pinned fingerprint"
-                        ))
-                    );
-                    parsed
-                };
+                }
+                let recipient_pub: Public = serde_json::from_value(member["public"].clone())
+                    .context("invalid member public key")?;
+                ensure!(
+                    recipient_pub.fingerprint() == expected_fp,
+                    Rejected(format!(
+                        "member '{member_id}' public key does not match pinned fingerprint"
+                    ))
+                );
                 let wrapped = wrap_room_key(
                     &self.identity,
                     &recipient_pub,

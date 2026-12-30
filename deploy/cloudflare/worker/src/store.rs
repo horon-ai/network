@@ -1772,6 +1772,25 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .col(0)?
                     .as_bool()?;
                 ensure!(active_member, "recipient must be a joined room member");
+                if recipient != me {
+                    let owner_persisted = self
+                        .db
+                        .exec(
+                            "SELECT EXISTS(SELECT 1 FROM room_keys WHERE room=?1 AND epoch=?2 AND recipient=?3)",
+                            &[
+                                SqlVal::from(room.as_str()),
+                                SqlVal::from(epoch),
+                                SqlVal::from(me),
+                            ],
+                        )?
+                        .single()?
+                        .col(0)?
+                        .as_bool()?;
+                    ensure!(
+                        owner_persisted,
+                        "publish the room owner's wrapped key for this epoch first"
+                    );
+                }
                 let parsed: WrappedRoomKey = serde_json::from_value(wrapped)?;
                 let bytes = serde_json::to_vec(&parsed)?;
                 ensure!(
@@ -2237,11 +2256,43 @@ mod tests {
         );
         assert!(bad.get("error").is_some());
 
-        // Wrap room key with X-Wing + ML-DSA-65, publish, unwrap as Alice, send & decrypt ciphertext.
+        // Wrap room key with X-Wing + ML-DSA-65: server enforces owner-first key persistence
+        // before distributing to members, preventing split-brain keys after crashes.
         let room_key = random_key();
+        let wrapped_admin =
+            horon_network_crypto::wrap_room_key(&admin, &admin.public(), "vault", 1, &room_key)
+                .unwrap();
         let wrapped =
             horon_network_crypto::wrap_room_key(&admin, &alice.public(), "vault", 1, &room_key)
                 .unwrap();
+        let (early_pub, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::PublishKey {
+                room: "vault".into(),
+                epoch: 1,
+                recipient: "alice".into(),
+                wrapped: serde_json::to_value(&wrapped).unwrap(),
+            },
+            now + 2,
+        );
+        assert!(early_pub.get("error").is_some());
+        let (pub_owner, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::PublishKey {
+                room: "vault".into(),
+                epoch: 1,
+                recipient: "admin".into(),
+                wrapped: serde_json::to_value(&wrapped_admin).unwrap(),
+            },
+            now + 2,
+        );
+        assert_eq!(pub_owner["result"]["recipient"], "admin");
         let (pub_res, _) = sealed_call(
             &store,
             &relay,

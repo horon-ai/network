@@ -720,6 +720,17 @@ impl ContextTx<'_> {
                     )?
                     .query_row(params![room, recipient], |r| r.get(0))?;
                 ensure!(active_member, "recipient must be a joined room member");
+                if recipient != me {
+                    let owner_persisted: bool = db
+                        .prepare_cached(
+                            "SELECT EXISTS(SELECT 1 FROM room_keys WHERE room=?1 AND epoch=?2 AND recipient=?3)",
+                        )?
+                        .query_row(params![room, epoch, me], |r| r.get(0))?;
+                    ensure!(
+                        owner_persisted,
+                        "publish the room owner's wrapped key for this epoch first"
+                    );
+                }
                 let parsed: WrappedRoomKey = serde_json::from_value(wrapped)?;
                 let bytes = serde_json::to_vec(&parsed)?;
                 ensure!(
