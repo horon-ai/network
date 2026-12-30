@@ -296,20 +296,22 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
         .or_else(|| home.endpoint().ok().map(|ep| ep.url))
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
     let trimmed = raw.trim_end_matches('/');
-    let mut builder = reqwest::Client::builder()
+    let base_builder = reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(2))
         .timeout(Duration::from_secs(3));
-    let target_url = if let Some(socket) = trimmed.strip_prefix("unix:") {
+    let (builder, target_url) = if let Some(socket) = trimmed.strip_prefix("unix:") {
         #[cfg(unix)]
         {
             ensure!(
                 socket.starts_with('/') && !socket.chars().any(char::is_control),
                 "use an absolute Unix socket path"
             );
-            builder = builder.unix_socket(PathBuf::from(socket));
-            "http://localhost/health".to_owned()
+            (
+                base_builder.unix_socket(PathBuf::from(socket)),
+                "http://localhost/health".to_owned(),
+            )
         }
         #[cfg(not(unix))]
         {
@@ -333,7 +335,10 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
                 && parsed.fragment().is_none(),
             "health URL must use http/https without credentials, query, or fragment"
         );
-        format!("{}/health", normalized.trim_end_matches('/'))
+        (
+            base_builder,
+            format!("{}/health", normalized.trim_end_matches('/')),
+        )
     };
     let client = builder.build().context("cannot initialize HTTP client")?;
     let mut response = client
