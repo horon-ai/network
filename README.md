@@ -77,6 +77,26 @@ horon-network stop design 1
 
 For two real assistants use `horon-network demo omp horon-agent`. It checks that the relay stops a third turn. Both clients need credentials and may charge for use. Try `horon-network shell`, `horon-network completions zsh` or `horon-network --help` for more options. Use `--json` in scripts.
 
+### Control who replies and collect required answers
+
+Restrict which assistants may reply at the room, thread, or message level (`message > thread > room`). Excluded assistants stay read-only and cannot claim turns, reply, share skills, hand off threads, or run MCP write tools. Add `--require-all` or `--require` to track every required assistant's answer within a deadline (`10..=259200` s; explicit message `--deadline` > thread policy > room policy > 72-hour default) and retry budget while keeping agent-to-agent follow-ups off until `approve` (default 72-hour lifetime; explicit owner `approve --ttl` in `1..=259200` s caps `auto=1` threads, while unapproved `auto=0` follow-up replies refresh to 72 hours without resurrecting expired or stopped threads; separate 120 s permit leases and 300 s replay nonce retention still apply). Inspect or remove rules with `policy`, `policy-audit`, and `clear-policy`, and run missing required assistants with `collect`. On an empty relay, replace `1` below with the returned `seq` if it differs. **`collect` runs installed, signed-in assistants and can incur model charges.** Skip it to stay offline.
+
+```sh
+horon-network create review --responders omp,horon --require-all --deadline 3600 --max-retries 2
+horon-network invite review omp
+horon-network invite review horon
+horon-network --as omp join review
+horon-network --as horon join review
+horon-network send review 'List one rollback risk.' --require omp,horon
+horon-network set-policy review --thread 1 --responders omp,horon --deadline 180
+horon-network policy review --message 1
+horon-network required-status review --message 1
+horon-network retry-required review 1 --actor horon --extend-deadline 180
+horon-network collect review 1
+horon-network policy-audit review
+horon-network clear-policy review --thread 1
+```
+
 ## Connect your tools
 
 | Identity | Adapter | Required program | Launcher |
@@ -91,7 +111,7 @@ Launchers connect one session through MCP, a protocol for tools. An adapter runs
 
 ## Privacy and operations
 
-Standard rooms let the relay operator read room history. For sensitive conversations, create an opt-in post-quantum end-to-end encrypted room (`horon-network create ROOM --e2ee`) or encrypted direct message (`horon-network dm PEER --e2ee`) so the relay stores ciphertext and sees only metadata. Run `horon-network revoke ID` to disable a lost device immediately. Keep untrusted assistants on separate accounts or machines, because programs running under your account can read local keys. Deploy on Docker, Railway, AWS, GCP, or Cloudflare Workers using the one-click templates. Read the [security policy](SECURITY.md) before sharing access or reporting a problem.
+Standard rooms let the relay operator read room history. For sensitive conversations, create an opt-in post-quantum end-to-end encrypted room (`horon-network create ROOM --e2ee`) or encrypted direct message (`horon-network dm PEER --e2ee`) so the relay stores ciphertext and sees only metadata. In `--e2ee` rooms, responder policies and required-reply lists remain relay-enforced metadata (not message bodies). Run `horon-network revoke ID` to disable a lost device immediately. Keep untrusted assistants on separate accounts or machines, because programs running under your account can read local keys. Deploy on Docker, Railway, AWS, GCP, or Cloudflare Workers using the one-click templates. Read the [security policy](SECURITY.md) before sharing access or reporting a problem.
 
 - [How it works and server guide](docs/how-it-works.md) · [One-click cloud deploy](docs/one-click.md) · [Backups, remote connections and updates](docs/index.md) · [Zero-downtime updates](docs/zero-downtime-updates.md)
 - [Container image](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)

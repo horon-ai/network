@@ -419,3 +419,71 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
     assert_eq!(report["hosts"]["claude"]["status"], "preserved");
     assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), huge);
 }
+
+#[test]
+fn restore_staged_binary_restores_or_removes_previous_without_candidate_trace() {
+    use horon_network_setup::{file_sha256, previous_binary, restore_staged_binary};
+
+    let (temp, bin_a, home) = fixture();
+    let bin_b = temp.path().join("bin-b");
+    let bin_c = temp.path().join("bin-c");
+    fs::write(&bin_b, b"v2").unwrap();
+    fs::write(&bin_c, b"rejected-candidate").unwrap();
+    let sha_c = file_sha256(&bin_c).unwrap();
+
+    // Case 1: Fresh install (A) -> failed candidate (C) with no prior previous.
+    install(&home, &bin_a, ENDPOINT).unwrap();
+    update(&home, &bin_c, &sha_c).unwrap();
+    let (staged_a_path, staged_a_sha) = previous_binary(&home).unwrap().unwrap();
+    assert_eq!(staged_a_sha, V1_SHA256);
+
+    restore_staged_binary(&home, &staged_a_path, V1_SHA256, None).unwrap();
+    assert_eq!(file_sha256(&binary(&home)).unwrap(), V1_SHA256);
+    assert!(previous_binary(&home).unwrap().is_none());
+    assert!(
+        !home
+            .join(format!("setup/previous{}", std::env::consts::EXE_SUFFIX))
+            .exists()
+    );
+    assert!(
+        !fs::read_to_string(home.join("setup/manifest.json"))
+            .unwrap()
+            .contains(&sha_c),
+        "manifest must retain zero trace of rejected candidate"
+    );
+
+    // Case 2: Upgrade A -> B, then failed candidate C preserves A in setup/previous.
+    update(&home, &bin_b, V2_SHA256).unwrap();
+    let prior_copy = temp.path().join("prior-a-copy");
+    fs::copy(previous_binary(&home).unwrap().unwrap().0, &prior_copy).unwrap();
+    update(&home, &bin_c, &sha_c).unwrap();
+    let (staged_b_path, staged_b_sha) = previous_binary(&home).unwrap().unwrap();
+    assert_eq!(staged_b_sha, V2_SHA256);
+
+    restore_staged_binary(
+        &home,
+        &staged_b_path,
+        V2_SHA256,
+        Some((&prior_copy, V1_SHA256)),
+    )
+    .unwrap();
+    assert_eq!(file_sha256(&binary(&home)).unwrap(), V2_SHA256);
+    let (restored_prev_path, restored_prev_sha) = previous_binary(&home).unwrap().unwrap();
+    assert_eq!(restored_prev_sha, V1_SHA256);
+    assert_eq!(file_sha256(&restored_prev_path).unwrap(), V1_SHA256);
+    assert!(
+        !fs::read_to_string(home.join("setup/manifest.json"))
+            .unwrap()
+            .contains(&sha_c)
+    );
+
+    // Symlink source paths are rejected without modifying managed binaries.
+    #[cfg(unix)]
+    {
+        let link_bin = temp.path().join("link-bin");
+        std::os::unix::fs::symlink(&prior_copy, &link_bin).unwrap();
+        assert!(restore_staged_binary(&home, &link_bin, V1_SHA256, None).is_err());
+        assert_eq!(file_sha256(&binary(&home)).unwrap(), V2_SHA256);
+        assert_eq!(previous_binary(&home).unwrap().unwrap().1, V1_SHA256);
+    }
+}

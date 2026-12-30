@@ -29,6 +29,9 @@ impl ContextTx<'_> {
         match action {
             Share { room, manifest } => {
                 self.member(&room, true)?;
+                if !self.human {
+                    self.ensure_responder_allowed(&room, None, None)?;
+                }
                 let s: Skill = serde_json::from_value(manifest)?;
                 ensure!(
                     s.metadata.permission == Permission::None

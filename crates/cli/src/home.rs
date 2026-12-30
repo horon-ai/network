@@ -338,6 +338,13 @@ impl Home {
             )?;
         }
         let installed = horon_network_setup::install(&self.0, &std::env::current_exe()?, &ep.url)?;
+        if let Some(sha) = installed["sha256"].as_str() {
+            let mut state = horon_network_setup::UpgradeState::load(&self.0)?;
+            state.current_version = Some(env!("CARGO_PKG_VERSION").to_owned());
+            state.current_sha256 = Some(sha.to_owned());
+            state.current_schema_version = u32::try_from(horon_network_core::SCHEMA_VERSION).ok();
+            state.save(&self.0)?;
+        }
         write(&path, &ep, true)?;
         drop(store);
         if !no_start {
@@ -640,13 +647,21 @@ impl Home {
         self.await_stop().await
     }
     pub async fn await_stop(&self) -> Result<()> {
-        for _ in 0..120 {
+        self.await_stop_within(Duration::from_secs(6)).await
+    }
+    pub async fn await_stop_within(&self, timeout: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
             if self.is_daemon_stopped() {
                 return Ok(());
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                bail!("waiting for the daemon to close its database timed out");
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            tokio::time::sleep(remaining.min(Duration::from_millis(50))).await;
         }
-        bail!("waiting for the daemon to close its database timed out")
     }
     pub fn backup(&self, to: &Path) -> Result<Value> {
         let tmp = tempfile::tempdir_in(&self.0)?;
@@ -846,5 +861,45 @@ impl Home {
             rejected.push(json!({"id":id.to_string_lossy(),"reason":reason}));
         }
         Ok(json!({"sent":sent,"rejected":rejected}))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Home;
+    use std::time::{Duration, Instant};
+
+    #[tokio::test]
+    async fn await_stop_within_honors_custom_timeout_and_observes_release() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = Home(dir.path().join("node"));
+        home.prepare().unwrap();
+
+        // While daemon.lock is held, a short custom timeout fails promptly rather than waiting 6s.
+        let lock = home.exclusive("daemon.lock").unwrap();
+        let started = Instant::now();
+        let err = home
+            .await_stop_within(Duration::from_millis(120))
+            .await
+            .unwrap_err();
+        let elapsed = started.elapsed();
+        assert!(
+            err.to_string().contains("timed out"),
+            "expected timeout error, got: {err:#}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(100) && elapsed < Duration::from_secs(2),
+            "expected custom ~120ms timeout (not hardcoded 6s), got {elapsed:?}"
+        );
+
+        // Once the lock is released within the budget, await_stop_within returns Ok promptly.
+        let releaser = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            drop(lock);
+        });
+        home.await_stop_within(Duration::from_secs(2))
+            .await
+            .unwrap();
+        releaser.await.unwrap();
     }
 }

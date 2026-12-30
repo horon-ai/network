@@ -29,7 +29,9 @@ struct Cli {
     home: Option<PathBuf>,
     /// Sign requests as this locally provisioned identity.
     #[arg(
+        id = "as_actor",
         long = "as",
+        value_name = "ACTOR",
         global = true,
         env = "HORON_NETWORK_ACTOR",
         default_value = "admin"
@@ -216,6 +218,17 @@ enum Cmd {
         kind: String,
         room: String,
         parent: i64,
+    },
+    /// Invoke adapters for all missing required agents on a message with bounded retries.
+    Collect {
+        room: String,
+        seq: i64,
+        /// Override actor-to-adapter mapping (`actor=adapter`, repeatable).
+        #[arg(long = "adapter", value_name = "ACTOR=KIND")]
+        adapters: Vec<String>,
+        /// Seconds to wait before retrying failed required agents (2-30, default 2).
+        #[arg(long, default_value_t = 2)]
+        retry_wait: u64,
     },
     /// Run two real agents and verify that a third invocation is refused.
     Demo {
@@ -609,6 +622,12 @@ async fn execute(
         Adapter { kind, room, parent } => {
             automation::adapter(home, actor, &kind, &room, parent).await
         }
+        Collect {
+            room,
+            seq,
+            adapters,
+            retry_wait,
+        } => automation::collect(home, &room, seq, &adapters, retry_wait).await,
         Demo { first, second } => automation::demo(home, &first, &second).await,
         Mcp => {
             automation::mcp(home.clone(), actor).await?;

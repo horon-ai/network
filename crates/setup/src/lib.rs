@@ -444,6 +444,134 @@ pub fn previous_binary(home: &Path) -> Result<Option<(PathBuf, String)>> {
     Ok(Some((path, sha256)))
 }
 
+/// Atomically restores `home/bin/horon-network[.exe]` from `restored_bin_path` after verifying it
+/// is a regular non-symlink file matching `expected_restored_sha256`, without moving the rejected
+/// candidate into `home/setup/previous[.exe]`.
+///
+/// When `prior_previous` is `Some((prior_path, prior_sha))`, verifies and atomically restores that
+/// prior rollback target to `home/setup/previous[.exe]`. When `None`, removes
+/// `home/setup/previous[.exe]` if present. Updates `home/setup/manifest.json` so neither record
+/// retains any trace of the rejected candidate.
+///
+/// # Errors
+///
+/// Fails without modifying managed files if setup is not installed, `home_dir` or any source path
+/// is a symlink or non-regular file, any digest mismatches, or a managed path was modified outside
+/// setup.
+pub fn restore_staged_binary(
+    home_dir: &Path,
+    restored_bin_path: &Path,
+    expected_restored_sha256: &str,
+    prior_previous: Option<(&Path, &str)>,
+) -> Result<()> {
+    ensure!(
+        expected_restored_sha256.len() == 64
+            && expected_restored_sha256
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit()),
+        "expected_restored_sha256 must be 64 hexadecimal characters"
+    );
+    if let Some((_, prior_sha)) = prior_previous {
+        ensure!(
+            prior_sha.len() == 64 && prior_sha.bytes().all(|b| b.is_ascii_hexdigit()),
+            "expected prior_previous sha256 must be 64 hexadecimal characters"
+        );
+    }
+    let (home, _) = absolute_home(home_dir)?;
+    let home_meta = fs::symlink_metadata(&home)
+        .with_context(|| format!("cannot inspect {}", home.display()))?;
+    ensure!(
+        !home_meta.file_type().is_symlink() && home_meta.is_dir(),
+        "{} must be a real directory, not a symlink",
+        home.display()
+    );
+    let not_installed = "no setup found in this home; run install first";
+    ensure!(managed(&home, MANIFEST)?.is_file(), not_installed);
+    let _lock = lock(&home)?;
+    let mut manifest = load_manifest(&home)?.context(not_installed)?;
+
+    let binary = binary_name("bin/horon-network");
+    let binary_path = managed(&home, &binary)?;
+    let current = digest(&binary_path)?;
+    if let Some(current) = &current {
+        ensure!(
+            manifest.owns_file(&binary, current),
+            "{} was modified after setup; refusing to replace it",
+            binary_path.display()
+        );
+    }
+
+    let prev_relative = binary_name("setup/previous");
+    let prev_path = managed(&home, &prev_relative)?;
+    let current_prev = digest(&prev_path)?;
+    if let Some(current_prev) = &current_prev {
+        ensure!(
+            manifest.owns_file(&prev_relative, current_prev),
+            "{} was modified outside setup; refusing to replace it",
+            prev_path.display()
+        );
+    }
+
+    let (staged_bin, restored_sha) = stage_regular_non_symlink(&binary_path, restored_bin_path)?;
+    ensure!(
+        restored_sha.eq_ignore_ascii_case(expected_restored_sha256),
+        "checksum mismatch: {} has SHA-256 {restored_sha}",
+        restored_bin_path.display()
+    );
+
+    let staged_prev = if let Some((prior_path, prior_sha)) = prior_previous {
+        let (staged, actual_sha) = stage_regular_non_symlink(&prev_path, prior_path)?;
+        ensure!(
+            actual_sha.eq_ignore_ascii_case(prior_sha),
+            "checksum mismatch: {} has SHA-256 {actual_sha}",
+            prior_path.display()
+        );
+        Some((staged, actual_sha))
+    } else {
+        None
+    };
+
+    // Persist transitional ownership first so an interruption mid-swap leaves setup in control.
+    manifest.record_file(&binary, &restored_sha, current);
+    if let Some((_, actual_prior_sha)) = &staged_prev {
+        manifest.record_file(&prev_relative, actual_prior_sha, current_prev.clone());
+    }
+    save_manifest(&home, &manifest)?;
+
+    commit(staged_bin, &binary_path)?;
+    let final_prev_sha = if let Some((staged_p, actual_prior_sha)) = staged_prev {
+        commit(staged_p, &prev_path)?;
+        Some(actual_prior_sha)
+    } else {
+        if current_prev.is_some() {
+            let _ = remove(&prev_path)?;
+        }
+        None
+    };
+
+    // Finalize manifest with zero trace of the rejected candidate.
+    manifest.files.insert(
+        binary,
+        Record::File {
+            sha256: restored_sha,
+            prior: None,
+        },
+    );
+    if let Some(prev_sha) = final_prev_sha {
+        manifest.files.insert(
+            prev_relative,
+            Record::File {
+                sha256: prev_sha,
+                prior: None,
+            },
+        );
+    } else {
+        manifest.files.remove(&prev_relative);
+    }
+    save_manifest(&home, &manifest)?;
+    Ok(())
+}
+
 /// Acquires a non-blocking exclusive upgrade lock (`home/upgrade.lock`) to prevent concurrent
 /// upgrades or rollbacks.
 pub fn acquire_upgrade_lock(home: &Path) -> Result<File> {
@@ -882,6 +1010,17 @@ fn temporary_beside(path: &Path) -> Result<NamedTempFile> {
         .with_context(|| format!("cannot create {}", directory.display()))?;
     NamedTempFile::new_in(directory)
         .with_context(|| format!("cannot write in {}", directory.display()))
+}
+
+fn stage_regular_non_symlink(destination: &Path, source: &Path) -> Result<(NamedTempFile, String)> {
+    let context = || format!("cannot copy {}", source.display());
+    let meta = fs::symlink_metadata(source).with_context(context)?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "{} must be a regular non-symlink file",
+        source.display()
+    );
+    stage(destination, source)
 }
 
 /// Copies an executable next to its destination and returns it with its digest.

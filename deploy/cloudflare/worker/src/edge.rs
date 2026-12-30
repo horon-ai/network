@@ -13,9 +13,9 @@ use worker::*;
 use zeroize::Zeroizing;
 
 use crate::{
-    protocol::{AuditEvent, MAX_PACKET, PROTOCOL_VERSION},
+    protocol::{AuditEvent, MAX_PACKET},
     sql_db::DoSqlDb,
-    store::{CloudflareStore, parse_store_key, valid_hash},
+    store::{CloudflareStore, health_payload, parse_store_key, valid_hash},
 };
 
 const DEFAULT_RELAY_OBJECT_NAME: &str = "primary";
@@ -135,14 +135,7 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     let method = req.method();
 
     if method == Method::Get && path == "/health" {
-        let resp = Response::from_json(&json!({
-            "ok": true,
-            "draining": false,
-            "version": env!("CARGO_PKG_VERSION"),
-            "protocol": { "min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION },
-            "runtime": "cloudflare-workers",
-            "durable_object": "RelayObject"
-        }))?;
+        let resp = Response::from_json(&health_payload())?;
         return with_security_headers(resp);
     }
 

@@ -19,12 +19,16 @@
 //! | `configured_tools` | none |
 //! | `skill_run` | `room: string`, `parent: integer`, `name: string`, `version: string`, `input: string` |
 //! | `tool_call` | `room: string`, `parent: integer`, `server: string`, `tool: string`, `arguments: object` |
+//! | `reply_policy` | `room: string`, `thread?: integer`, `message?: integer` |
+//! | `required_status` | `room: string`, `thread?: integer`, `message?: integer` |
 //!
-//! `parent` must be a positive 64-bit signed integer (`1..=i64::MAX`), `after`
+//! `parent`, `thread`, and `message` must be positive 64-bit signed integers
+//! (`1..=i64::MAX`), `thread` and `message` are mutually exclusive, `after`
 //! must be a non-negative 64-bit signed integer (`0..=i64::MAX`), identifiers
 //! and `text` are non-empty, and extra arguments are rejected. The handler
 //! receives the tool name and the validated arguments object. **The handler
-//! owns authorization and budgets**: this crate grants nothing by itself.
+//! owns authorization, reply policies, and budgets**: this crate grants nothing
+//! by itself.
 //!
 //! Handler contract:
 //!

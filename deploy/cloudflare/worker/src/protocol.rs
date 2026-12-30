@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub const MAX_PACKET: usize = 256 * 1024;
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_MESSAGE_TTL_SECS: i64 = 72 * 60 * 60;
 
 fn default_capability() -> String {
     "chat".to_owned()
@@ -17,7 +18,7 @@ fn default_depth() -> i64 {
     4
 }
 fn default_ttl() -> i64 {
-    300
+    DEFAULT_MESSAGE_TTL_SECS
 }
 fn default_tokens() -> i64 {
     32_768
@@ -27,6 +28,9 @@ fn default_micros() -> i64 {
 }
 fn default_claim_kind() -> String {
     "reply".to_owned()
+}
+const fn default_policy_audit_limit() -> i64 {
+    50
 }
 
 /// Wire-compatible authenticated client request (`horon-network-core::Request`).
@@ -69,6 +73,14 @@ pub enum Action {
         room: String,
         #[serde(default)]
         e2ee: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responders: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<i64>,
     },
     Dm {
         peer: String,
@@ -104,6 +116,18 @@ pub enum Action {
         ciphertext: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responders: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_require: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<i64>,
     },
     History {
         room: String,
@@ -193,6 +217,59 @@ pub enum Action {
         recipient: String,
         wrapped: Value,
     },
+    SetPolicy {
+        room: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responders: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_all: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_require: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<i64>,
+    },
+    ClearPolicy {
+        room: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+    },
+    Policy {
+        room: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+    },
+    PolicyAudit {
+        room: String,
+        #[serde(default = "default_policy_audit_limit")]
+        limit: i64,
+    },
+    RequiredStatus {
+        room: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+    },
+    RetryRequired {
+        room: String,
+        seq: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extend_deadline: Option<i64>,
+    },
     Shutdown,
 }
 
@@ -232,6 +309,12 @@ impl Action {
             RunSkill { .. } => "run_skill",
             Keys { .. } => "keys",
             PublishKey { .. } => "publish_key",
+            SetPolicy { .. } => "set_policy",
+            ClearPolicy { .. } => "clear_policy",
+            Policy { .. } => "policy",
+            PolicyAudit { .. } => "policy_audit",
+            RequiredStatus { .. } => "required_status",
+            RetryRequired { .. } => "retry_required",
             Shutdown => "shutdown",
         }
     }
@@ -250,6 +333,9 @@ impl Action {
                 | Skills { .. }
                 | Fetch { .. }
                 | Keys { .. }
+                | Policy { .. }
+                | PolicyAudit { .. }
+                | RequiredStatus { .. }
                 | Shutdown
         )
     }
@@ -273,7 +359,13 @@ impl Action {
             | Fetch { room, .. }
             | RunSkill { room, .. }
             | Keys { room }
-            | PublishKey { room, .. } => Some(room.as_str()),
+            | PublishKey { room, .. }
+            | SetPolicy { room, .. }
+            | ClearPolicy { room, .. }
+            | Policy { room, .. }
+            | PolicyAudit { room, .. }
+            | RequiredStatus { room, .. }
+            | RetryRequired { room, .. } => Some(room.as_str()),
             Status { room } => room.as_deref(),
             _ => None,
         }

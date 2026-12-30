@@ -235,6 +235,10 @@ fn bench_core() -> Result<Vec<Metric>> {
         Action::Create {
             room: "bench".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         },
     )?;
     for name in ["bot0", "bot1", "blocked"] {
@@ -291,6 +295,12 @@ fn bench_core() -> Result<Vec<Metric>> {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         },
     )?["seq"]
         .as_i64()
@@ -312,6 +322,12 @@ fn bench_core() -> Result<Vec<Metric>> {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
         )?;
         black_box(res);
@@ -339,6 +355,12 @@ fn bench_core() -> Result<Vec<Metric>> {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
         )?;
     }
@@ -400,6 +422,12 @@ fn bench_core() -> Result<Vec<Metric>> {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
         )?["seq"]
             .as_i64()
@@ -421,6 +449,12 @@ fn bench_core() -> Result<Vec<Metric>> {
                     attachment: None,
                     ciphertext: None,
                     epoch: None,
+                    responders: None,
+                    require_all: false,
+                    require: None,
+                    no_require: false,
+                    deadline: None,
+                    max_retries: None,
                 },
             )?;
         }
@@ -433,7 +467,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 root: thread_root,
                 turns: 4,
                 depth: 4,
-                ttl: 300,
+                ttl: horon_network_core::DEFAULT_MESSAGE_TTL_SECS,
                 tokens: 32768,
                 micros: 80000,
             },
@@ -472,6 +506,12 @@ fn bench_core() -> Result<Vec<Metric>> {
                     attachment: None,
                     ciphertext: None,
                     epoch: None,
+                    responders: None,
+                    require_all: false,
+                    require: None,
+                    no_require: false,
+                    deadline: None,
+                    max_retries: None,
                 },
             )?;
             echo_samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);
@@ -619,6 +659,10 @@ async fn bench_sdk() -> Result<Vec<Metric>> {
         .call(Action::Create {
             room: "bench-e2ee".into(),
             e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await?;
     for i in 0..16usize {
@@ -634,6 +678,12 @@ async fn bench_sdk() -> Result<Vec<Metric>> {
                     attachment: None,
                     ciphertext: None,
                     epoch: None,
+                    responders: None,
+                    require_all: false,
+                    require: None,
+                    no_require: false,
+                    deadline: None,
+                    max_retries: None,
                 })
                 .await?,
         );
@@ -654,6 +704,12 @@ async fn bench_sdk() -> Result<Vec<Metric>> {
                     attachment: None,
                     ciphertext: None,
                     epoch: None,
+                    responders: None,
+                    require_all: false,
+                    require: None,
+                    no_require: false,
+                    deadline: None,
+                    max_retries: None,
                 })
                 .await?,
         );

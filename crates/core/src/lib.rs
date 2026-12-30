@@ -1,9 +1,10 @@
 //! Authenticated relay state. All decisions about an action run under a single SQLite writer lock.
+#![forbid(unsafe_code)]
 mod action;
 mod chat;
 mod policy;
 mod skills;
-pub use action::{Action, Request};
+pub use action::{Action, DEFAULT_MESSAGE_TTL_SECS, Request};
 use anyhow::{Context, Result, bail, ensure};
 use horon_network_crypto::{Public, WrappedRoomKey, derive, open, open_in_place, random_key, seal};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -14,7 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 3;
+pub const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const PAGE_CACHE_KIB: i64 = -16_000;
@@ -41,12 +42,70 @@ CREATE TABLE IF NOT EXISTS room_keys(room TEXT NOT NULL REFERENCES rooms, epoch 
 PRAGMA user_version = 3;
 ";
 
+const MIGRATION_V4_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS reply_policies(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 259200 CHECK(deadline_secs BETWEEN 10 AND 259200), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq));
+CREATE INDEX IF NOT EXISTS reply_policies_room ON reply_policies(room,scope,target_seq);
+CREATE TABLE IF NOT EXISTS reply_policy_actors(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('responder','required')), actor TEXT NOT NULL REFERENCES actors, PRIMARY KEY(scope,room,target_seq,list_kind,actor), FOREIGN KEY(scope,room,target_seq) REFERENCES reply_policies(scope,room,target_seq) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS reply_policy_actors_actor ON reply_policy_actors(actor,room);
+CREATE TABLE IF NOT EXISTS required_tasks(target_seq INTEGER PRIMARY KEY NOT NULL REFERENCES messages, room TEXT NOT NULL REFERENCES rooms, root INTEGER NOT NULL REFERENCES threads, mode TEXT NOT NULL CHECK(mode IN ('all','explicit')), created_by TEXT NOT NULL REFERENCES actors, created_at INTEGER NOT NULL, deadline INTEGER NOT NULL CHECK(deadline > 0), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 5), completed_at INTEGER, closed_reason TEXT);
+CREATE INDEX IF NOT EXISTS required_tasks_room_root ON required_tasks(room,root,target_seq);
+CREATE TABLE IF NOT EXISTS required_turns(target_seq INTEGER NOT NULL REFERENCES required_tasks(target_seq) ON DELETE CASCADE, actor TEXT NOT NULL REFERENCES actors, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','answered','failed')), attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0), last_permit TEXT, reply_seq INTEGER REFERENCES messages(seq), claimed_at INTEGER, answered_at INTEGER, last_error TEXT, PRIMARY KEY(target_seq,actor));
+CREATE INDEX IF NOT EXISTS required_turns_actor ON required_turns(actor,status);
+CREATE TABLE IF NOT EXISTS policy_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER NOT NULL, room TEXT NOT NULL REFERENCES rooms, scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), target_seq INTEGER NOT NULL, actor TEXT NOT NULL REFERENCES actors, change TEXT NOT NULL CHECK(change IN ('set','clear','require','retry')), detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS policy_audit_room ON policy_audit(room,seq DESC);
+";
+
+const MIGRATION_V4_REBUILD_PERMITS: &str = "
+CREATE TABLE permits_v4(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), required INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1)), UNIQUE(actor,parent,kind,attempt));
+INSERT INTO permits_v4(id,actor,root,parent,kind,stamp,status,attempt,required) SELECT id,actor,root,parent,kind,stamp,status,1,0 FROM permits;
+DROP TABLE permits;
+ALTER TABLE permits_v4 RENAME TO permits;
+CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp);
+CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open';
+CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';
+";
+
+const MIGRATION_V4_REBUILD_REPLY_POLICIES: &str = "
+CREATE TABLE reply_policy_actors_backup(scope TEXT NOT NULL, room TEXT NOT NULL, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL, actor TEXT NOT NULL);
+INSERT INTO reply_policy_actors_backup(scope,room,target_seq,list_kind,actor) SELECT scope,room,target_seq,list_kind,actor FROM reply_policy_actors;
+CREATE TABLE reply_policies_v4_new(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 259200 CHECK(deadline_secs BETWEEN 10 AND 259200), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq));
+INSERT INTO reply_policies_v4_new(scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at) SELECT scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at FROM reply_policies;
+DROP TABLE reply_policy_actors;
+DROP TABLE reply_policies;
+ALTER TABLE reply_policies_v4_new RENAME TO reply_policies;
+CREATE INDEX IF NOT EXISTS reply_policies_room ON reply_policies(room,scope,target_seq);
+CREATE TABLE reply_policy_actors(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('responder','required')), actor TEXT NOT NULL REFERENCES actors, PRIMARY KEY(scope,room,target_seq,list_kind,actor), FOREIGN KEY(scope,room,target_seq) REFERENCES reply_policies(scope,room,target_seq) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS reply_policy_actors_actor ON reply_policy_actors(actor,room);
+INSERT INTO reply_policy_actors(scope,room,target_seq,list_kind,actor) SELECT scope,room,target_seq,list_kind,actor FROM reply_policy_actors_backup;
+DROP TABLE reply_policy_actors_backup;
+";
+
+const BACKFILL_PERMITS_REQUIRED_SQL: &str = "
+UPDATE permits SET required = 1
+WHERE kind = 'reply' AND (
+  id IN (SELECT last_permit FROM required_turns WHERE last_permit IS NOT NULL)
+  OR EXISTS (
+    SELECT 1
+    FROM required_turns rt
+    WHERE rt.target_seq = permits.parent
+      AND rt.actor = permits.actor
+      AND (
+        permits.attempt > 1
+        OR (
+          rt.last_permit IS NOT NULL
+          AND (SELECT count(*) FROM permits p2 WHERE p2.parent = permits.parent AND p2.actor = permits.actor AND p2.kind = 'reply') <= rt.attempts
+        )
+      )
+  )
+)
+";
+
 fn add_column_if_missing(
     tx: &rusqlite::Transaction<'_>,
     table: &str,
     column: &str,
     definition: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let exists: bool = tx
         .prepare(&format!(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
@@ -57,7 +116,41 @@ fn add_column_if_missing(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
             [],
         )?;
+        return Ok(true);
     }
+    Ok(false)
+}
+
+fn backfill_permits_required(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let has_required_turns: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='required_turns')",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_required_turns {
+        tx.execute(BACKFILL_PERMITS_REQUIRED_SQL, [])?;
+    }
+    Ok(())
+}
+
+fn reply_policies_needs_deadline_upgrade(conn: &Connection) -> Result<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type='table' AND name='reply_policies'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(sql.is_some_and(|ddl| !ddl.contains("259200")))
+}
+
+fn upgrade_reply_policies_deadline_check(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(MIGRATION_V4_REBUILD_REPLY_POLICIES)?;
+    let mut fk_stmt = tx.prepare("PRAGMA foreign_key_check")?;
+    ensure!(
+        !fk_stmt.exists([])?,
+        "foreign key violation detected after upgrading reply_policies"
+    );
     Ok(())
 }
 
@@ -116,11 +209,41 @@ fn configure_connection(db: &Connection) -> Result<()> {
 
 fn ensure_indexes(db: &mut Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version >= SCHEMA_VERSION {
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "database schema version {version} is newer than supported version {SCHEMA_VERSION}; upgrade horon-network"
+    );
+    if version == SCHEMA_VERSION {
+        let has_required: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permits') WHERE name='required')",
+            [],
+            |r| r.get(0),
+        )?;
+        let needs_reply_policies_upgrade = reply_policies_needs_deadline_upgrade(db)?;
+        if has_required && !needs_reply_policies_upgrade {
+            return Ok(());
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if add_column_if_missing(
+            &tx,
+            "permits",
+            "required",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
+        )? {
+            backfill_permits_required(&tx)?;
+        }
+        if reply_policies_needs_deadline_upgrade(&tx)? {
+            upgrade_reply_policies_deadline_check(&tx)?;
+        }
+        tx.commit()?;
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "database schema version {version} is newer than supported version {SCHEMA_VERSION}; upgrade horon-network"
+    );
     if version < 1 {
         tx.execute_batch(INDEXES_V1)?;
     }
@@ -131,6 +254,33 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
         add_column_if_missing(&tx, "actors", "public_key", "BLOB")?;
         add_column_if_missing(&tx, "rooms", "e2ee", "INTEGER NOT NULL DEFAULT 0")?;
         tx.execute_batch(MIGRATION_V3_TABLE)?;
+    }
+    if version < 4 {
+        tx.execute_batch(MIGRATION_V4_TABLES)?;
+        if reply_policies_needs_deadline_upgrade(&tx)? {
+            upgrade_reply_policies_deadline_check(&tx)?;
+        }
+        let has_attempt: bool = tx
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permits') WHERE name='attempt')",
+            )?
+            .query_row([], |r| r.get(0))?;
+        if !has_attempt {
+            tx.execute_batch(MIGRATION_V4_REBUILD_PERMITS)?;
+        } else {
+            if add_column_if_missing(
+                &tx,
+                "permits",
+                "required",
+                "INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
+            )? {
+                backfill_permits_required(&tx)?;
+            }
+            tx.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';",
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 4;")?;
     }
     tx.commit()?;
     Ok(())
@@ -157,17 +307,24 @@ impl Store {
         valid_hash(admin)?;
         let mut db = Connection::open(path)?;
         configure_connection(&db)?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO actors(id,fingerprint,human,capability) VALUES ('admin',?1,1,'admin')",
-            [admin],
+        let has_meta: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+            [],
+            |r| r.get(0),
         )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO meta VALUES('check',?1)",
-            [seal(&key, b"store", b"horon-v1")?],
-        )?;
-        tx.commit()?;
+        if !has_meta {
+            db.execute_batch(include_str!("schema.sql"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO actors(id,fingerprint,human,capability) VALUES ('admin',?1,1,'admin')",
+                [admin],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO meta VALUES('check',?1)",
+                [seal(&key, b"store", b"horon-v1")?],
+            )?;
+            tx.commit()?;
+        }
         Self::checked(db, key)
     }
     pub fn load(path: &Path, key: [u8; 32]) -> Result<Self> {
@@ -175,6 +332,22 @@ impl Store {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         configure_connection(&db)?;
         Self::checked(db, key)
+    }
+    /// Reads `PRAGMA user_version` without modifying or migrating the database file.
+    /// Returns `Ok(None)` when `path` does not exist yet.
+    pub fn db_schema_version(path: &Path) -> Result<Option<u32>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = u32::try_from(version)
+            .with_context(|| format!("invalid database schema version: {version}"))?;
+        Ok(Some(version))
     }
     fn checked(mut db: Connection, key: Zeroizing<[u8; 32]>) -> Result<Self> {
         let data: Vec<u8> = db.query_row("SELECT value FROM meta WHERE name='check'", [], |r| {
@@ -207,7 +380,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(check == "ok", "invalid backup");
-        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; DELETE FROM installed; DELETE FROM room_keys; UPDATE rooms SET epoch=epoch+1 WHERE e2ee=1; UPDATE actors SET status='offline'; UPDATE actors SET fingerprint='revoked:'||id, public_key=NULL WHERE id!='admin';")?;
+        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; UPDATE required_tasks SET closed_reason='restored: human review required' WHERE completed_at IS NULL AND closed_reason IS NULL; UPDATE required_turns SET status='failed', last_error='restored: human review required' WHERE status='claimed'; DELETE FROM installed; DELETE FROM room_keys; UPDATE rooms SET epoch=epoch+1 WHERE e2ee=1; UPDATE actors SET status='offline'; UPDATE actors SET fingerprint='revoked:'||id, public_key=NULL WHERE id!='admin';")?;
         tx.execute(
             "UPDATE actors SET fingerprint=?1, public_key=NULL WHERE id='admin'",
             [admin],
@@ -406,9 +579,14 @@ impl ContextTx<'_> {
                     "unknown identity"
                 );
                 db.prepare_cached(
+                    "UPDATE permits SET status='expired' WHERE actor=?1 AND status='open' AND stamp<=?2",
+                )?
+                .execute(params![&id, self.at - policy::PERMIT_LEASE_SECS])?;
+                db.prepare_cached(
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
                 )?
                 .execute([&id])?;
+                self.reconcile_revoked_required_turns(Some(&id), None)?;
                 db.prepare_cached(
                     "DELETE FROM room_keys WHERE recipient=?1 OR room IN (SELECT id FROM rooms WHERE owner=?1)",
                 )?
@@ -438,14 +616,35 @@ impl ContextTx<'_> {
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM members WHERE actor=?1")?
                     .execute([&id])?;
+                db.prepare_cached("DELETE FROM filters WHERE actor=?1")?
+                    .execute([&id])?;
                 db.prepare_cached("DELETE FROM room_keys WHERE recipient=?1 OR sender=?1")?
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM installed WHERE actor=?1")?
                     .execute([&id])?;
                 db.prepare_cached(
+                    "UPDATE permits SET status='expired' WHERE actor=?1 AND status='open' AND stamp<=?2",
+                )?
+                .execute(params![&id, self.at - policy::PERMIT_LEASE_SECS])?;
+                self.reconcile_expired_required_turns(Some(&id), None)?;
+                db.prepare_cached(
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
                 )?
                 .execute([&id])?;
+                db.prepare_cached("DELETE FROM reply_policy_actors WHERE actor=?1")?
+                    .execute([&id])?;
+                self.normalize_empty_reply_policies(None)?;
+                db.prepare_cached(
+                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                     WHERE actor=?1 AND status IN ('pending','claimed') \
+                       AND target_seq IN (\
+                         SELECT tk.target_seq FROM required_tasks tk \
+                         JOIN threads th ON th.root = tk.root \
+                         WHERE tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                           AND tk.deadline > ?2 AND NOT (th.auto = 1 AND th.expires <= ?2)\
+                       )",
+                )?
+                .execute(params![id, self.at])?;
                 return Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}));
             }
             Agents { query } => {
@@ -494,13 +693,27 @@ impl ContextTx<'_> {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(json!(rows));
             }
-            Create { room, e2ee } => {
+            Create {
+                room,
+                e2ee,
+                responders,
+                require_all,
+                deadline,
+                max_retries,
+            } => {
                 self.person()?;
                 valid_id(&room)?;
                 db.prepare_cached("INSERT INTO rooms(id,owner,direct,e2ee) VALUES(?1,?2,0,?3)")?
                     .execute(params![room, me, e2ee])?;
                 db.prepare_cached("INSERT INTO members VALUES(?1,?2,'writer')")?
                     .execute(params![room, me])?;
+                if responders.is_some()
+                    || require_all
+                    || deadline.is_some()
+                    || max_retries.is_some()
+                {
+                    self.create_room_policy(&room, responders, require_all, deadline, max_retries)?;
+                }
             }
             Dm { peer, e2ee } => {
                 self.person()?;
@@ -607,9 +820,38 @@ impl ContextTx<'_> {
                         .execute([&room])?;
                 }
                 db.prepare_cached(
-                    "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
+                    "UPDATE permits SET status='expired' WHERE actor=?1 AND status='open' AND stamp<=?3 AND root IN (SELECT seq FROM messages WHERE room=?2)",
                 )?
-                .execute(params![peer, room])?;
+                .execute(params![peer, room, self.at - policy::PERMIT_LEASE_SECS])?;
+                if matches!(role.as_str(), "remove" | "reader") {
+                    self.reconcile_expired_required_turns(Some(&peer), Some(&room))?;
+                    db.prepare_cached(
+                        "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
+                    )?
+                    .execute(params![peer, room])?;
+                    db.prepare_cached(
+                        "DELETE FROM reply_policy_actors WHERE room=?1 AND actor=?2",
+                    )?
+                    .execute(params![room, peer])?;
+                    self.normalize_empty_reply_policies(Some(&room))?;
+                    db.prepare_cached(
+                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' \
+                         WHERE actor=?1 AND status IN ('pending','claimed') \
+                           AND target_seq IN (\
+                             SELECT tk.target_seq FROM required_tasks tk \
+                             JOIN threads th ON th.root = tk.root \
+                             WHERE tk.room=?2 AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                               AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3)\
+                           )",
+                    )?
+                    .execute(params![peer, room, self.at])?;
+                } else {
+                    db.prepare_cached(
+                        "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
+                    )?
+                    .execute(params![peer, room])?;
+                    self.reconcile_revoked_required_turns(Some(&peer), Some(&room))?;
+                }
             }
             Filter { peer, mode } => {
                 valid_id(&peer)?;
@@ -787,7 +1029,17 @@ impl ContextTx<'_> {
             | InstallSkill { .. }
             | RevokeSkill { .. }
             | RunSkill { .. } => return self.skills(action),
-            Approve { .. } | Stop { .. } | Handoff { .. } | Claim { .. } | Finish { .. } => {
+            Approve { .. }
+            | Stop { .. }
+            | Handoff { .. }
+            | Claim { .. }
+            | Finish { .. }
+            | SetPolicy { .. }
+            | ClearPolicy { .. }
+            | Policy { .. }
+            | PolicyAudit { .. }
+            | RequiredStatus { .. }
+            | RetryRequired { .. } => {
                 return self.policy(action);
             }
             other => return self.chat(other),

@@ -137,6 +137,7 @@ async fn health(State(state): State<Shared>) -> impl IntoResponse {
             "draining": draining,
             "version": env!("CARGO_PKG_VERSION"),
             "protocol": {"min": 1, "max": 1},
+            "schema_version": horon_network_core::SCHEMA_VERSION,
             "pid": std::process::id(),
             "active_requests": state.active_requests.load(Ordering::SeqCst),
             "active_sockets": state.active_sockets.load(Ordering::SeqCst),
@@ -401,6 +402,36 @@ async fn bind_tcp_listener(bind: SocketAddr, handover: bool) -> Result<TcpListen
     }
 }
 
+fn current_exe_sha256() -> Option<String> {
+    use sha2::{Digest as _, Sha256};
+    use std::io::Read as _;
+    const MAX_EXE_BYTES: u64 = 512 * 1024 * 1024;
+    let exe = std::env::current_exe().ok()?;
+    let meta = std::fs::metadata(&exe).ok()?;
+    if !meta.is_file() || meta.len() > MAX_EXE_BYTES {
+        return None;
+    }
+    let mut file = std::fs::File::open(&exe).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                total = total.checked_add(n as u64)?;
+                if total > MAX_EXE_BYTES {
+                    return None;
+                }
+                hasher.update(&buf[..n]);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    Some(hex::encode(hasher.finalize()))
+}
+
 fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAddr>) -> Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => ensure!(
@@ -410,14 +441,19 @@ fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAd
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => return Err(error.into()),
     }
-    let payload = serde_json::to_vec_pretty(&json!({
+    let mut ready = json!({
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
         "protocol": {"min": 1, "max": 1},
+        "schema_version": horon_network_core::SCHEMA_VERSION,
         "bind": bind.to_string(),
         "control_addr": control_addr.map(|addr| addr.to_string()),
         "started_at": now(),
-    }))?;
+    });
+    if let Some(exe_sha256) = current_exe_sha256() {
+        ready["binary_sha256"] = json!(exe_sha256);
+    }
+    let payload = serde_json::to_vec_pretty(&ready)?;
     let dir = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())

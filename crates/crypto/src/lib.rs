@@ -93,6 +93,7 @@ const REPLY_KEY_SALT: &[u8] = b"horon-network/v1/reply-key";
 const E2EE_KEY_WRAP_SALT: &[u8] = b"horon-network/v1/e2ee-key-wrap";
 const E2EE_WRAP_AAD: &[u8] = b"horon-e2ee-wrap-v1";
 const E2EE_MSG_PREFIX: &str = "e2ee_v1:";
+const E2EE_SIV_NONCE_INFO: &[u8] = b"horon-network-e2ee-v1-siv-nonce\0";
 const DERIVE_SALT: &[u8] = b"horon-network/v1/derive";
 const FINGERPRINT_LABEL: &[u8] = b"horon-network/v1/fingerprint";
 
@@ -485,7 +486,9 @@ pub fn accept(relay: &Identity, packet: Packet) -> Result<(Public, Vec<u8>, Sess
 
 /// Encrypts `plain` with `key`, authenticating `aad` without storing it.
 pub fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Result<Vec<u8>> {
-    seal_parts(key, aad, &[plain])
+    let mut nonce = [0; NONCE_LEN];
+    getrandom::fill(&mut nonce).map_err(|error| anyhow!("randomness unavailable: {error}"))?;
+    seal_with_nonce(key, &nonce, aad, plain)
 }
 
 /// Decrypts output of [`seal`], failing if the key, `aad` or any byte differs.
@@ -670,6 +673,11 @@ pub fn unwrap_room_key(
 
 /// Encrypts a room message payload client-side under `room_key`, binding `(room, epoch, actor,
 /// client_id, parent)` in authenticated associated data so the relay cannot read or tamper with it.
+///
+/// Uses an SIV-style deterministic 96-bit nonce derived via HKDF-SHA256 from the per-epoch
+/// message key, authenticated metadata, and SHA-256 of `plain` so idempotent retries with the
+/// same `client_id` and payload produce identical ciphertext while distinct payloads or metadata
+/// always derive a distinct nonce.
 pub fn seal_e2ee_message(
     room_key: &[u8; 32],
     room: &str,
@@ -691,7 +699,12 @@ pub fn seal_e2ee_message(
         &mut aad_stack,
         &mut aad_heap,
     );
-    let sealed = seal(&msg_key, aad, plain)?;
+    let plain_hash = Sha256::digest(plain);
+    let mut nonce = [0u8; NONCE_LEN];
+    Hkdf::<Sha256>::new(Some(aad), &*msg_key)
+        .expand_multi_info(&[E2EE_SIV_NONCE_INFO, plain_hash.as_slice()], &mut nonce)
+        .expect("12 bytes is a valid HKDF-SHA256 output length");
+    let sealed = seal_with_nonce(&msg_key, &nonce, aad, plain)?;
     let encoded_len = Base64::encoded_len(&sealed);
     let mut out = vec![0u8; E2EE_MSG_PREFIX.len() + encoded_len];
     out[..E2EE_MSG_PREFIX.len()].copy_from_slice(E2EE_MSG_PREFIX.as_bytes());
@@ -875,19 +888,37 @@ fn signed_digest(
         .map_err(|_| anyhow!("cannot hash request"))
 }
 
+/// Encrypts `plain` with a caller-supplied 96-bit `nonce` into `nonce || ciphertext || tag`.
+fn seal_with_nonce(
+    key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    plain: &[u8],
+) -> Result<Vec<u8>> {
+    seal_parts_with_nonce(key, nonce, aad, &[plain])
+}
+
 /// Encrypts the concatenation of `parts` into `nonce || ciphertext || tag`.
 fn seal_parts(key: &[u8; 32], aad: &[u8], parts: &[&[u8]]) -> Result<Vec<u8>> {
     let mut nonce = [0; NONCE_LEN];
     getrandom::fill(&mut nonce).map_err(|error| anyhow!("randomness unavailable: {error}"))?;
+    seal_parts_with_nonce(key, &nonce, aad, parts)
+}
 
+fn seal_parts_with_nonce(
+    key: &[u8; 32],
+    nonce: &[u8; NONCE_LEN],
+    aad: &[u8],
+    parts: &[&[u8]],
+) -> Result<Vec<u8>> {
     let length: usize = parts.iter().map(|part| part.len()).sum();
     let mut sealed = Vec::with_capacity(NONCE_LEN + length + TAG_LEN);
-    sealed.extend_from_slice(&nonce);
+    sealed.extend_from_slice(nonce);
     for part in parts {
         sealed.extend_from_slice(part);
     }
     let tag = ChaCha20Poly1305::new(key.into())
-        .encrypt_inout_detached(&Nonce::from(nonce), aad, (&mut sealed[NONCE_LEN..]).into())
+        .encrypt_inout_detached(&Nonce::from(*nonce), aad, (&mut sealed[NONCE_LEN..]).into())
         .map_err(|_| anyhow!("encryption failed"))?;
     sealed.extend_from_slice(&tag);
     Ok(sealed)
