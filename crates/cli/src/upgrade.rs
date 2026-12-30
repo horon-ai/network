@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, OpenOptions},
     io::Write,
+    net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     time::{Duration, Instant},
@@ -23,6 +24,30 @@ use std::{
 use zeroize::Zeroizing;
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+const MAX_LOCAL_HEALTH_BYTES: usize = 16 * 1024;
+
+fn parse_loopback_control_addr(raw: &str) -> Result<SocketAddr> {
+    let addr: SocketAddr = raw
+        .parse()
+        .with_context(|| format!("invalid daemon control address `{raw}`"))?;
+    ensure!(
+        addr.ip().is_loopback() && addr.port() != 0,
+        "daemon control address must be a loopback host with a non-zero port"
+    );
+    Ok(addr)
+}
+
+async fn read_bounded_health_json(mut resp: reqwest::Response) -> Result<Value> {
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp.chunk().await? {
+        ensure!(
+            bytes.len() + chunk.len() <= MAX_LOCAL_HEALTH_BYTES,
+            "local health response exceeds {MAX_LOCAL_HEALTH_BYTES} bytes"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&bytes).context("invalid JSON health response")
+}
 
 /// Options accepted by `horon-network update` / `upgrade`.
 pub struct UpdateOptions {
@@ -902,11 +927,15 @@ async fn verify_candidate(
                 detail.trim()
             );
         }
-        if let Ok(raw) = fs::read(ready_file)
+        if let Ok(meta_fs) = fs::symlink_metadata(ready_file)
+            && !meta_fs.file_type().is_symlink()
+            && meta_fs.is_file()
+            && let Ok(raw) = fs::read(ready_file)
             && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
             && meta["pid"].as_u64() == Some(u64::from(expected_pid))
-            && let Some(ctrl_addr) = meta["control_addr"].as_str()
+            && let Some(ctrl_addr_str) = meta["control_addr"].as_str()
         {
+            let ctrl_addr = parse_loopback_control_addr(ctrl_addr_str)?;
             let proto = ProtocolRange {
                 min: u32::try_from(meta["protocol"]["min"].as_u64().unwrap_or(0)).unwrap_or(0),
                 max: u32::try_from(meta["protocol"]["max"].as_u64().unwrap_or(0)).unwrap_or(0),
@@ -919,8 +948,7 @@ async fn verify_candidate(
             );
             if let Ok(resp) = http.get(format!("http://{ctrl_addr}/health")).send().await
                 && resp.status().is_success()
-                && let Ok(body) = resp.bytes().await
-                && let Ok(health) = serde_json::from_slice::<Value>(&body)
+                && let Ok(health) = read_bounded_health_json(resp).await
                 && health["ok"] == true
                 && health["draining"] == false
                 && health["pid"].as_u64() == Some(u64::from(expected_pid))
@@ -956,7 +984,7 @@ async fn verify_candidate(
 async fn send_shutdown(home: &Home, control_addr: Option<&str>) -> Result<()> {
     let ep = home.endpoint()?;
     let target_url = match control_addr {
-        Some(addr) => format!("http://{addr}"),
+        Some(raw) => format!("http://{}", parse_loopback_control_addr(raw)?),
         None => ep.url,
     };
     let client = Client::new(
@@ -1031,14 +1059,23 @@ async fn live_cutover(
 
     // New daemon is live on the same SO_REUSEPORT address and passed signed probes.
     // Drain the previous daemon cleanly through its private control listener.
-    send_shutdown(home, old_ctrl)
-        .await
-        .context("new daemon is ready, but draining the previous daemon failed")?;
+    let validated_old_ctrl = old_ctrl.map(parse_loopback_control_addr).transpose()?;
+    if let Err(drain_err) = send_shutdown(home, old_ctrl).await {
+        // Avoid leaving two versions splitting SO_REUSEPORT traffic if the previous daemon failed
+        // to accept shutdown: stop the candidate and roll back the installed binary.
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = fs::remove_file(&probe_ready);
+        let _ = restore_previous_binary(home, prev_backup);
+        return Err(drain_err).context(
+            "new daemon was ready, but draining the previous daemon failed; candidate stopped and rolled back",
+        );
+    }
 
     let drain_deadline = Instant::now() + Duration::from_secs(drain_secs + 5);
     let http = local_probe_client()?;
     while Instant::now() < drain_deadline {
-        let old_gone = match old_ctrl {
+        let old_gone = match validated_old_ctrl {
             Some(addr) => http
                 .get(format!("http://{addr}/health"))
                 .send()
@@ -1059,6 +1096,21 @@ async fn live_cutover(
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     let _ = fs::remove_file(&probe_ready);
+    // If the old daemon is still responding after the drain deadline, terminate the candidate so
+    // two daemon versions are never left running concurrently on SO_REUSEPORT.
+    let old_still_alive = match validated_old_ctrl {
+        Some(addr) => http
+            .get(format!("http://{addr}/health"))
+            .send()
+            .await
+            .is_ok(),
+        None => false,
+    };
+    if old_still_alive {
+        let _ = child.kill();
+        let _ = child.wait();
+        let _ = restore_previous_binary(home, prev_backup);
+    }
     bail!("timed out waiting for previous daemon to drain and hand over daemon.lock")
 }
 
@@ -1172,6 +1224,38 @@ pub async fn auto_check_loop(home: Home, mut stop_rx: tokio::sync::watch::Receiv
                 }
                 let _ = cmd.spawn();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_loopback_control_addr;
+
+    #[test]
+    fn control_addr_parser_accepts_only_loopback_with_nonzero_port() {
+        assert_eq!(
+            parse_loopback_control_addr("127.0.0.1:8787")
+                .unwrap()
+                .port(),
+            8787
+        );
+        assert_eq!(
+            parse_loopback_control_addr("[::1]:9999").unwrap().port(),
+            9999
+        );
+        for bad in [
+            "127.0.0.1:0",
+            "0.0.0.0:8787",
+            "192.0.2.10:8787",
+            "evil.example:80",
+            "127.0.0.1:8787/health",
+            "",
+        ] {
+            assert!(
+                parse_loopback_control_addr(bad).is_err(),
+                "should reject non-loopback or malformed control addr: {bad}"
+            );
         }
     }
 }
