@@ -40,6 +40,13 @@ enum Event {
 }
 
 async fn load(path: &Path, kind: &str) -> Result<Plugin> {
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .context("cannot inspect the plugin config")?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "plugin config must be a regular non-symlink file"
+    );
     let mut json = Vec::new();
     tokio::fs::File::open(path)
         .await

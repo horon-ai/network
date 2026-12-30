@@ -136,3 +136,15 @@ async fn unusable_prompts_are_refused_before_anything_starts() {
         assert!(error.to_string().starts_with("prompt "), "{error}");
     }
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn symlinked_plugin_config_is_refused() {
+    let directory = tempfile::tempdir().unwrap();
+    let real = directory.path().join("real.json");
+    let link = directory.path().join("plugins.json");
+    std::fs::write(&real, json!({"plugins": {"bot": mode("echo")}}).to_string()).unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let error = run(&link, "bot", "hi").await.unwrap_err();
+    assert!(error.to_string().contains("non-symlink"), "{error}");
+}

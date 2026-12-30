@@ -110,11 +110,21 @@ async fn handle(home: &Home, client: &Client, name: &str, args: Value) -> Result
     let action = match name {
         "rooms" => Action::Rooms,
         "agents" => Action::Agents { query },
-        "history" => Action::History {
-            room: s("room")?.into(),
-            after: args["after"].as_i64().unwrap_or_default(),
-            thread: None,
-        },
+        "history" => {
+            let after = match args.get("after") {
+                None | Some(Value::Null) => 0,
+                Some(v) => {
+                    let n = v.as_i64().context("invalid after cursor")?;
+                    ensure!(n >= 0, "after cursor must be non-negative");
+                    n
+                }
+            };
+            Action::History {
+                room: s("room")?.into(),
+                after,
+                thread: None,
+            }
+        }
         "skills" => Action::Skills { query },
         "configured_tools" => {
             let file = home.path("tools.json");

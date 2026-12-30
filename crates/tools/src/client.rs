@@ -55,6 +55,13 @@ fn default_timeout() -> u64 {
 }
 
 async fn load(path: &Path) -> Result<Config> {
+    let meta = tokio::fs::symlink_metadata(path)
+        .await
+        .context("cannot inspect the MCP configuration")?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "the MCP configuration must be a regular non-symlink file"
+    );
     let file = tokio::fs::File::open(path)
         .await
         .context("cannot open the MCP configuration")?;

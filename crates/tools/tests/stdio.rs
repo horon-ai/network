@@ -133,7 +133,7 @@ async fn client_and_server() -> Result<()> {
         json!({"horon": {
             "command": std::env::current_exe()?,
             "args": ["@serve"],
-            "tools": ["send", "agents", "skills", "skill_run"],
+            "tools": ["history", "send", "agents", "skills", "skill_run"],
             "env": {"HORON_TEST": "1"},
         }}),
     )?;
@@ -149,6 +149,8 @@ async fn client_and_server() -> Result<()> {
 
     for bad in [
         json!({"room": "r", "parent": -1, "text": "hi"}),
+        json!({"room": "r", "parent": 0, "text": "hi"}),
+        json!({"room": "r", "parent": u64::MAX, "text": "hi"}),
         json!({"room": "r", "parent": 1, "text": ""}),
         json!({"room": "r", "parent": 1}),
         json!({"room": "r", "parent": 1, "text": "hi", "extra": 1}),
@@ -157,6 +159,15 @@ async fn client_and_server() -> Result<()> {
         assert_eq!(rejected["isError"], true, "accepted {bad}");
         assert!(rejected.get("structuredContent").is_none());
     }
+
+    let overflow_after = invoke(
+        &config,
+        "horon",
+        "history",
+        json!({"room": "r", "after": u64::MAX}),
+    )
+    .await?;
+    assert_eq!(overflow_after["isError"], true);
 
     let failed = invoke(&config, "horon", "skills", json!({})).await?;
     assert_eq!(failed["isError"], true);
@@ -180,7 +191,7 @@ async fn client_and_server() -> Result<()> {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names, ["agents", "send", "skills", "skill_run"]);
+    assert_eq!(names, ["agents", "history", "send", "skills", "skill_run"]);
     Ok(())
 }
 
@@ -218,6 +229,17 @@ async fn allow_list() -> Result<()> {
             {"name": "relative", "tools": ["read"]},
         ]})
     );
+
+    #[cfg(unix)]
+    {
+        let link = directory.path().join("mcp-link.json");
+        std::os::unix::fs::symlink(&config, &link)?;
+        let err = configured(&link).await.expect_err("symlink config allowed");
+        assert!(
+            err.to_string().contains("non-symlink"),
+            "unexpected symlink error: {err}"
+        );
+    }
     Ok(())
 }
 
