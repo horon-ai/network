@@ -7,7 +7,10 @@
 use anyhow::{Context, Result};
 use horon_network_adapters::{Skill, Step};
 use horon_network_core::{Action, Request, Store};
-use horon_network_crypto::{Identity, Packet, accept, derive, open, random_key, request, seal};
+use horon_network_crypto::{
+    Identity, Packet, accept, derive, open, open_e2ee_message, random_key, request, seal,
+    seal_e2ee_message, unwrap_room_key, wrap_room_key,
+};
 use horon_network_sdk::{Client, Endpoint, random_id, serve};
 use serde_json::{Value, json};
 use std::{
@@ -199,6 +202,20 @@ fn bench_crypto() -> Result<Vec<Metric>> {
     out.push(bench_sync("crypto_derive", 100, 5000, |_| {
         let derived = derive(&storage_key, b"horon/room/bench/1");
         black_box(derived);
+        Ok(())
+    })?);
+
+    out.push(bench_sync("crypto_e2ee_wrap_unwrap_key", 2, 30, |_| {
+        let wrapped = wrap_room_key(&client, &relay_pub, "vault", 1, &storage_key)?;
+        let (_sender, unwrapped) = unwrap_room_key(&relay, "vault", 1, &wrapped)?;
+        black_box(*unwrapped);
+        Ok(())
+    })?);
+
+    out.push(bench_sync("crypto_e2ee_seal_open_1k", 50, 1000, |_| {
+        let ct = seal_e2ee_message(&storage_key, "vault", 1, "alice", "m1", None, &payload_1k)?;
+        let plain = open_e2ee_message(&storage_key, "vault", 1, "alice", "m1", None, &ct)?;
+        black_box(plain.len());
         Ok(())
     })?);
 

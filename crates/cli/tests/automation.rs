@@ -643,3 +643,37 @@ fn plugin_adapter_and_mcp_skill_and_tool_calls_enforce_policy() {
     drop(stdin);
     assert!(child.wait().unwrap().success());
 }
+
+#[test]
+fn cli_e2ee_room_create_sync_keys_and_history_work_end_to_end() {
+    let n = Node::new();
+    n.setup();
+
+    n.ok(&["create", "vault", "--e2ee"]);
+    n.ok(&["invite", "vault", "omp"]);
+    n.ok(&["--as", "omp", "join", "vault"]);
+
+    let synced = n.ok(&["sync-keys", "vault"]);
+    assert_eq!(synced["e2ee"], true);
+    assert!(synced["published"].as_u64().unwrap() >= 1);
+
+    let secret = "CLI-E2EE-END-TO-END-SECRET-8831";
+    let sent = n.ok(&["send", "vault", secret, "--id", "cli-e2ee-1"]);
+    assert_eq!(sent["seq"], 1);
+
+    let omp_history = n.ok(&["--as", "omp", "history", "vault"]);
+    assert_eq!(omp_history[0]["e2ee"], true);
+    assert_eq!(omp_history[0]["decrypted"], true);
+    assert_eq!(omp_history[0]["untrusted"]["text"], secret);
+
+    let keys = n.ok(&["keys", "vault"]);
+    assert_eq!(keys["e2ee"], true);
+    assert_eq!(keys["epoch"], 1);
+
+    // Confirm raw relay database on disk never stores the E2EE plaintext.
+    let raw_db = fs::read(n.home.join("network.db")).unwrap();
+    assert!(
+        !raw_db.windows(secret.len()).any(|w| w == secret.as_bytes()),
+        "raw network.db must not contain E2EE plaintext"
+    );
+}
