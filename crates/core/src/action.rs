@@ -79,6 +79,9 @@ pub enum Action {
         #[arg(long, hide = true)]
         #[serde(default)]
         ciphertext: Option<String>,
+        #[arg(long, hide = true)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<i64>,
     },
     /// Read a page in sequence order. Pass the last sequence to resume.
     History {

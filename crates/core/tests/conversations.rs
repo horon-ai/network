@@ -748,13 +748,13 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
             .all(|m| !m["public"].is_null())
     );
 
-    // Ciphertext send + idempotent duplicate retry succeeds.
+    // Ciphertext send with matching epoch + idempotent duplicate retry succeeds.
     let sent = send_req(
         &mut db,
         &admin,
         "admin",
         204,
-        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"id":"c1"}),
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"epoch":1,"id":"c1"}),
     )
     .unwrap();
     assert_eq!(sent["seq"], 1);
@@ -764,11 +764,43 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
         &admin,
         "admin",
         205,
-        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"id":"c1"}),
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"epoch":1,"id":"c1"}),
     )
     .unwrap();
     assert_eq!(dup["seq"], 1);
     assert_eq!(dup["duplicate"], true);
+
+    // Stale client epoch is refused fail-closed after room epoch advances (prevents AAD corruption),
+    // while idempotent retries of already-accepted messages still succeed.
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        206,
+        json!({"op":"role","room":"vault","peer":"alice","role":"remove"}),
+    )
+    .unwrap();
+    let stale_err = send_req(
+        &mut db,
+        &admin,
+        "admin",
+        207,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"epoch":1,"id":"c2"}),
+    )
+    .unwrap_err();
+    assert!(
+        stale_err.to_string().contains("E2EE key sync required"),
+        "expected epoch mismatch refusal, got: {stale_err}"
+    );
+    let dup_after_bump = send_req(
+        &mut db,
+        &admin,
+        "admin",
+        208,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"epoch":1,"id":"c1"}),
+    )
+    .unwrap();
+    assert_eq!(dup_after_bump["duplicate"], true);
 }
 
 #[test]

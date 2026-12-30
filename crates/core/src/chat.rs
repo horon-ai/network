@@ -171,11 +171,12 @@ impl ContextTx<'_> {
                 link,
                 attachment,
                 ciphertext,
+                epoch: client_epoch,
             } => {
                 self.member(&room, true)?;
-                let (room_e2ee, epoch): (bool, i64) = db
-                    .prepare_cached("SELECT e2ee, epoch FROM rooms WHERE id=?1")?
-                    .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                let (room_e2ee, epoch, owner): (bool, i64, String) = db
+                    .prepare_cached("SELECT e2ee, epoch, owner FROM rooms WHERE id=?1")?
+                    .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
                 let data = if room_e2ee {
                     ensure!(
                         text.is_empty() && link.is_none() && attachment.is_none(),
@@ -195,8 +196,8 @@ impl ContextTx<'_> {
                     json!({"e2ee": true, "ciphertext": ct})
                 } else {
                     ensure!(
-                        ciphertext.is_none(),
-                        "ciphertext is only accepted in E2EE rooms"
+                        ciphertext.is_none() && client_epoch.is_none(),
+                        "ciphertext and epoch are only accepted in E2EE rooms"
                     );
                     ensure!(
                         !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
@@ -260,6 +261,23 @@ impl ContextTx<'_> {
                         "message ID reused with different content"
                     );
                     return Ok(json!({"seq": seq, "root": old["root"], "duplicate": true}));
+                }
+                if room_e2ee && let Some(expected) = client_epoch {
+                    ensure!(
+                        expected == epoch,
+                        "E2EE key sync required: room epoch changed"
+                    );
+                    if me == owner {
+                        let pending: bool = db
+                            .prepare_cached(
+                                "SELECT EXISTS(SELECT 1 FROM members m JOIN actors a ON a.id=m.actor WHERE m.room=?1 AND m.role!='invited' AND a.public_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM room_keys rk WHERE rk.room=m.room AND rk.epoch=?2 AND rk.recipient=m.actor))",
+                            )?
+                            .query_row(params![room, epoch], |r| r.get(0))?;
+                        ensure!(
+                            !pending,
+                            "E2EE key sync required: active members pending key wrap"
+                        );
+                    }
                 }
                 let root = parent
                     .map(|p| self.root_of(&room, p).map(|r| r.0))
