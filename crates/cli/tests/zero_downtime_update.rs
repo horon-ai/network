@@ -1374,7 +1374,7 @@ async fn rejected_live_candidate_preserves_prior_previous_and_rollback_verifies_
                         "--drain-secs",
                         "10",
                         "--health-secs",
-                        "15",
+                        "45",
                     ])
                     .output()
                     .unwrap(),
@@ -1746,7 +1746,7 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
                     "--drain-secs",
                     "10",
                     "--health-secs",
-                    "15",
+                    "45",
                 ])
                 .output()
                 .unwrap(),
@@ -1773,11 +1773,11 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
     // Establish a small pool of keep-alive TCP connections directly to daemon `B` BEFORE candidate
     // `C` binds `SO_REUSEPORT`. Because `B`'s HTTP body-read timeout is 10s while `live_cutover`
     // waits `drain_secs + 5 = 6s` after `Action::Shutdown`, arming a fresh incomplete POST body
-    // immediately, on `.handover-probe-*` creation, and every 2.5s until shutdown ensures `B`
-    // always has an in-flight request spanning at least 7.5s past `Action::Shutdown` even on
-    // heavily loaded CI runners where spawning `C` takes several seconds.
-    let mut keepalives = Vec::with_capacity(8);
-    for _ in 0..8 {
+    // immediately, every 4.5s while keeping 2 connections reserved for `.handover-probe-*` (and
+    // +2s after probe creation) ensures `B` always has an in-flight request spanning past the 6s
+    // drain deadline even when a heavily loaded CI runner pauses for tens of seconds.
+    let mut keepalives = Vec::with_capacity(12);
+    for _ in 0..12 {
         let mut conn = tokio::net::TcpStream::connect(&n.addr).await.unwrap();
         conn.write_all(
             b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
@@ -1797,7 +1797,7 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
     }
 
     // Arm connection 0 immediately so even an instant handover hits an in-flight request on `B`.
-    let mut armed_conns = Vec::with_capacity(8);
+    let mut armed_conns = Vec::with_capacity(12);
     let mut first = keepalives.pop().unwrap();
     first
         .write_all(b"POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 128\r\n\r\n{")
@@ -1810,11 +1810,12 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
     let (release_tx, mut release_rx) = tokio::sync::oneshot::channel::<()>();
     let probe_home = n.home.clone();
     let baton = tokio::spawn(async move {
-        let mut armed_on_probe = false;
+        let mut probe_seen_at: Option<tokio::time::Instant> = None;
+        let mut post_probe_armed = false;
         let mut last_arm = tokio::time::Instant::now();
         loop {
             if !keepalives.is_empty() {
-                let probe_seen = !armed_on_probe
+                let probe_just_seen = probe_seen_at.is_none()
                     && fs::read_dir(&probe_home)
                         .ok()
                         .into_iter()
@@ -1825,7 +1826,11 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
                                 .to_str()
                                 .is_some_and(|name| name.starts_with(".handover-probe-"))
                         });
-                if probe_seen || last_arm.elapsed() >= Duration::from_millis(2500) {
+                let post_probe_due = !post_probe_armed
+                    && probe_seen_at.is_some_and(|t| t.elapsed() >= Duration::from_secs(2));
+                let periodic_due =
+                    keepalives.len() > 2 && last_arm.elapsed() >= Duration::from_millis(4500);
+                if probe_just_seen || post_probe_due || periodic_due {
                     if let Some(mut conn) = keepalives.pop() {
                         let _ = conn
                             .write_all(
@@ -1835,8 +1840,10 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
                         let _ = conn.flush().await;
                         armed_conns.push(conn);
                     }
-                    if probe_seen {
-                        armed_on_probe = true;
+                    if probe_just_seen {
+                        probe_seen_at = Some(tokio::time::Instant::now());
+                    } else if post_probe_due {
+                        post_probe_armed = true;
                     }
                     last_arm = tokio::time::Instant::now();
                 }
@@ -1874,7 +1881,7 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
                 "--drain-secs",
                 "1",
                 "--health-secs",
-                "30",
+                "45",
             ])
             .output()
             .unwrap();
