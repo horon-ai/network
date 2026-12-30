@@ -1227,40 +1227,40 @@ fn stopped_offline_manifest_upgrade_tracks_schema_without_false_v4_fallback() {
     )
     .unwrap();
 
-    // Upgrade stopped v0.1.2 home to v0.1.3 (min_schema_version = 4) via signed manifest.
-    let v013_bin = work.path().join("v013-bin");
-    fs::write(&v013_bin, b"v013-schema-v4-binary-payload").unwrap();
-    let v013_sha = file_sha256(&v013_bin).unwrap();
-    let (m013, pub_key) = write_signed_manifest(
+    // Upgrade stopped v0.1.2 home to v0.2.0 (min_schema_version = 4) via signed manifest.
+    let v020_bin = work.path().join("v020-bin");
+    fs::write(&v020_bin, b"v020-schema-v4-binary-payload").unwrap();
+    let v020_sha = file_sha256(&v020_bin).unwrap();
+    let (m020, pub_key) = write_signed_manifest(
         &n,
         work.path(),
-        "0.1.3",
+        "0.2.0",
         ProtocolRange::current(),
-        &v013_bin,
+        &v020_bin,
         &signer_key,
-        "v013",
+        "v020",
     );
-    let up013 = n.ok(&[
+    let up020 = n.ok(&[
         "update",
         "--offline",
         "--manifest",
-        m013.to_str().unwrap(),
+        m020.to_str().unwrap(),
         "--signer",
         pub_key.to_str().unwrap(),
         "--artifact",
-        v013_bin.to_str().unwrap(),
+        v020_bin.to_str().unwrap(),
     ]);
-    assert_eq!(up013["updated"], true);
-    assert_eq!(file_sha256(&installed_bin).unwrap(), v013_sha);
+    assert_eq!(up020["updated"], true);
+    assert_eq!(file_sha256(&installed_bin).unwrap(), v020_sha);
 
-    let state_after_013: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    let state_after_020: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
     assert!(
-        state_after_013.get("previous_schema_version").is_none(),
-        "stopped v0.1.2 -> v0.1.3 upgrade must NOT fabricate previous_schema_version=4: {state_after_013}"
+        state_after_020.get("previous_schema_version").is_none(),
+        "stopped v0.1.2 -> v0.2.0 upgrade must NOT fabricate previous_schema_version=4: {state_after_020}"
     );
-    assert_eq!(state_after_013["previous_sha256"], v012_sha);
-    assert_eq!(state_after_013["current_sha256"], v013_sha);
-    assert_eq!(state_after_013["current_schema_version"], 4);
+    assert_eq!(state_after_020["previous_sha256"], v012_sha);
+    assert_eq!(state_after_020["current_sha256"], v020_sha);
+    assert_eq!(state_after_020["current_schema_version"], 4);
 
     // Subsequent stopped/`--offline` rollback over the v4 DB must fail closed.
     for args in [vec!["rollback"], vec!["rollback", "--offline"]] {
@@ -1272,46 +1272,46 @@ fn stopped_offline_manifest_upgrade_tracks_schema_without_false_v4_fallback() {
                 .contains("cannot roll back schema v4 database offline"),
             "expected fail-closed offline rollback over v4 DB for {args:?}, got: {rb_err}"
         );
-        assert_eq!(file_sha256(&installed_bin).unwrap(), v013_sha);
+        assert_eq!(file_sha256(&installed_bin).unwrap(), v020_sha);
     }
 
-    // Now perform a valid v4 -> v4 stopped offline upgrade (`v0.1.3` -> `v0.1.4`) where
+    // Now perform a valid v4 -> v4 stopped offline upgrade (`v0.2.0` -> `v0.2.1`) where
     // `current_sha256` matches the installed binary and `current_schema_version == 4`.
-    let v014_bin = work.path().join("v014-bin");
-    fs::write(&v014_bin, b"v014-schema-v4-binary-payload").unwrap();
-    let v014_sha = file_sha256(&v014_bin).unwrap();
-    let (m014, _) = write_signed_manifest(
+    let v021_bin = work.path().join("v021-bin");
+    fs::write(&v021_bin, b"v021-schema-v4-binary-payload").unwrap();
+    let v021_sha = file_sha256(&v021_bin).unwrap();
+    let (m021, _) = write_signed_manifest(
         &n,
         work.path(),
-        "0.1.4",
+        "0.2.1",
         ProtocolRange::current(),
-        &v014_bin,
+        &v021_bin,
         &signer_key,
-        "v014",
+        "v021",
     );
-    let up014 = n.ok(&[
+    let up021 = n.ok(&[
         "update",
         "--offline",
         "--manifest",
-        m014.to_str().unwrap(),
+        m021.to_str().unwrap(),
         "--signer",
         pub_key.to_str().unwrap(),
         "--artifact",
-        v014_bin.to_str().unwrap(),
+        v021_bin.to_str().unwrap(),
     ]);
-    assert_eq!(up014["updated"], true);
-    assert_eq!(file_sha256(&installed_bin).unwrap(), v014_sha);
+    assert_eq!(up021["updated"], true);
+    assert_eq!(file_sha256(&installed_bin).unwrap(), v021_sha);
 
-    let state_after_014: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
-    assert_eq!(state_after_014["previous_schema_version"], 4);
-    assert_eq!(state_after_014["previous_sha256"], v013_sha);
-    assert_eq!(state_after_014["current_schema_version"], 4);
-    assert_eq!(state_after_014["current_sha256"], v014_sha);
+    let state_after_021: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state_after_021["previous_schema_version"], 4);
+    assert_eq!(state_after_021["previous_sha256"], v020_sha);
+    assert_eq!(state_after_021["current_schema_version"], 4);
+    assert_eq!(state_after_021["current_sha256"], v021_sha);
 
-    // Valid v4 -> v4 stopped offline rollback must succeed and restore v0.1.3.
-    let rb013 = n.ok(&["rollback", "--offline"]);
-    assert_eq!(rb013["updated"], true);
-    assert_eq!(file_sha256(&installed_bin).unwrap(), v013_sha);
+    // Valid v4 -> v4 stopped offline rollback must succeed and restore v0.2.0.
+    let rb020 = n.ok(&["rollback", "--offline"]);
+    assert_eq!(rb020["updated"], true);
+    assert_eq!(file_sha256(&installed_bin).unwrap(), v020_sha);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1676,7 +1676,7 @@ fn live_daemon_metadata_requires_sha256_match_and_consecutive_offline_updates_pr
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_state() {
     use std::os::unix::fs::PermissionsExt;
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     let n = Node::new();
     let setup = n.setup();
@@ -1758,19 +1758,8 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
     assert_eq!(file_sha256(&installed_bin).unwrap(), sha_b);
     assert_eq!(file_sha256(&previous_bin).unwrap(), sha_a);
 
-    // Hold an in-flight incomplete HTTP POST body on daemon `B` so `B` closes its control port
-    // immediately on `Action::Shutdown` yet continues draining and holding `daemon.lock` past
-    // `drain_secs + 5` (6s).
-    let mut stalled = tokio::net::TcpStream::connect(&n.addr).await.unwrap();
-    stalled
-        .write_all(b"POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 128\r\n\r\n{")
-        .await
-        .unwrap();
-    stalled.flush().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(150)).await;
-
-    // Attempt live handover `B -> C` with `--drain-secs 1` (drain deadline = 6s < 10s body read
-    // timeout on `B`).
+    // Prepare manifest `C` before stalling `B` so manifest signing does not eat into `B`'s 10s
+    // HTTP body-read timeout.
     let (m_c, _) = write_signed_manifest(
         &n,
         work.path(),
@@ -1780,6 +1769,89 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
         &signer_key,
         "drain-c",
     );
+
+    // Establish a small pool of keep-alive TCP connections directly to daemon `B` BEFORE candidate
+    // `C` binds `SO_REUSEPORT`. Because `B`'s HTTP body-read timeout is 10s while `live_cutover`
+    // waits `drain_secs + 5 = 6s` after `Action::Shutdown`, arming a fresh incomplete POST body
+    // immediately, on `.handover-probe-*` creation, and every 2.5s until shutdown ensures `B`
+    // always has an in-flight request spanning at least 7.5s past `Action::Shutdown` even on
+    // heavily loaded CI runners where spawning `C` takes several seconds.
+    let mut keepalives = Vec::with_capacity(8);
+    for _ in 0..8 {
+        let mut conn = tokio::net::TcpStream::connect(&n.addr).await.unwrap();
+        conn.write_all(
+            b"GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+        )
+        .await
+        .unwrap();
+        conn.flush().await.unwrap();
+        let mut health_buf = [0u8; 1024];
+        let nread = conn.read(&mut health_buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&health_buf[..nread])
+                .unwrap_or("")
+                .starts_with("HTTP/1.1 200"),
+            "keep-alive connection must be accepted by daemon B"
+        );
+        keepalives.push(conn);
+    }
+
+    // Arm connection 0 immediately so even an instant handover hits an in-flight request on `B`.
+    let mut armed_conns = Vec::with_capacity(8);
+    let mut first = keepalives.pop().unwrap();
+    first
+        .write_all(b"POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 128\r\n\r\n{")
+        .await
+        .unwrap();
+    first.flush().await.unwrap();
+    armed_conns.push(first);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let (release_tx, mut release_rx) = tokio::sync::oneshot::channel::<()>();
+    let probe_home = n.home.clone();
+    let baton = tokio::spawn(async move {
+        let mut armed_on_probe = false;
+        let mut last_arm = tokio::time::Instant::now();
+        loop {
+            if !keepalives.is_empty() {
+                let probe_seen = !armed_on_probe
+                    && fs::read_dir(&probe_home)
+                        .ok()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|e| e.ok())
+                        .any(|e| {
+                            e.file_name()
+                                .to_str()
+                                .is_some_and(|name| name.starts_with(".handover-probe-"))
+                        });
+                if probe_seen || last_arm.elapsed() >= Duration::from_millis(2500) {
+                    if let Some(mut conn) = keepalives.pop() {
+                        let _ = conn
+                            .write_all(
+                                b"POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 128\r\n\r\n{",
+                            )
+                            .await;
+                        let _ = conn.flush().await;
+                        armed_conns.push(conn);
+                    }
+                    if probe_seen {
+                        armed_on_probe = true;
+                    }
+                    last_arm = tokio::time::Instant::now();
+                }
+            }
+            tokio::select! {
+                _ = &mut release_rx => break,
+                _ = tokio::time::sleep(Duration::from_millis(25)) => {}
+            }
+        }
+        drop(armed_conns);
+        drop(keepalives);
+    });
+
+    // Attempt live handover `B -> C` with `--drain-secs 1` (drain deadline = 6s < 10s body read
+    // timeout on `B`).
     let home_dir = n.home.clone();
     let m_c_s = m_c.to_str().unwrap().to_owned();
     let pub_s = pub_key.to_str().unwrap().to_owned();
@@ -1802,7 +1874,7 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
                 "--drain-secs",
                 "1",
                 "--health-secs",
-                "10",
+                "30",
             ])
             .output()
             .unwrap();
@@ -1818,8 +1890,9 @@ async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_
         "expected drain timeout reporting daemon.lock held, got: {err_c}"
     );
 
-    // Release the stalled request so daemon `B` finishes draining and exits cleanly.
-    drop(stalled);
+    // Release all stalled requests so daemon `B` finishes draining and exits cleanly.
+    let _ = release_tx.send(());
+    let _ = baton.await;
     for _ in 0..80 {
         if n.ok(&["update-status"])["daemon_running"] == false {
             break;
