@@ -1313,4 +1313,89 @@ async fn round2_adapter_security_secret_env_http_semantics_and_inbox_dedup() {
             .contains("chmod 600")
         );
     }
+
+    // R3A-1: Two distinct bots sharing one actor writing to a shared inbox must NOT collide on delivery_id.
+    let shared_inbox = tmp.path().join("shared-actor-inbox").join("shared.jsonl");
+    let mut shared_spec = base_spec(
+        "shared-actor",
+        BotDriver::Inbox {
+            path: shared_inbox.clone(),
+            wake_command: None,
+            wake_args: vec![],
+            wake_env: vec![],
+        },
+    );
+    shared_spec.reply_mode = Some(ReplyMode::Notify);
+    invoke_bot(
+        &shared_spec,
+        &sample_event("bot-a", "shared-actor", "same message"),
+        &http,
+        &ok_env,
+        None,
+    )
+    .await
+    .unwrap();
+    invoke_bot(
+        &shared_spec,
+        &sample_event("bot-b", "shared-actor", "same message"),
+        &http,
+        &ok_env,
+        None,
+    )
+    .await
+    .unwrap();
+    let shared_lines: Vec<String> = std::fs::read_to_string(&shared_inbox)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        shared_lines.len(),
+        2,
+        "two bots sharing an actor must both record events in shared inbox"
+    );
+
+    // R3A-5: Contended inbox lock cancels promptly on timeout without hanging Tokio shutdown.
+    let locked_inbox = tmp.path().join("locked-inbox").join("locked.jsonl");
+    std::fs::create_dir_all(locked_inbox.parent().unwrap()).unwrap();
+    let lock_holder = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&locked_inbox)
+        .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&locked_inbox, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    lock_holder.lock().unwrap();
+    let mut locked_spec = base_spec(
+        "muse",
+        BotDriver::Inbox {
+            path: locked_inbox.clone(),
+            wake_command: None,
+            wake_args: vec![],
+            wake_env: vec![],
+        },
+    );
+    locked_spec.reply_mode = Some(ReplyMode::Notify);
+    locked_spec.timeout_secs = 1;
+    let started = std::time::Instant::now();
+    let lock_err = invoke_bot(
+        &locked_spec,
+        &sample_event("muse", "muse", "blocked"),
+        &http,
+        &ok_env,
+        Some(Duration::from_millis(200)),
+    )
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "contended inbox lock must cancel within budget: {lock_err}"
+    );
+    drop(lock_holder);
 }

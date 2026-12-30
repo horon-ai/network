@@ -83,6 +83,10 @@ struct E2eeCache {
     keys: HashMap<String, HashMap<i64, Zeroizing<[u8; 32]>>>,
     /// Past epochs (`epoch < current_epoch`) verified unavailable after a key sync.
     unavailable_past_epochs: HashMap<String, HashSet<i64>>,
+    /// Bounded cache of sealed E2EE ciphertexts keyed by `(room, client_id, epoch, plain_hash)`
+    /// so retrying an ambiguous `Action::Send` timeout submits the exact original ciphertext
+    /// instead of tripping `message ID reused with different content` via a fresh random nonce.
+    sent_ciphertexts: HashMap<(String, String, i64, [u8; 32]), String>,
 }
 
 /// Actions safe to retry once on a transient handover reset without causing duplicates.
@@ -144,6 +148,12 @@ pub struct Client {
     e2ee: Mutex<E2eeCache>,
 }
 impl Client {
+    /// Clears cached unavailable past epochs for `room` so newly backfilled keys can be synced.
+    pub async fn clear_unavailable_past_epochs(&self, room: &str) {
+        let mut cache = self.e2ee.lock().await;
+        cache.unavailable_past_epochs.remove(room);
+    }
+
     /// Creates a relay client using standard process CA overrides, OS native roots, and proxy rules.
     pub fn new(endpoint: Endpoint, actor: String, identity: Identity) -> Result<Self> {
         Self::new_with_env(
@@ -639,15 +649,42 @@ impl Client {
                             (ep, k)
                         }
                     };
-                    let ct = seal_e2ee_message(
+                    let plain_hash = horon_network_crypto::derive(
                         &key,
-                        &room,
-                        send_epoch,
-                        &self.actor,
-                        &client_id,
-                        parent,
-                        &plain,
-                    )?;
+                        &[
+                            b"horon-e2ee-retry-cache-v1",
+                            room.as_bytes(),
+                            client_id.as_bytes(),
+                            &plain,
+                        ]
+                        .concat(),
+                    );
+                    let cache_key = (room.clone(), client_id.clone(), send_epoch, plain_hash);
+                    let ct = {
+                        let cached = {
+                            let cache = self.e2ee.lock().await;
+                            cache.sent_ciphertexts.get(&cache_key).cloned()
+                        };
+                        if let Some(existing) = cached {
+                            existing
+                        } else {
+                            let sealed = seal_e2ee_message(
+                                &key,
+                                &room,
+                                send_epoch,
+                                &self.actor,
+                                &client_id,
+                                parent,
+                                &plain,
+                            )?;
+                            let mut cache = self.e2ee.lock().await;
+                            if cache.sent_ciphertexts.len() >= 64 {
+                                cache.sent_ciphertexts.clear();
+                            }
+                            cache.sent_ciphertexts.insert(cache_key, sealed.clone());
+                            sealed
+                        }
+                    };
                     let attempt = self
                         .raw_call(Action::Send {
                             room: room.clone(),

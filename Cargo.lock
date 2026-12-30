@@ -813,6 +813,7 @@ dependencies = [
  "horon-network-crypto",
  "reqwest",
  "ring",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",

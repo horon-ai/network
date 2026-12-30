@@ -19,7 +19,11 @@ use std::{
     io::{Read, Seek, SeekFrom, Write},
     net::IpAddr,
     path::{Path, PathBuf},
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::process::Command;
 use zeroize::Zeroizing;
@@ -28,6 +32,7 @@ use zeroize::Zeroizing;
 pub const BOTS_CONFIG_VERSION: u32 = 1;
 const MAX_BOTS_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
+const MAX_INBOX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_CONTEXT_MESSAGES: usize = 32;
 const MAX_TIMEOUT_SECS: u64 = 3600;
@@ -1095,7 +1100,7 @@ pub async fn invoke_bot(
 ) -> Result<BotOutcome> {
     validate_invocation(spec, event, env)?;
     let limit = timeout_override.unwrap_or_else(|| Duration::from_secs(spec.timeout_secs));
-    let outcome = tokio::time::timeout(limit, invoke_inner(spec, event, http, env))
+    let outcome = tokio::time::timeout(limit, invoke_inner(spec, event, http, env, limit))
         .await
         .context("bot adapter timed out")??;
     match outcome {
@@ -1121,6 +1126,7 @@ async fn invoke_inner(
     event: &BotEvent,
     http: &reqwest::Client,
     env: &SecretEnv,
+    budget: Duration,
 ) -> Result<BotOutcome> {
     let reply_mode = spec.effective_reply_mode();
     match &spec.driver {
@@ -1332,7 +1338,10 @@ async fn invoke_inner(
                 "permit": event.permit,
             }))?;
 
-            let delivery_id = format!("{}:{}:{}", event.room, event.seq, event.bot_actor);
+            let delivery_id = format!(
+                "{}:{}:{}:{}",
+                event.room, event.seq, event.bot_actor, event.bot_name
+            );
             let mut req = http
                 .post(url)
                 .header("Content-Type", "application/json")
@@ -1404,12 +1413,22 @@ async fn invoke_inner(
             wake_args,
             wake_env,
         } => {
+            struct CancelOnDrop(Arc<AtomicBool>);
+            impl Drop for CancelOnDrop {
+                fn drop(&mut self) {
+                    self.0.store(true, Ordering::SeqCst);
+                }
+            }
+            let cancel = Arc::new(AtomicBool::new(false));
+            let _cancel_guard = CancelOnDrop(Arc::clone(&cancel));
+            let deadline = Instant::now() + budget;
             let inbox_path = path.clone();
             let event_cloned = event.clone();
-            let line =
-                tokio::task::spawn_blocking(move || append_inbox_event(&inbox_path, &event_cloned))
-                    .await
-                    .context("inbox append worker panicked")??;
+            let line = tokio::task::spawn_blocking(move || {
+                append_inbox_event(&inbox_path, &event_cloned, &cancel, deadline)
+            })
+            .await
+            .context("inbox append worker panicked")??;
             if let Some(cmd_path) = wake_command {
                 let workdir =
                     tempfile::tempdir().context("cannot create wake working directory")?;
@@ -1456,7 +1475,12 @@ pub fn sign_webhook_payload(secret: &[u8], timestamp: u64, body: &[u8]) -> Strin
     hex::encode(outer.finalize())
 }
 
-fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
+fn append_inbox_event(
+    path: &Path,
+    event: &BotEvent,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1549,11 +1573,29 @@ fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
     #[cfg(not(unix))]
     let _ = prior_meta;
 
-    // Exclusive lock serializes multi-bot writes and protects tail deduplication on wake retries.
-    file.lock()
-        .with_context(|| format!("cannot lock inbox {}", path.display()))?;
+    // Cancellable bounded exclusive lock serializes multi-bot writes and protects tail
+    // deduplication without hanging Tokio shutdown or leaking blocking pool threads.
+    loop {
+        match file.try_lock() {
+            Ok(()) => break,
+            Err(fs::TryLockError::WouldBlock) => {
+                ensure!(
+                    !cancel.load(Ordering::SeqCst) && Instant::now() < deadline,
+                    "timed out or cancelled waiting for inbox lock on {}",
+                    path.display()
+                );
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(fs::TryLockError::Error(err)) => {
+                return Err(err).with_context(|| format!("cannot lock inbox {}", path.display()));
+            }
+        }
+    }
 
-    let delivery_id = format!("{}:{}:{}", event.room, event.seq, event.bot_actor);
+    let delivery_id = format!(
+        "{}:{}:{}:{}",
+        event.room, event.seq, event.bot_actor, event.bot_name
+    );
     let mut line = serde_json::to_string(&json!({
         "protocol": 1,
         "event": "message",
@@ -1573,15 +1615,16 @@ fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
     }))?;
     line.push('\n');
 
-    // Deduplicate against recent tail entries so retrying a failing wake_command never appends twice.
-    const TAIL_DEDUP_BYTES: u64 = 64 * 1024;
+    // Dynamic deduplication window >= line.len() + 64 KiB ensures even large events (~256 KiB)
+    // are completely covered so retrying a failing wake_command never appends duplicate lines.
     let file_len = file.metadata()?.len();
     if file_len > 0 {
-        let start = file_len.saturating_sub(TAIL_DEDUP_BYTES);
+        let dedup_window = (line.len() as u64).saturating_add(64 * 1024).min(file_len);
+        let start = file_len.saturating_sub(dedup_window);
         file.seek(SeekFrom::Start(start))?;
         let mut tail_bytes = Vec::new();
         std::io::Read::by_ref(&mut file)
-            .take(TAIL_DEDUP_BYTES)
+            .take(dedup_window)
             .read_to_end(&mut tail_bytes)?;
         let tail_str = String::from_utf8_lossy(&tail_bytes);
         let already_written = tail_str.lines().any(|existing| {
@@ -1592,6 +1635,30 @@ fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
         });
         if already_written {
             return Ok(line);
+        }
+    }
+
+    // Rotate oversized inbox log before appending a new record (never rotate through a symlink).
+    if file_len >= MAX_INBOX_FILE_BYTES {
+        let rotated = path.with_extension("jsonl.1");
+        let rotated_ok = match fs::symlink_metadata(&rotated) {
+            Ok(rm) => !rm.file_type().is_symlink() && rm.is_file(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
+        if rotated_ok && fs::rename(path, &rotated).is_ok() {
+            let mut fresh_opts = OpenOptions::new();
+            fresh_opts.create(true).read(true).append(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                fresh_opts.mode(0o600);
+            }
+            if let Ok(mut fresh) = fresh_opts.open(path) {
+                fresh.write_all(line.as_bytes())?;
+                fresh.sync_data()?;
+                return Ok(line);
+            }
         }
     }
 

@@ -237,6 +237,7 @@ enum PendingPushTemplate {
     Dm { actor: String, peer: String },
     Invite { room: String, peer: String },
     Role { room: String, peer: String },
+    KeyPublished { room: String, recipient: String },
     ActorKeyChanged { actor: String },
 }
 
@@ -261,6 +262,12 @@ fn classify_rpc_action(actor: &str, action: &Action) -> PendingPushTemplate {
         Action::Role { room, peer, .. } => PendingPushTemplate::Role {
             room: room.clone(),
             peer: peer.clone(),
+        },
+        Action::PublishKey {
+            room, recipient, ..
+        } => PendingPushTemplate::KeyPublished {
+            room: room.clone(),
+            recipient: recipient.clone(),
         },
         Action::Revoke { id } | Action::Rekey { id, .. } => {
             PendingPushTemplate::ActorKeyChanged { actor: id.clone() }
@@ -299,6 +306,10 @@ fn finalize_push_hint(template: PendingPushTemplate, result: &Value) -> RpcPushH
                 actors: vec![peer],
             }
         }
+        PendingPushTemplate::KeyPublished { room, recipient } => RpcPushHint::MembershipChanged {
+            room: Some(room),
+            actors: vec![recipient],
+        },
         PendingPushTemplate::ActorKeyChanged { actor } => RpcPushHint::ActorKeyChanged { actor },
     }
 }
@@ -910,5 +921,27 @@ mod tests {
                 }
             )]
         );
+
+        // 5. Action::PublishKey wakes ONLY the target recipient via MembershipChanged (R3B-3).
+        let pk_template = classify_rpc_action(
+            "admin",
+            &Action::PublishKey {
+                room: "sec".into(),
+                epoch: 1,
+                recipient: "bot".into(),
+                wrapped: "wrapped_blob".into(),
+            },
+        );
+        let pk_hint = finalize_push_hint(pk_template, &json!({"ok": true}));
+        assert_eq!(
+            pk_hint,
+            RpcPushHint::MembershipChanged {
+                room: Some("sec".into()),
+                actors: vec!["bot".into()],
+            }
+        );
+        let pk_dirs = plan_event_directives(&db, &pk_hint, &sockets, now).unwrap();
+        assert_eq!(pk_dirs.len(), 1);
+        assert_eq!(pk_dirs[0].0, 0);
     }
 }

@@ -63,6 +63,8 @@ pub struct ServeOptions {
     pub ready_file: Option<PathBuf>,
     /// Maximum time to wait for active RPCs and WebSocket sessions to drain cleanly on shutdown.
     pub drain_timeout: Duration,
+    /// Optional SQLite database path used to preload persisted `filters` rules at relay startup.
+    pub db_path: Option<PathBuf>,
 }
 
 impl ServeOptions {
@@ -76,6 +78,7 @@ impl ServeOptions {
             control_bind: None,
             ready_file: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
+            db_path: None,
         }
     }
 }
@@ -96,6 +99,10 @@ enum RelayEvent {
         actor: String,
     },
     Invited {
+        room: String,
+        actor: String,
+    },
+    KeyPublished {
         room: String,
         actor: String,
     },
@@ -127,6 +134,10 @@ enum PostAction {
         room: String,
         peer: String,
         remove: bool,
+    },
+    PublishKey {
+        room: String,
+        recipient: String,
     },
     Filter {
         actor: String,
@@ -163,6 +174,12 @@ fn classify_post_action(req: &Request) -> PostAction {
             room: room.clone(),
             peer: peer.clone(),
             remove: role == "remove",
+        },
+        Action::PublishKey {
+            room, recipient, ..
+        } => PostAction::PublishKey {
+            room: room.clone(),
+            recipient: recipient.clone(),
         },
         Action::Filter { peer, mode } => PostAction::Filter {
             actor: req.actor.clone(),
@@ -215,6 +232,12 @@ fn emit_post_events(
                 let _ = tx.send(RelayEvent::MembershipAdded { room, actor: peer });
             }
         }
+        PostAction::PublishKey { room, recipient } => {
+            let _ = tx.send(RelayEvent::KeyPublished {
+                room,
+                actor: recipient,
+            });
+        }
         PostAction::Filter { actor, peer, mode } => {
             if let Ok(mut map) = filters.lock() {
                 if mode == "allow" {
@@ -225,9 +248,7 @@ fn emit_post_events(
             }
         }
         PostAction::Revoke { id } => {
-            if let Ok(mut map) = filters.lock() {
-                map.retain(|(a, _), _| a != &id);
-            }
+            // Preserve persisted SQLite filters so a later Rekey keeps mute/block rules aligned.
             let _ = tx.send(RelayEvent::ActorKeyChanged {
                 actor: id,
                 reason: "revoked",
@@ -768,6 +789,19 @@ async fn event_frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSe
                             break;
                         }
                     }
+                    Ok(RelayEvent::KeyPublished { room, actor })
+                        if actor == sub.actor && sub.joined_rooms.contains(&room) =>
+                    {
+                        if let Ok(sealed) = seal_push_event(
+                            &sub.push_key,
+                            &RelayPushEvent::RoomsChanged { room: Some(room) },
+                        ) && !matches!(
+                            timeout(Duration::from_secs(5), socket.send(Message::Binary(sealed.into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
                     Ok(RelayEvent::Message { room, seq, actor }) => {
                         if sub.joined_rooms.contains(&room)
                             && !state.is_sender_filtered_for(&sub.actor, &actor)
@@ -1112,6 +1146,48 @@ pub async fn serve(
     serve_with_options(store, key, options).await
 }
 
+fn load_filters_from_sqlite(path: &Path) -> Result<HashMap<(String, String), String>> {
+    let conn = rusqlite::Connection::open_with_flags(
+        path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let mut stmt =
+        conn.prepare("SELECT actor, peer, mode FROM filters WHERE mode IN ('mute', 'block')")?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            (r.get::<_, String>(0)?, r.get::<_, String>(1)?),
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = HashMap::new();
+    for row in rows {
+        let (k, v) = row?;
+        out.insert(k, v);
+    }
+    Ok(out)
+}
+
+fn preload_filters(store: &Store, db_path: Option<&Path>) -> HashMap<(String, String), String> {
+    if let Some(path) = db_path
+        && let Ok(map) = load_filters_from_sqlite(path)
+    {
+        return map;
+    }
+    // Fallback for embedders/tests calling `serve(store, ...)` without `db_path`:
+    // snapshot into a private temporary SQLite file, load `filters`, then delete immediately.
+    let tmp = std::env::temp_dir().join(format!(
+        "horon-relay-filters-{}-{}.db",
+        std::process::id(),
+        &super::random_id()[..12]
+    ));
+    let loaded = store
+        .backup(&tmp)
+        .and_then(|()| load_filters_from_sqlite(&tmp))
+        .unwrap_or_default();
+    let _ = std::fs::remove_file(&tmp);
+    loaded
+}
+
 /// Serve the authenticated relay with zero-downtime handover, drain timeout, and control options.
 pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptions) -> Result<()> {
     if let Some(control_bind) = options.control_bind {
@@ -1120,6 +1196,7 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
             "control listener must bind to loopback"
         );
     }
+    let initial_filters = preload_filters(&store, options.db_path.as_deref());
     let listener = bind_tcp_listener(options.bind, options.handover).await?;
     let bound_addr = listener.local_addr()?;
 
@@ -1132,7 +1209,7 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         sockets: Arc::new(Semaphore::new(128)),
         event_sockets: Arc::new(Semaphore::new(256)),
         unauth_event_sockets: Arc::new(Semaphore::new(MAX_UNAUTH_EVENT_SOCKETS)),
-        filters: Mutex::new(HashMap::new()),
+        filters: Mutex::new(initial_filters),
         draining: AtomicBool::new(false),
         active_requests: AtomicUsize::new(0),
         active_sockets: AtomicUsize::new(0),

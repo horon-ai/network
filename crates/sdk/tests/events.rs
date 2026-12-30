@@ -1241,3 +1241,222 @@ async fn round1_hardening_filter_deferred_1013_keepalive_rate_url_and_unauth_cap
 
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn round3_filter_survives_restart_publish_key_pushes_and_e2ee_retry_reuses_ciphertext() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("network.db");
+    let key = [42u8; 32];
+    let relay_id = Identity::generate();
+    let relay_pub = relay_id.public();
+    let admin_id = Identity::generate();
+    let bot_id = Identity::generate();
+
+    let bind = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let store1 = Store::init(&db_path, key, &admin_id.public().fingerprint()).unwrap();
+    let mut opts1 = horon_network_sdk::ServeOptions::new(bind);
+    opts1.db_path = Some(db_path.clone());
+    let clone_id = |id: &Identity| -> Identity {
+        serde_json::from_slice(&serde_json::to_vec(id).unwrap()).unwrap()
+    };
+    let relay_id_1 = clone_id(&relay_id);
+    let task1 = tokio::spawn(async move {
+        horon_network_sdk::serve_with_options(store1, relay_id_1, opts1).await
+    });
+
+    let ep = Endpoint {
+        url: format!("http://{bind}"),
+        relay: relay_pub.clone(),
+    };
+    let probe = horon_network_sdk::net::local_http_client_builder()
+        .build()
+        .unwrap();
+    for _ in 0..80 {
+        if probe
+            .get(format!("http://{bind}/health"))
+            .send()
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let admin = Client::new_direct(ep.clone(), "admin".into(), clone_id(&admin_id)).unwrap();
+    let bot = Client::new_direct(ep.clone(), "bot".into(), clone_id(&bot_id)).unwrap();
+    admin
+        .call(Action::Register {
+            id: "bot".into(),
+            fingerprint: bot_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Create {
+            room: "r3".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "r3".into(),
+            peer: "bot".into(),
+        })
+        .await
+        .unwrap();
+    bot.call(Action::Join { room: "r3".into() }).await.unwrap();
+
+    // Bot mutes admin BEFORE relay restart (R3B-2).
+    bot.call(Action::Filter {
+        peer: "admin".into(),
+        mode: "mute".into(),
+    })
+    .await
+    .unwrap();
+
+    // Cleanly stop relay 1 and restart relay 2 on the SAME SQLite database.
+    let _ = admin.call(Action::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), task1).await;
+
+    let store2 = Store::load(&db_path, key).unwrap();
+    let mut opts2 = horon_network_sdk::ServeOptions::new(bind);
+    opts2.db_path = Some(db_path.clone());
+    let task2 = tokio::spawn(async move {
+        horon_network_sdk::serve_with_options(store2, relay_id, opts2).await
+    });
+    for _ in 0..80 {
+        if probe
+            .get(format!("http://{bind}/health"))
+            .send()
+            .await
+            .is_ok()
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    // After restart, bot connects to /v1/events: muted admin message must STILL be suppressed!
+    let (_, mut stream) = EventStream::connect(&ep, "bot", &bot_id).await.unwrap();
+    admin
+        .call(Action::Send {
+            room: "r3".into(),
+            text: "should stay muted after restart".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    let muted_wait = tokio::time::timeout(
+        Duration::from_millis(350),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await;
+    assert!(
+        muted_wait.is_err(),
+        "SQLite filter must survive relay restart and suppress muted push: {muted_wait:?}"
+    );
+
+    // R3B-3 & R3B-4: E2EE PublishKey wakes recipient on /v1/events, AND retrying Action::Send
+    // with the same client_id & text reuses cached ciphertext (duplicate: true, no mismatch error).
+    admin
+        .call(Action::Create {
+            room: "r3e2ee".into(),
+            e2ee: true,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "r3e2ee".into(),
+            peer: "bot".into(),
+        })
+        .await
+        .unwrap();
+    // Drain invite RoomsChanged.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    bot.call(Action::Join {
+        room: "r3e2ee".into(),
+    })
+    .await
+    .unwrap();
+    // Drain join RoomsChanged.
+    let _ = tokio::time::timeout(
+        Duration::from_secs(2),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    // Admin syncs room keys (runs Action::PublishKey for `bot`) -> bot receives RoomsChanged wake!
+    admin.sync_room_keys("r3e2ee").await.unwrap();
+    let key_wake = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        key_wake,
+        RelayPushEvent::RoomsChanged {
+            room: Some("r3e2ee".into()),
+        },
+        "Action::PublishKey must wake target recipient on /v1/events"
+    );
+
+    // Retrying identical E2EE Send with same client_id reuses ciphertext and returns duplicate: true.
+    let first = admin
+        .call(Action::Send {
+            room: "r3e2ee".into(),
+            text: "idempotent e2ee body".into(),
+            parent: None,
+            id: Some("e2ee_retry_id_01".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    let second = admin
+        .call(Action::Send {
+            room: "r3e2ee".into(),
+            text: "idempotent e2ee body".into(),
+            parent: None,
+            id: Some("e2ee_retry_id_01".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(first["seq"], second["seq"]);
+    assert_eq!(second["duplicate"], true);
+
+    stream.close().await;
+    let _ = admin.call(Action::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), task2).await;
+}

@@ -187,7 +187,19 @@ pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     f.write_all(bytes)?;
     f.as_file().sync_all()?;
     if replace {
-        f.persist(path)?;
+        let mut pending = f;
+        for attempt in 0..4u8 {
+            match pending.persist(path) {
+                Ok(_) => return Ok(()),
+                Err(err)
+                    if attempt < 3 && err.error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    pending = err.file;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     } else {
         f.persist_noclobber(path)?;
     }
@@ -579,6 +591,7 @@ impl Home {
         let mut options = ServeOptions::new(config.bind.unwrap_or(self.bind()?));
         options.socket = config.socket.map(Path::to_path_buf);
         options.handover = config.handover;
+        options.db_path = Some(self.path("network.db"));
         options.control_bind = Some(
             config
                 .control_bind

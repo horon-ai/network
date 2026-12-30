@@ -663,7 +663,7 @@ impl DurableObject for RelayObject {
         }
         match self.process_packet(&bytes) {
             Ok((reply, event, push_hint)) => {
-                if event.as_ref().is_some_and(|ev| ev.outcome != "denied") {
+                if event.is_some() {
                     let _ = ws.serialize_attachment(RpcSocketAttachment::authenticated(now_secs()));
                 }
                 self.notify_event_subscribers(&push_hint);
