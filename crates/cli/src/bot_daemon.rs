@@ -35,14 +35,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, HashSet},
     fs::{self, File, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Notify, watch};
 
 const BOT_STATE_VERSION: u32 = 1;
 const MAX_LEDGER_ENTRIES: usize = 1024;
@@ -1247,9 +1247,20 @@ async fn run_actor_supervisor(
                     None,
                 );
                 // Dedicated reader task keeps EventStream heartbeats ticking steadily even while
-                // reconcile ticks fire or slow adapters execute (prevents heartbeat starvation).
-                let (ev_tx, mut ev_rx) =
-                    mpsc::channel::<std::result::Result<RelayPushEvent, EventStreamError>>(64);
+                // reconcile ticks fire or slow adapters execute, coalescing burst wakes into a
+                // lock-free-bounded PendingWake + Notify mailbox (zero backpressure or shutdown deadlock).
+                #[derive(Default)]
+                struct PendingWake {
+                    rooms: HashSet<String>,
+                    resync: bool,
+                    error: Option<EventStreamError>,
+                    closed: bool,
+                }
+                let wake_state = Arc::new(Mutex::new(PendingWake::default()));
+                let wake_notify = Arc::new(Notify::new());
+                let wake_state_bg = Arc::clone(&wake_state);
+                let wake_notify_bg = Arc::clone(&wake_notify);
+                let actor_for_reader = actor.clone();
                 let mut reader_shutdown = shutdown_rx.clone();
                 let reader_task = tokio::spawn(async move {
                     loop {
@@ -1260,11 +1271,47 @@ async fn run_actor_supervisor(
                             }
                             ev = stream.next_event(HEARTBEAT_INTERVAL) => ev,
                         };
-                        let is_err = item.is_err();
-                        if ev_tx.send(item).await.is_err() || is_err {
+                        let stop = match item {
+                            Ok(RelayPushEvent::Message {
+                                room,
+                                seq: _,
+                                actor: sender,
+                            }) => {
+                                if sender != actor_for_reader
+                                    && let Ok(mut guard) = wake_state_bg.lock()
+                                {
+                                    if guard.rooms.len() >= 256 {
+                                        guard.resync = true;
+                                    } else {
+                                        guard.rooms.insert(room);
+                                    }
+                                }
+                                false
+                            }
+                            Ok(RelayPushEvent::RoomsChanged { .. })
+                            | Ok(RelayPushEvent::Resync) => {
+                                if let Ok(mut guard) = wake_state_bg.lock() {
+                                    guard.resync = true;
+                                }
+                                false
+                            }
+                            Err(err) => {
+                                if let Ok(mut guard) = wake_state_bg.lock() {
+                                    guard.error = Some(err);
+                                    guard.closed = true;
+                                }
+                                true
+                            }
+                        };
+                        wake_notify_bg.notify_one();
+                        if stop {
                             break;
                         }
                     }
+                    if let Ok(mut guard) = wake_state_bg.lock() {
+                        guard.closed = true;
+                    }
+                    wake_notify_bg.notify_one();
                 });
 
                 ctx.update_rooms_from_value(&initial_rooms);
@@ -1277,9 +1324,113 @@ async fn run_actor_supervisor(
                 reconcile_tick.tick().await;
 
                 while !*shutdown_rx.borrow() {
+                    // Drain any coalesced wakes that arrived while syncing before awaiting again.
+                    let (pending_rooms, pending_resync, pending_err, reader_closed) = {
+                        let Ok(mut guard) = wake_state.lock() else {
+                            break;
+                        };
+                        let rooms = std::mem::take(&mut guard.rooms);
+                        let resync = std::mem::take(&mut guard.resync);
+                        let err = guard.error.take();
+                        let closed = guard.closed;
+                        (rooms, resync, err, closed)
+                    };
+
+                    if pending_resync {
+                        if ctx.refresh_rooms().await.is_ok() {
+                            sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
+                        }
+                    } else if !pending_rooms.is_empty() {
+                        let mut sorted_rooms: Vec<String> = pending_rooms.into_iter().collect();
+                        sorted_rooms.sort();
+                        for room in sorted_rooms {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                            if !ctx.room_roles.contains_key(&room) {
+                                let _ = ctx.refresh_rooms().await;
+                            }
+                            if ctx.room_roles.contains_key(&room) {
+                                sync_single_room(&shared, &mut ctx, &room, &mut shutdown_rx).await;
+                            }
+                        }
+                    }
+
+                    if let Some(err) = pending_err {
+                        match err {
+                            EventStreamError::Unauthorized(reason) => {
+                                shared.logger.log(
+                                    "error",
+                                    "events_unauthorized",
+                                    None,
+                                    Some(&actor),
+                                    None,
+                                    None,
+                                    Some("unauthorized"),
+                                    None,
+                                    Some(&reason),
+                                );
+                                pause_actor_bots(
+                                    &shared,
+                                    &ctx.bots,
+                                    &format!("relay revoked or rekeyed actor `{actor}`"),
+                                );
+                                shared.set_actor_stream_mode(&actor, "unauthorized");
+                                wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
+                                break;
+                            }
+                            EventStreamError::Unsupported(reason) => {
+                                shared.logger.log(
+                                    "warn",
+                                    "events_unsupported_fallback",
+                                    None,
+                                    Some(&actor),
+                                    None,
+                                    None,
+                                    Some("poll_fallback"),
+                                    None,
+                                    Some(&reason),
+                                );
+                                polling_only = true;
+                                break;
+                            }
+                            err => {
+                                shared.logger.log(
+                                    "warn",
+                                    "events_disconnected",
+                                    None,
+                                    Some(&actor),
+                                    None,
+                                    None,
+                                    Some("reconnecting"),
+                                    None,
+                                    Some(&err.to_string()),
+                                );
+                                break;
+                            }
+                        }
+                    }
+                    if reader_closed {
+                        break;
+                    }
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+
+                    // Register notification BEFORE re-checking state so no wakeup can be lost.
+                    let notified = wake_notify.notified();
+                    tokio::pin!(notified);
+                    notified.as_mut().enable();
+                    let has_more = wake_state.lock().ok().is_some_and(|g| {
+                        !g.rooms.is_empty() || g.resync || g.error.is_some() || g.closed
+                    });
+                    if has_more {
+                        continue;
+                    }
+
                     tokio::select! {
                         _ = wait_for_shutdown(&mut shutdown_rx) => {
-                            let _ = reader_task.await;
+                            let _ = tokio::time::timeout(Duration::from_secs(3), reader_task).await;
                             return;
                         }
                         _ = reconcile_tick.tick() => {
@@ -1288,82 +1439,14 @@ async fn run_actor_supervisor(
                                 sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
                             }
                         }
-                        maybe_ev = ev_rx.recv() => {
-                            let Some(ev) = maybe_ev else {
-                                break;
-                            };
-                            match ev {
-                                Ok(RelayPushEvent::Message { room, seq: _, actor: sender }) => {
-                                    if sender == actor {
-                                        continue;
-                                    }
-                                    if !ctx.room_roles.contains_key(&room) {
-                                        let _ = ctx.refresh_rooms().await;
-                                    }
-                                    if ctx.room_roles.contains_key(&room) {
-                                        sync_single_room(&shared, &mut ctx, &room, &mut shutdown_rx).await;
-                                    }
-                                }
-                                Ok(RelayPushEvent::RoomsChanged { .. }) | Ok(RelayPushEvent::Resync) => {
-                                    if ctx.refresh_rooms().await.is_ok() {
-                                        sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
-                                    }
-                                }
-                                Err(EventStreamError::Unauthorized(reason)) => {
-                                    shared.logger.log(
-                                        "error",
-                                        "events_unauthorized",
-                                        None,
-                                        Some(&actor),
-                                        None,
-                                        None,
-                                        Some("unauthorized"),
-                                        None,
-                                        Some(&reason),
-                                    );
-                                    pause_actor_bots(
-                                        &shared,
-                                        &ctx.bots,
-                                        &format!("relay revoked or rekeyed actor `{actor}`"),
-                                    );
-                                    shared.set_actor_stream_mode(&actor, "unauthorized");
-                                    wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
-                                    break;
-                                }
-                                Err(EventStreamError::Unsupported(reason)) => {
-                                    shared.logger.log(
-                                        "warn",
-                                        "events_unsupported_fallback",
-                                        None,
-                                        Some(&actor),
-                                        None,
-                                        None,
-                                        Some("poll_fallback"),
-                                        None,
-                                        Some(&reason),
-                                    );
-                                    polling_only = true;
-                                    break;
-                                }
-                                Err(err) => {
-                                    shared.logger.log(
-                                        "warn",
-                                        "events_disconnected",
-                                        None,
-                                        Some(&actor),
-                                        None,
-                                        None,
-                                        Some("reconnecting"),
-                                        None,
-                                        Some(&err.to_string()),
-                                    );
-                                    break;
-                                }
-                            }
-                        }
+                        _ = &mut notified => {}
                     }
                 }
-                reader_task.abort();
+                if *shutdown_rx.borrow() {
+                    let _ = tokio::time::timeout(Duration::from_secs(2), reader_task).await;
+                } else {
+                    reader_task.abort();
+                }
             }
             Err(EventStreamError::Unsupported(reason)) => {
                 shared.logger.log(
