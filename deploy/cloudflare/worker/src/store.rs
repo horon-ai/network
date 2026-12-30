@@ -436,12 +436,17 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
         let actors = self
             .db
             .exec(
-                "SELECT id,fingerprint,human,capability,status,seen FROM actors ORDER BY id",
+                "SELECT id,fingerprint,human,capability,status,seen,public_key FROM actors ORDER BY id",
                 &[],
             )?
             .rows
             .into_iter()
             .map(|r| -> Result<Value> {
+                let public_key_b64 = match r.col(6)? {
+                    SqlVal::Null => Value::Null,
+                    SqlVal::Blob(b) => Value::String(Base64::encode_string(b)),
+                    other => bail!("unexpected public_key type: {other:?}"),
+                };
                 Ok(json!({
                     "id": r.col(0)?.as_str()?,
                     "fingerprint": r.col(1)?.as_str()?,
@@ -449,13 +454,17 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
                     "capability": r.col(3)?.as_str()?,
                     "status": r.col(4)?.as_str()?,
                     "seen": r.col(5)?.as_i64()?,
+                    "public_key_b64": public_key_b64,
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
 
         let rooms = self
             .db
-            .exec("SELECT id,owner,direct,epoch FROM rooms ORDER BY id", &[])?
+            .exec(
+                "SELECT id,owner,direct,epoch,e2ee FROM rooms ORDER BY id",
+                &[],
+            )?
             .rows
             .into_iter()
             .map(|r| -> Result<Value> {
@@ -464,6 +473,7 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
                     "owner": r.col(1)?.as_str()?,
                     "direct": r.col(2)?.as_bool()?,
                     "epoch": r.col(3)?.as_i64()?,
+                    "e2ee": r.col(4)?.as_bool()?,
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -481,6 +491,25 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
                     "room": r.col(0)?.as_str()?,
                     "actor": r.col(1)?.as_str()?,
                     "role": r.col(2)?.as_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let room_keys = self
+            .db
+            .exec(
+                "SELECT room,epoch,recipient,sender,wrapped FROM room_keys ORDER BY room,epoch,recipient",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "room": r.col(0)?.as_str()?,
+                    "epoch": r.col(1)?.as_i64()?,
+                    "recipient": r.col(2)?.as_str()?,
+                    "sender": r.col(3)?.as_str()?,
+                    "wrapped_b64": Base64::encode_string(r.col(4)?.as_blob()?),
                 }))
             })
             .collect::<Result<Vec<_>>>()?;
@@ -537,16 +566,18 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             "actors": actors,
             "rooms": rooms,
             "members": members,
+            "room_keys": room_keys,
             "messages": messages,
             "threads": threads,
         });
         let backup_key = Zeroizing::new(derive(&self.key, BACKUP_DERIVE_LABEL));
-        seal(&backup_key, BACKUP_AAD, &serde_json::to_vec(&payload)?)
+        let encoded = Zeroizing::new(serde_json::to_vec(&payload)?);
+        seal(&backup_key, BACKUP_AAD, &encoded)
     }
 
     pub fn open_encrypted_snapshot(store_key: &[u8; 32], sealed: &[u8]) -> Result<Value> {
         let backup_key = Zeroizing::new(derive(store_key, BACKUP_DERIVE_LABEL));
-        let plain = open(&backup_key, BACKUP_AAD, sealed)?;
+        let plain = Zeroizing::new(open(&backup_key, BACKUP_AAD, sealed)?);
         Ok(serde_json::from_slice(&plain)?)
     }
 }
@@ -949,7 +980,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     &[SqlVal::from(id.as_str())],
                 )?;
                 self.db.exec(
-                    "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1)",
+                    "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1 AND role!='invited')",
                     &[SqlVal::from(id.as_str())],
                 )?;
                 Ok(json!({"ok": true}))
@@ -974,7 +1005,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let rooms_rotated = self
                     .db
                     .exec(
-                        "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1) RETURNING id",
+                        "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1 AND role!='invited') RETURNING id",
                         &[SqlVal::from(id.as_str())],
                     )?
                     .rows
@@ -1195,6 +1226,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 Ok(json!({"ok": true}))
             }
             Filter { peer, mode } => {
+                valid_id(&peer)?;
                 ensure!(
                     matches!(mode.as_str(), "mute" | "block" | "allow") && peer != me,
                     "choose a different peer and mute, block or allow"
@@ -1682,6 +1714,12 @@ impl<D: SqlDb> ContextOp<'_, D> {
             }
             RevokeSkill { agent, digest } => {
                 self.admin()?;
+                valid_id(&agent)?;
+                valid_hash(
+                    digest
+                        .strip_prefix("sha256:")
+                        .context("expected sha256 digest")?,
+                )?;
                 self.db.exec(
                     "DELETE FROM installed WHERE actor=?1 AND digest=?2",
                     &[SqlVal::from(agent.as_str()), SqlVal::from(digest.as_str())],
@@ -2427,13 +2465,47 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&plain).unwrap();
         assert_eq!(parsed["text"], secret);
 
-        // Even an opened R2 snapshot (with store_key!) contains zero plaintext secret.
+        // Even an opened R2 snapshot (with store_key!) contains zero plaintext secret,
+        // while preserving E2EE flags, verified public keys, and wrapped room epoch keys.
         let snap = store.export_encrypted_snapshot(now + 10).unwrap();
         let opened =
             CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&store_key, &snap).unwrap();
         assert!(!serde_json::to_string(&opened).unwrap().contains(secret));
+        assert_eq!(opened["rooms"][0]["e2ee"], true);
+        assert_eq!(opened["room_keys"].as_array().unwrap().len(), 2);
+        assert!(
+            opened["actors"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|a| a["public_key_b64"].is_string())
+        );
 
-        // Revoking Alice removes her across all rooms, rotates epoch to 2, and blocks auth.
+        // Pending invitation to a second room that Alice never joined must not rotate its epoch.
+        sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Create {
+                room: "invited-only".into(),
+                e2ee: true,
+            },
+            now + 10,
+        );
+        sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Invite {
+                room: "invited-only".into(),
+                peer: "alice".into(),
+            },
+            now + 10,
+        );
+
+        // Revoking Alice removes her across all rooms, rotates epoch to 2 on joined rooms only, and blocks auth.
         let (rev, _) = sealed_call(
             &store,
             &relay,
@@ -2444,6 +2516,17 @@ mod tests {
         );
         assert_eq!(rev["result"]["revoked"], "alice");
         assert_eq!(rev["result"]["rooms_rotated"], 1);
+        let (invited_keys, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Keys {
+                room: "invited-only".into(),
+            },
+            now + 11,
+        );
+        assert_eq!(invited_keys["result"]["epoch"], 1);
         let (denied_alice, _) =
             sealed_call(&store, &relay, &alice, "alice", Action::Rooms, now + 12);
         assert!(denied_alice.get("error").is_some());
