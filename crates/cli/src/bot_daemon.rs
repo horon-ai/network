@@ -35,14 +35,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::{BTreeMap, HashMap, VecDeque},
+    collections::{BTreeMap, HashMap},
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 
 const BOT_STATE_VERSION: u32 = 1;
 const MAX_LEDGER_ENTRIES: usize = 1024;
@@ -213,28 +213,6 @@ pub fn matches_mention(text: &str, bot_name: &str, actor: &str) -> bool {
 /// Merges process CA/proxy overrides with private `bot.env` (process env takes precedence;
 /// `bot.env` supplies any missing values such as proxy credentials omitted from OS service files).
 pub fn merged_network_env(secret_env: &SecretEnv) -> (CaEnv, ProxyEnv, Option<String>) {
-    let mut ca = CaEnv::from_process();
-    if ca.ssl_cert_file.is_none()
-        && let Some(val) = secret_env.get_file_only("SSL_CERT_FILE")
-    {
-        ca.ssl_cert_file = Some(PathBuf::from(val.trim()));
-    }
-    if ca.ssl_cert_dir.is_none()
-        && let Some(val) = secret_env.get_file_only("SSL_CERT_DIR")
-    {
-        ca.ssl_cert_dir = Some(val.trim().into());
-    }
-    if ca.requests_ca_bundle.is_none()
-        && let Some(val) = secret_env.get_file_only("REQUESTS_CA_BUNDLE")
-    {
-        ca.requests_ca_bundle = Some(PathBuf::from(val.trim()));
-    }
-    if ca.curl_ca_bundle.is_none()
-        && let Some(val) = secret_env.get_file_only("CURL_CA_BUNDLE")
-    {
-        ca.curl_ca_bundle = Some(PathBuf::from(val.trim()));
-    }
-
     let first_file = |names: &[&str]| -> Option<String> {
         names
             .iter()
@@ -242,6 +220,29 @@ pub fn merged_network_env(secret_env: &SecretEnv) -> (CaEnv, ProxyEnv, Option<St
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
     };
+
+    let mut ca = CaEnv::from_process();
+    if ca.ssl_cert_file.is_none()
+        && let Some(val) = first_file(&["SSL_CERT_FILE"])
+    {
+        ca.ssl_cert_file = Some(PathBuf::from(val));
+    }
+    if ca.ssl_cert_dir.is_none()
+        && let Some(val) = first_file(&["SSL_CERT_DIR"])
+    {
+        ca.ssl_cert_dir = Some(val.into());
+    }
+    if ca.requests_ca_bundle.is_none()
+        && let Some(val) = first_file(&["REQUESTS_CA_BUNDLE"])
+    {
+        ca.requests_ca_bundle = Some(PathBuf::from(val));
+    }
+    if ca.curl_ca_bundle.is_none()
+        && let Some(val) = first_file(&["CURL_CA_BUNDLE"])
+    {
+        ca.curl_ca_bundle = Some(PathBuf::from(val));
+    }
+
     let mut proxy = ProxyEnv::from_process();
     if proxy.http_proxy.is_none() {
         proxy.http_proxy = first_file(&["HTTP_PROXY", "http_proxy"]);
@@ -487,7 +488,7 @@ pub fn render_template(preset: &str, actor: &str, rooms: Vec<String>) -> Result<
     }))
 }
 
-/// Reads recent metadata-only JSONL records from `<home>/logs/bot-daemon.jsonl`.
+/// Reads recent metadata-only JSONL records from the tail of `<home>/logs/bot-daemon.jsonl`.
 pub fn read_logs(home: &Home, limit: usize) -> Result<Vec<Value>> {
     let path = home.path("logs").join("bot-daemon.jsonl");
     let meta = match fs::symlink_metadata(&path) {
@@ -500,11 +501,21 @@ pub fn read_logs(home: &Home, limit: usize) -> Result<Vec<Value>> {
         "bot daemon log must be a regular non-symlink file: {}",
         path.display()
     );
+    let mut file = File::open(&path)?;
+    let truncated_head = if meta.len() > MAX_LOG_READ_BYTES {
+        file.seek(SeekFrom::End(-(MAX_LOG_READ_BYTES as i64)))?;
+        true
+    } else {
+        false
+    };
     let mut bytes = Vec::new();
-    File::open(&path)?
-        .take(MAX_LOG_READ_BYTES)
-        .read_to_end(&mut bytes)?;
-    let text = String::from_utf8_lossy(&bytes);
+    file.take(MAX_LOG_READ_BYTES).read_to_end(&mut bytes)?;
+    let raw = String::from_utf8_lossy(&bytes);
+    let text = if truncated_head {
+        raw.find('\n').map_or("", |pos| &raw[pos + 1..])
+    } else {
+        &raw
+    };
     let mut entries: Vec<Value> = text
         .lines()
         .filter(|l| !l.trim().is_empty())
@@ -768,6 +779,17 @@ async fn shutdown_signal() {
     let _ = tokio::signal::ctrl_c().await;
 }
 
+async fn wait_for_shutdown(shutdown_rx: &mut watch::Receiver<bool>) {
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        if shutdown_rx.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
 /// Runs the always-on real-time bot supervisor daemon until `SIGINT`/`SIGTERM` (or one pass with `--once`).
 pub async fn run_daemon(home: &Home, opts: RunOptions) -> Result<Value> {
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -912,7 +934,7 @@ pub async fn run_daemon_with_shutdown(
             Some("waiting cleanly with zero enabled bots"),
         );
         if !opts.once && !*shutdown_rx.borrow() {
-            let _ = shutdown_rx.changed().await;
+            wait_for_shutdown(&mut shutdown_rx).await;
         }
         finalize_shutdown(&shared);
         return Ok(json!({"ok": true, "mode": "idle", "enabled_bots": 0}));
@@ -1002,8 +1024,8 @@ struct ActorContext {
     /// Known `actor -> is_human` map from `Action::Agents` (fail-closed: absent == false).
     agents_human: HashMap<String, bool>,
     last_agents_refresh: Option<Instant>,
-    /// Recent decrypted messages per room for context-window attachment.
-    context_cache: HashMap<String, VecDeque<ContextMessage>>,
+    /// Recent decrypted messages per room indexed by `seq` (deduplicated & sorted).
+    context_cache: HashMap<String, BTreeMap<i64, ContextMessage>>,
 }
 
 impl ActorContext {
@@ -1065,19 +1087,18 @@ impl ActorContext {
         if let Some(&human) = self.agents_human.get(sender) {
             return human;
         }
-        self.refresh_agents(false).await;
+        // Cache miss for an actor present in Action::History -> force immediate refresh so newly
+        // registered human accounts within 10s of startup are never silently misclassified.
+        self.refresh_agents(true).await;
         // Fail-closed: unknown actor is treated as non-human so bot loops cannot bypass trigger: human.
         self.agents_human.get(sender).copied().unwrap_or(false)
     }
 
     fn record_context_message(&mut self, room: &str, msg: ContextMessage) {
         let cache = self.context_cache.entry(room.to_owned()).or_default();
-        if cache.back().is_some_and(|last| last.seq == msg.seq) {
-            return;
-        }
-        cache.push_back(msg);
+        cache.insert(msg.seq, msg);
         while cache.len() > MAX_CONTEXT_CACHE {
-            cache.pop_front();
+            cache.pop_first();
         }
     }
 
@@ -1088,11 +1109,8 @@ impl ActorContext {
         let Some(cache) = self.context_cache.get(room) else {
             return Vec::new();
         };
-        let mut items: Vec<ContextMessage> = cache
-            .iter()
-            .filter(|m| m.seq < before_seq)
-            .cloned()
-            .collect();
+        let mut items: Vec<ContextMessage> =
+            cache.range(..before_seq).map(|(_, m)| m.clone()).collect();
         if items.len() > max_items {
             items.drain(0..items.len() - max_items);
         }
@@ -1172,7 +1190,7 @@ async fn run_actor_supervisor(
             }
             while !*shutdown_rx.borrow() {
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break,
+                    _ = wait_for_shutdown(&mut shutdown_rx) => break,
                     _ = tokio::time::sleep(shared.poll_interval) => {
                         if last_reconcile.elapsed() >= shared.reconcile_interval {
                             let _ = ctx.refresh_rooms().await;
@@ -1203,7 +1221,7 @@ async fn run_actor_supervisor(
         };
 
         let connect_res = tokio::select! {
-            _ = shutdown_rx.changed() => break,
+            _ = wait_for_shutdown(&mut shutdown_rx) => break,
             res = EventStream::connect_with_env(
                 &endpoint,
                 &actor,
@@ -1228,6 +1246,27 @@ async fn run_actor_supervisor(
                     None,
                     None,
                 );
+                // Dedicated reader task keeps EventStream heartbeats ticking steadily even while
+                // reconcile ticks fire or slow adapters execute (prevents heartbeat starvation).
+                let (ev_tx, mut ev_rx) =
+                    mpsc::channel::<std::result::Result<RelayPushEvent, EventStreamError>>(64);
+                let mut reader_shutdown = shutdown_rx.clone();
+                let reader_task = tokio::spawn(async move {
+                    loop {
+                        let item = tokio::select! {
+                            _ = wait_for_shutdown(&mut reader_shutdown) => {
+                                stream.close().await;
+                                break;
+                            }
+                            ev = stream.next_event(HEARTBEAT_INTERVAL) => ev,
+                        };
+                        let is_err = item.is_err();
+                        if ev_tx.send(item).await.is_err() || is_err {
+                            break;
+                        }
+                    }
+                });
+
                 ctx.update_rooms_from_value(&initial_rooms);
                 ctx.refresh_agents(false).await;
                 // Catch up any messages that arrived while offline or reconnecting.
@@ -1239,8 +1278,8 @@ async fn run_actor_supervisor(
 
                 while !*shutdown_rx.borrow() {
                     tokio::select! {
-                        _ = shutdown_rx.changed() => {
-                            stream.close().await;
+                        _ = wait_for_shutdown(&mut shutdown_rx) => {
+                            let _ = reader_task.await;
                             return;
                         }
                         _ = reconcile_tick.tick() => {
@@ -1249,7 +1288,10 @@ async fn run_actor_supervisor(
                                 sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
                             }
                         }
-                        ev = stream.next_event(HEARTBEAT_INTERVAL) => {
+                        maybe_ev = ev_rx.recv() => {
+                            let Some(ev) = maybe_ev else {
+                                break;
+                            };
                             match ev {
                                 Ok(RelayPushEvent::Message { room, seq: _, actor: sender }) => {
                                     if sender == actor {
@@ -1321,6 +1363,7 @@ async fn run_actor_supervisor(
                         }
                     }
                 }
+                reader_task.abort();
             }
             Err(EventStreamError::Unsupported(reason)) => {
                 shared.logger.log(
@@ -1383,7 +1426,7 @@ async fn wait_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, dur: Duration
         return;
     }
     tokio::select! {
-        _ = shutdown_rx.changed() => {}
+        _ = wait_for_shutdown(shutdown_rx) => {}
         _ = tokio::time::sleep(dur) => {}
     }
 }
@@ -1640,7 +1683,7 @@ async fn sync_bot_room(
                 bot_actor: spec.actor.clone(),
                 room: room.to_owned(),
                 seq,
-                thread: msg["thread"].as_i64().unwrap_or(seq),
+                thread: msg["root"].as_i64().unwrap_or(seq),
                 parent: msg["parent"].as_i64(),
                 sender: sender.to_owned(),
                 text,
@@ -1747,7 +1790,11 @@ async fn process_bot_event(
             if *shutdown_rx.borrow() {
                 return EventAction::Hold;
             }
-            match invoke_bot(spec, event, &shared.http, &shared.secret_env, None).await {
+            let call_res = tokio::select! {
+                _ = wait_for_shutdown(shutdown_rx) => return EventAction::Hold,
+                res = invoke_bot(spec, event, &shared.http, &shared.secret_env, None) => res,
+            };
+            match call_res {
                 Ok(_) => {
                     if let Ok(mut st) = shared.state.lock() {
                         let entry = st.bots.entry(bot_name.to_owned()).or_default();
@@ -1889,9 +1936,11 @@ async fn process_bot_event(
     let claim_started = Instant::now();
     let mut last_err = String::new();
     let mut outcome_opt = None;
+    let mut shutdown_aborted = false;
 
     for attempt in 0..=spec.max_retries {
         if *shutdown_rx.borrow() {
+            shutdown_aborted = true;
             last_err = "daemon shutting down".to_owned();
             break;
         }
@@ -1904,15 +1953,21 @@ async fn process_bot_event(
             break;
         }
         let call_limit = remaining.min(Duration::from_secs(spec.timeout_secs));
-        match invoke_bot(
-            spec,
-            event,
-            &shared.http,
-            &shared.secret_env,
-            Some(call_limit),
-        )
-        .await
-        {
+        let call_res = tokio::select! {
+            _ = wait_for_shutdown(shutdown_rx) => {
+                shutdown_aborted = true;
+                last_err = "daemon shutting down".to_owned();
+                break;
+            }
+            res = invoke_bot(
+                spec,
+                event,
+                &shared.http,
+                &shared.secret_env,
+                Some(call_limit),
+            ) => res,
+        };
+        match call_res {
             Ok(outcome) => {
                 outcome_opt = Some(outcome);
                 break;
@@ -2052,21 +2107,36 @@ async fn process_bot_event(
             EventAction::Advance
         }
         None => {
-            // Exhausted retries inside this single Claim lease: release with Finish(failed=true),
-            // record in `exhausted` so UNIQUE(actor,parent,kind) never deadlocks, and pause before
-            // the NEXT message once consecutive_failures reaches max_consecutive_failures.
-            let _ = ctx
-                .client
-                .call(Action::Finish {
+            // Release permit promptly on failure or shutdown; record in `exhausted` so
+            // UNIQUE(actor,parent,kind) never deadlocks on restart.
+            let _ = tokio::time::timeout(
+                Duration::from_secs(2),
+                ctx.client.call(Action::Finish {
                     permit,
                     failed: true,
-                })
-                .await;
+                }),
+            )
+            .await;
             if let Ok(mut st) = shared.state.lock() {
                 st.bots
                     .entry(bot_name.to_owned())
                     .or_default()
                     .record_exhausted(ledger_key);
+            }
+            if shutdown_aborted {
+                shared.persist_state_and_status();
+                shared.logger.log(
+                    "info",
+                    "adapter_aborted_on_shutdown",
+                    Some(bot_name),
+                    Some(&spec.actor),
+                    Some(&event.room),
+                    Some(event.seq),
+                    Some("shutdown_aborted"),
+                    Some(started.elapsed().as_millis() as u64),
+                    None,
+                );
+                return EventAction::Hold;
             }
             let paused = record_adapter_failure(shared, bot_name, spec, &last_err);
             shared.logger.log(
@@ -2592,6 +2662,293 @@ mod tests {
                 .any(|m| m["actor"] == "bot" && m["untrusted"]["text"] == "recovered reply"),
             "held message msg_b must be delivered cleanly upon recovery without permit deadlock"
         );
+
+        relay.shutdown().await;
+    }
+
+    #[test]
+    fn merged_network_env_ignores_blank_ca_values_and_read_logs_tails_large_files() {
+        let env = SecretEnv::from_pairs([
+            ("SSL_CERT_FILE", "   "),
+            ("SSL_CERT_DIR", ""),
+            ("REQUESTS_CA_BUNDLE", ""),
+            ("CURL_CA_BUNDLE", ""),
+            ("HTTPS_PROXY", "http://127.0.0.1:8080"),
+        ]);
+        let (ca, proxy, _) = merged_network_env(&env);
+        if std::env::var_os("SSL_CERT_FILE").is_none() {
+            assert!(ca.ssl_cert_file.is_none());
+        }
+        if std::env::var_os("SSL_CERT_DIR").is_none() {
+            assert!(ca.ssl_cert_dir.is_none());
+        }
+        if std::env::var_os("HTTPS_PROXY").is_none() && std::env::var_os("https_proxy").is_none() {
+            assert_eq!(proxy.https_proxy.as_deref(), Some("http://127.0.0.1:8080"));
+        }
+
+        // Write >2 MiB of JSONL records and confirm read_logs returns the newest tail entries.
+        let tmp = tempfile::tempdir().unwrap();
+        let home = Home(tmp.path().join("h"));
+        home.prepare().unwrap();
+        let log_dir = home.path("logs");
+        Home::private_dir(&log_dir).unwrap();
+        let log_path = log_dir.join("bot-daemon.jsonl");
+        let pad = "x".repeat(500);
+        let mut f = File::create(&log_path).unwrap();
+        for idx in 0..4600usize {
+            writeln!(f, "{{\"idx\":{idx},\"pad\":\"{pad}\"}}").unwrap();
+        }
+        f.flush().unwrap();
+        assert!(fs::metadata(&log_path).unwrap().len() > MAX_LOG_READ_BYTES);
+        let tail = read_logs(&home, 3).unwrap();
+        assert_eq!(tail.len(), 3);
+        assert_eq!(tail[0]["idx"], 4597);
+        assert_eq!(tail[2]["idx"], 4599);
+    }
+
+    #[tokio::test]
+    async fn thread_root_newly_registered_human_and_fast_shutdown_during_slow_adapter() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+
+        // Capture webhook payload to assert `thread == root_seq` on a threaded reply from a
+        // newly registered human account added AFTER daemon startup.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cap_addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let cap_bg = Arc::clone(&captured);
+        let cap_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let cap_inner = Arc::clone(&cap_bg);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut total = None;
+                    loop {
+                        let n = s.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if total.is_none()
+                            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&buf[..pos]);
+                            let cl = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            total = Some(pos + 4 + cl);
+                        }
+                        if let Some(t) = total
+                            && buf.len() >= t
+                        {
+                            break;
+                        }
+                    }
+                    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                        && let Ok(v) = serde_json::from_slice::<Value>(&buf[pos + 4..])
+                    {
+                        cap_inner.lock().unwrap().push(v);
+                    }
+                    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}";
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+
+        let mut cfg = BotConfigFile::default();
+        cfg.bots.insert(
+            "watcher".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["live".into()],
+                exclude_rooms: Vec::new(),
+                driver: BotDriver::Webhook {
+                    url: format!("http://{cap_addr}"),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Notify),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 30,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 2,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let home_bg = relay.home.clone();
+        let daemon = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+
+        // Register a brand-new human account AFTER daemon startup (<10s) and send a threaded reply.
+        let alice_id = Identity::generate();
+        home::save(
+            &relay.home.identity_path("alice").unwrap(),
+            &serde_json::to_vec(&alice_id).unwrap(),
+            true,
+        )
+        .unwrap();
+        admin
+            .call(Action::Register {
+                id: "alice".into(),
+                fingerprint: alice_id.public().fingerprint(),
+                human: true,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "live".into(),
+                peer: "alice".into(),
+            })
+            .await
+            .unwrap();
+        let alice = relay.home.local_client("alice").unwrap();
+        alice
+            .call(Action::Join {
+                room: "live".into(),
+            })
+            .await
+            .unwrap();
+
+        let root_seq = admin
+            .call(Action::Send {
+                room: "live".into(),
+                text: "thread root".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        let reply_seq = alice
+            .call(Action::Send {
+                room: "live".into(),
+                text: "from brand new human".into(),
+                parent: Some(root_seq),
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+
+        let mut matched = None;
+        for _ in 0..50 {
+            if let Some(found) = captured
+                .lock()
+                .unwrap()
+                .iter()
+                .find(|v| v["seq"] == reply_seq)
+                .cloned()
+            {
+                matched = Some(found);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let payload = matched.expect("newly registered human reply must trigger Notify bot");
+        assert_eq!(payload["actor"], "alice");
+        assert_eq!(payload["parent"], root_seq);
+        assert_eq!(
+            payload["thread"], root_seq,
+            "BotEvent.thread must reflect relay root, not seq"
+        );
+
+        tx.send_replace(true);
+        daemon.await.unwrap().unwrap();
+        cap_srv.abort();
+
+        // Shutdown during a slow/hanging adapter must complete promptly (<2s vs timeout_secs=30).
+        let hang_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hang_addr = hang_listener.local_addr().unwrap();
+        let (hit_tx, mut hit_rx) = tokio::sync::oneshot::channel::<()>();
+        let hang_srv = tokio::spawn(async move {
+            if let Ok((_s, _)) = hang_listener.accept().await {
+                let _ = hit_tx.send(());
+                tokio::time::sleep(Duration::from_secs(60)).await;
+            }
+        });
+        cfg.bots.get_mut("watcher").unwrap().driver = BotDriver::Webhook {
+            url: format!("http://{hang_addr}"),
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        };
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+        admin
+            .call(Action::Send {
+                room: "live".into(),
+                text: "trigger hanging webhook".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap();
+
+        let (tx2, rx2) = watch::channel(false);
+        let home_bg2 = relay.home.clone();
+        let daemon2 = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_bg2, RunOptions::default(), rx2).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), &mut hit_rx)
+            .await
+            .expect("daemon should invoke hanging webhook")
+            .unwrap();
+        let stop_started = Instant::now();
+        tx2.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(2), daemon2)
+            .await
+            .expect("shutdown must abort in-flight adapter within 2s")
+            .unwrap()
+            .unwrap();
+        assert!(stop_started.elapsed() < Duration::from_secs(2));
+        hang_srv.abort();
 
         relay.shutdown().await;
     }

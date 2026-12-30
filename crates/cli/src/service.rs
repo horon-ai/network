@@ -227,13 +227,16 @@ fn default_service_dir(home: &Home, platform: ServicePlatform) -> Result<PathBuf
 }
 
 pub fn manifest_path(home: &Home, opts: &ServiceOptions) -> Result<PathBuf> {
+    let home_abs = validate_clean_path(&home.0, "home")?;
     let dir = match &opts.service_dir {
         Some(d) => validate_clean_path(d, "service directory")?,
         None => default_service_dir(home, opts.platform)?,
     };
     Ok(match opts.platform {
-        ServicePlatform::MacOsLaunchAgent => dir.join(format!("{}.plist", launchd_label(&home.0))),
-        ServicePlatform::LinuxSystemdUser => dir.join(systemd_unit_name(&home.0)),
+        ServicePlatform::MacOsLaunchAgent => {
+            dir.join(format!("{}.plist", launchd_label(&home_abs)))
+        }
+        ServicePlatform::LinuxSystemdUser => dir.join(systemd_unit_name(&home_abs)),
         ServicePlatform::WindowsTaskHelper => dir.join("install-bot-task.ps1"),
     })
 }
@@ -266,6 +269,10 @@ fn systemd_escape(input: &str) -> String {
     }
     out.push('"');
     out
+}
+
+fn systemd_path_escape(input: &str) -> String {
+    input.replace('%', "%%")
 }
 
 fn powershell_single_quote(input: &str) -> String {
@@ -393,8 +400,8 @@ StandardError=append:{stderr}
 WantedBy=default.target
 "#,
         hash = home_hash(home),
-        stdout = stdout_log.to_string_lossy(),
-        stderr = stderr_log.to_string_lossy(),
+        stdout = systemd_path_escape(&stdout_log.to_string_lossy()),
+        stderr = systemd_path_escape(&stderr_log.to_string_lossy()),
     )
 }
 
@@ -595,6 +602,13 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
 /// Unloads and removes the managed OS service manifest for `home`. Never deletes keys or data.
 pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     let target = manifest_path(home, opts)?;
+    if let Some(parent) = target.parent()
+        && parent.exists()
+    {
+        ensure_non_symlink_parent(parent)?;
+    }
+    ensure_non_symlink_target(&target)?;
+    let existed = fs::symlink_metadata(&target).is_ok();
     let mut unloaded = false;
     if !opts.no_load {
         match opts.platform {
@@ -622,18 +636,12 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
             ServicePlatform::WindowsTaskHelper => {}
         }
     }
-    let removed = match fs::symlink_metadata(&target) {
-        Ok(meta) => {
-            ensure!(
-                !meta.file_type().is_symlink() && meta.is_file(),
-                "service manifest path must be a regular non-symlink file: {}",
-                target.display()
-            );
-            fs::remove_file(&target)?;
-            true
-        }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => false,
-        Err(err) => return Err(err.into()),
+    let removed = if existed {
+        ensure_non_symlink_target(&target)?;
+        fs::remove_file(&target)?;
+        true
+    } else {
+        false
     };
     Ok(json!({
         "uninstalled": true,
@@ -657,9 +665,18 @@ pub fn uninstall_managed_if_present(home: &Home) -> Result<Value> {
 /// Controls an installed OS service (`start`, `stop`, or `restart`).
 pub fn control_service(home: &Home, opts: &ServiceOptions, action: &str) -> Result<Value> {
     let target = manifest_path(home, opts)?;
+    if let Some(parent) = target.parent() {
+        ensure_non_symlink_parent(parent)?;
+    }
+    let meta = fs::symlink_metadata(&target).with_context(|| {
+        format!(
+            "bot service is not installed at {}; run `horon-network bot install` first",
+            target.display()
+        )
+    })?;
     ensure!(
-        target.is_file(),
-        "bot service is not installed at {}; run `horon-network bot install` first",
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "service manifest path must be a regular non-symlink file: {}",
         target.display()
     );
     if opts.no_load {
@@ -900,7 +917,44 @@ mod tests {
                     .to_string()
                     .contains("non-symlink")
             );
+            assert!(
+                control_service(&home, &symlink_opts, "start")
+                    .unwrap_err()
+                    .to_string()
+                    .contains("non-symlink")
+            );
             assert!(decoy.exists());
+
+            // Symlink service directory itself must also be rejected on uninstall.
+            let real_dir = tmp.path().join("real-svc");
+            fs::create_dir_all(&real_dir).unwrap();
+            let dir_link = tmp.path().join("link-svc");
+            std::os::unix::fs::symlink(&real_dir, &dir_link).unwrap();
+            let link_dir_opts = ServiceOptions {
+                platform: ServicePlatform::LinuxSystemdUser,
+                service_dir: Some(dir_link),
+                config_path: None,
+                no_load: true,
+                executable: Some(tmp.path().join("bin")),
+            };
+            assert!(
+                uninstall_service(&home, &link_dir_opts)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not a symlink")
+            );
         }
+
+        // Systemd StandardOutput/StandardError paths escape `%` specifiers as `%%`.
+        let pct_home = tmp.path().join("home%100");
+        let unit = render_systemd_unit(
+            &pct_home,
+            &tmp.path().join("horon-network"),
+            None,
+            &pct_home.join("logs"),
+            &BTreeMap::new(),
+        );
+        assert!(unit.contains("StandardOutput=append:") && unit.contains("home%%100"));
+        assert!(unit.contains("StandardError=append:") && unit.contains("home%%100"));
     }
 }
