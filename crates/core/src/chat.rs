@@ -307,6 +307,11 @@ impl ContextTx<'_> {
                 thread,
             } => {
                 self.member(&room, false)?;
+                ensure!(after >= 0, "after cursor must be non-negative");
+                ensure!(
+                    thread.is_none_or(|root| root > 0),
+                    "thread root must be positive"
+                );
                 let mut q = db.prepare_cached(
                     "SELECT seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
                 )?;

@@ -1411,6 +1411,11 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 thread,
             } => {
                 self.member(&room, false)?;
+                ensure!(after >= 0, "after cursor must be non-negative");
+                ensure!(
+                    thread.is_none_or(|root| root > 0),
+                    "thread root must be positive"
+                );
                 let raw_rows = self
                     .db
                     .exec(
@@ -2566,5 +2571,33 @@ mod tests {
             now + 21,
         );
         assert!(bad_link.get("error").is_some());
+
+        // History rejects negative cursors and non-positive thread roots.
+        let (neg_after, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::History {
+                room: "links".into(),
+                after: -1,
+                thread: None,
+            },
+            now + 22,
+        );
+        assert!(neg_after.get("error").is_some());
+        let (zero_thread, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::History {
+                room: "links".into(),
+                after: 0,
+                thread: Some(0),
+            },
+            now + 23,
+        );
+        assert!(zero_thread.get("error").is_some());
     }
 }

@@ -554,6 +554,7 @@ async fn execute(
                 .await
         }
         Watch { room, mut after } => {
+            ensure!(after >= 0, "after cursor must be non-negative");
             let client = cached_client(home, actor, cache)?;
             let mut delay = 1;
             loop {
@@ -676,12 +677,40 @@ async fn execute(
 async fn run(cli: Cli) -> Result<()> {
     let home = home_path(&cli)?;
     if matches!(cli.cmd, Cmd::Shell) {
+        use std::io::{BufRead, Read};
+        const MAX_SHELL_LINE: usize = 64 * 1024;
         let mut cache = Some(HashMap::new());
+        let mut stdin = io::BufReader::new(io::stdin());
         loop {
             eprint!("{}> ", cli.actor);
             io::stderr().flush()?;
             let mut line = String::new();
-            if io::stdin().read_line(&mut line)? == 0 || matches!(line.trim(), "exit" | "quit") {
+            let read = stdin
+                .by_ref()
+                .take((MAX_SHELL_LINE + 1) as u64)
+                .read_line(&mut line)?;
+            if read == 0 {
+                break;
+            }
+            if line.len() > MAX_SHELL_LINE {
+                if !line.ends_with('\n') {
+                    loop {
+                        let buf = stdin.fill_buf()?;
+                        if buf.is_empty() {
+                            break;
+                        }
+                        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                            stdin.consume(pos + 1);
+                            break;
+                        }
+                        let len = buf.len();
+                        stdin.consume(len);
+                    }
+                }
+                eprintln!("command line exceeds {MAX_SHELL_LINE} bytes");
+                continue;
+            }
+            if matches!(line.trim(), "exit" | "quit") {
                 break;
             }
             let Some(parts) = shlex::split(&line) else {
@@ -704,6 +733,9 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let parsed = Cli::try_parse_from(args.into_iter().chain(parts));
             match parsed {
+                Ok(sub) if matches!(sub.cmd, Cmd::Mcp) => {
+                    eprintln!("exit the shell to run mcp");
+                }
                 Ok(sub) => {
                     match execute(&home, &sub.actor, sub.cmd, cli.json || sub.json, &mut cache)
                         .await

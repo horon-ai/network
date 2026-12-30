@@ -554,7 +554,8 @@ impl Home {
         self.db()?.backup(&p)?;
         let storage = self.storage()?;
         let k = Zeroizing::new(derive(&storage, b"backup"));
-        save(to, &seal(&k, b"snapshot-v1", &fs::read(p)?)?, false)?;
+        let plain = Zeroizing::new(fs::read(p)?);
+        save(to, &seal(&k, b"snapshot-v1", &plain)?, false)?;
         Ok(json!({"backup":to,"keys_included":false}))
     }
     pub fn restore(&self, from: &Path) -> Result<Value> {
@@ -565,11 +566,8 @@ impl Home {
         let tmp = tempfile::tempdir_in(&self.0)?;
         let path = tmp.path().join("snapshot");
         let backup_key = Zeroizing::new(derive(&key, b"backup"));
-        save(
-            &path,
-            &open(&backup_key, b"snapshot-v1", &fs::read(from)?)?,
-            false,
-        )?;
+        let opened = Zeroizing::new(open(&backup_key, b"snapshot-v1", &fs::read(from)?)?);
+        save(&path, &opened, false)?;
         let mut restored = Store::load(&path, *key)?;
         restored.quarantine(&self.identity("admin")?.public().fingerprint())?;
         let ready = tmp.path().join("clean");
@@ -608,7 +606,8 @@ impl Home {
         // Switch the network key first. An interrupted restore can never serve a stale snapshot under the old pin.
         write(&self.path("relay.key"), &relay, true)?;
         write(&self.path("endpoint.json"), &ep, true)?;
-        save(&db, &fs::read(ready)?, true)?;
+        let clean_db = Zeroizing::new(fs::read(ready)?);
+        save(&db, &clean_db, true)?;
         Ok(
             json!({"restored":true,"rollback":rollback,"damaged":damaged,"new_pin":ep.relay.fingerprint(),"action":"review membership and rekey each trusted participant"}),
         )
