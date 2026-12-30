@@ -1,4 +1,7 @@
-use super::{Identity, MAX_PACKET, Request, Store, now};
+use super::{
+    EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_PUSH_AAD, EVENTS_PUSH_KEY_LABEL, Identity,
+    MAX_PACKET, RelayPushEvent, Request, Store, WS_CLOSE_UNAUTHORIZED, now,
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -12,9 +15,11 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use horon_network_crypto::{Zeroizing, accept};
-use serde_json::json;
+use horon_network_core::Action;
+use horon_network_crypto::{Zeroizing, accept, seal};
+use serde_json::{Value, json};
 use std::{
+    collections::HashSet,
     net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
@@ -25,7 +30,7 @@ use std::{
 };
 use tokio::{
     net::TcpListener,
-    sync::{Semaphore, watch},
+    sync::{Semaphore, broadcast, watch},
     time::timeout,
 };
 
@@ -33,9 +38,12 @@ const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
 const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const EVENTS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 const MAX_UNAUTH_PINGS: u8 = 2;
 const MAX_IDLE_PINGS: u8 = 4;
 const WS_CLOSE_SERVICE_RESTART: u16 = 1012;
+const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 
 /// Configuration for running the authenticated relay, including zero-downtime handover options.
 #[derive(Clone, Debug)]
@@ -69,14 +77,150 @@ impl ServeOptions {
     }
 }
 
+#[derive(Clone, Debug)]
+enum RelayEvent {
+    Message {
+        room: String,
+        seq: i64,
+        actor: String,
+    },
+    MembershipAdded {
+        room: String,
+        actor: String,
+    },
+    MembershipRemoved {
+        room: String,
+        actor: String,
+    },
+    Invited {
+        room: String,
+        actor: String,
+    },
+    ActorKeyChanged {
+        actor: String,
+        reason: &'static str,
+    },
+}
+
+enum PostAction {
+    None,
+    Send {
+        room: String,
+        actor: String,
+    },
+    CreateOrJoin {
+        room: String,
+        actor: String,
+    },
+    Dm {
+        actor: String,
+        peer: String,
+    },
+    Invite {
+        room: String,
+        peer: String,
+    },
+    Role {
+        room: String,
+        peer: String,
+        remove: bool,
+    },
+    Revoke {
+        id: String,
+    },
+    Rekey {
+        id: String,
+    },
+}
+
+fn classify_post_action(req: &Request) -> PostAction {
+    match &req.action {
+        Action::Send { room, .. } => PostAction::Send {
+            room: room.clone(),
+            actor: req.actor.clone(),
+        },
+        Action::Create { room, .. } | Action::Join { room } => PostAction::CreateOrJoin {
+            room: room.clone(),
+            actor: req.actor.clone(),
+        },
+        Action::Dm { peer, .. } => PostAction::Dm {
+            actor: req.actor.clone(),
+            peer: peer.clone(),
+        },
+        Action::Invite { room, peer } => PostAction::Invite {
+            room: room.clone(),
+            peer: peer.clone(),
+        },
+        Action::Role { room, peer, role } => PostAction::Role {
+            room: room.clone(),
+            peer: peer.clone(),
+            remove: role == "remove",
+        },
+        Action::Revoke { id } => PostAction::Revoke { id: id.clone() },
+        Action::Rekey { id, .. } => PostAction::Rekey { id: id.clone() },
+        _ => PostAction::None,
+    }
+}
+
+fn emit_post_events(tx: &broadcast::Sender<RelayEvent>, action: PostAction, result: &Value) {
+    match action {
+        PostAction::None => {}
+        PostAction::Send { room, actor } => {
+            if let Some(seq) = result["seq"].as_i64() {
+                let _ = tx.send(RelayEvent::Message { room, seq, actor });
+            }
+        }
+        PostAction::CreateOrJoin { room, actor } => {
+            let _ = tx.send(RelayEvent::MembershipAdded { room, actor });
+        }
+        PostAction::Dm { actor, peer } => {
+            if let Some(room) = result["room"].as_str() {
+                let _ = tx.send(RelayEvent::MembershipAdded {
+                    room: room.to_owned(),
+                    actor,
+                });
+                let _ = tx.send(RelayEvent::MembershipAdded {
+                    room: room.to_owned(),
+                    actor: peer,
+                });
+            }
+        }
+        PostAction::Invite { room, peer } => {
+            let _ = tx.send(RelayEvent::Invited { room, actor: peer });
+        }
+        PostAction::Role { room, peer, remove } => {
+            if remove {
+                let _ = tx.send(RelayEvent::MembershipRemoved { room, actor: peer });
+            } else {
+                let _ = tx.send(RelayEvent::MembershipAdded { room, actor: peer });
+            }
+        }
+        PostAction::Revoke { id } => {
+            let _ = tx.send(RelayEvent::ActorKeyChanged {
+                actor: id,
+                reason: "revoked",
+            });
+        }
+        PostAction::Rekey { id } => {
+            let _ = tx.send(RelayEvent::ActorKeyChanged {
+                actor: id,
+                reason: "rekeyed",
+            });
+        }
+    }
+}
+
 struct Relay {
     key: Identity,
     store: Mutex<Store>,
     workers: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
+    event_sockets: Arc<Semaphore>,
     draining: AtomicBool,
     active_requests: AtomicUsize,
     active_sockets: AtomicUsize,
+    active_event_sockets: AtomicUsize,
+    events_tx: broadcast::Sender<RelayEvent>,
     quit: watch::Sender<bool>,
 }
 type Shared = Arc<Relay>;
@@ -140,6 +284,7 @@ async fn health(State(state): State<Shared>) -> impl IntoResponse {
             "pid": std::process::id(),
             "active_requests": state.active_requests.load(Ordering::SeqCst),
             "active_sockets": state.active_sockets.load(Ordering::SeqCst),
+            "active_event_sockets": state.active_event_sockets.load(Ordering::SeqCst),
         })),
     )
 }
@@ -161,11 +306,21 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
         let (public, plain, session) = accept(&state_bg.key, serde_json::from_slice(&input)?)?;
         let plain = Zeroizing::new(plain);
         let req: Request = serde_json::from_slice(&plain)?;
-        let result = state_bg
-            .store
-            .lock()
-            .map_err(|_| anyhow::anyhow!("store unavailable"))?
-            .apply_with_public(&public, req, now());
+        let post_action = classify_post_action(&req);
+        let result = {
+            let mut store = state_bg
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store unavailable"))?;
+            let out = store.apply_with_public(&public, req, now());
+            // Emit while holding `store` lock so event order matches SQLite commit order.
+            if let Ok(ref v) = out
+                && v.get("error").is_none()
+            {
+                emit_post_events(&state_bg.events_tx, post_action, v);
+            }
+            out
+        };
         let response = match result {
             Ok(v) if v["shutting_down"] == true => {
                 state_bg.draining.store(true, Ordering::SeqCst);
@@ -239,6 +394,339 @@ fn restart_close_frame() -> Message {
         code: WS_CLOSE_SERVICE_RESTART,
         reason: "service restart".into(),
     }))
+}
+
+fn close_frame(code: u16, reason: &'static str) -> Message {
+    Message::Close(Some(CloseFrame {
+        code,
+        reason: reason.into(),
+    }))
+}
+
+async fn upgrade_events(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    upgrade: WebSocketUpgrade,
+) -> Result<impl IntoResponse, StatusCode> {
+    if is_browser_request(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if state.draining.load(Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let slot = state
+        .event_sockets
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    Ok(upgrade
+        .max_message_size(MAX_PACKET)
+        .max_frame_size(MAX_PACKET)
+        .on_upgrade(move |socket| async move {
+            let _slot = slot;
+            state.active_event_sockets.fetch_add(1, Ordering::SeqCst);
+            let _active = ActiveGuard(&state.active_event_sockets);
+            event_frames(state.clone(), socket).await
+        }))
+}
+
+struct AuthenticatedEventSubscriber {
+    actor: String,
+    push_key: Zeroizing<[u8; 32]>,
+    joined_rooms: HashSet<String>,
+    events_rx: broadcast::Receiver<RelayEvent>,
+}
+
+fn extract_joined_rooms(rooms_value: &Value) -> HashSet<String> {
+    rooms_value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let role = row["role"].as_str()?;
+            if matches!(role, "writer" | "reader") {
+                row["room"].as_str().map(str::to_owned)
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+async fn authenticate_event_handshake(
+    state: Shared,
+    input: Bytes,
+) -> Result<(Vec<u8>, Option<AuthenticatedEventSubscriber>), StatusCode> {
+    if state.draining.load(Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let slot = state
+        .workers
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    state.active_requests.fetch_add(1, Ordering::SeqCst);
+    let _active = ActiveGuard(&state.active_requests);
+    let state_bg = state.clone();
+    tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, Option<AuthenticatedEventSubscriber>)> {
+        let _slot = slot;
+        let (public, plain, session) = accept(&state_bg.key, serde_json::from_slice(&input)?)?;
+        let plain = Zeroizing::new(plain);
+        let req: Request = serde_json::from_slice(&plain)?;
+        ensure!(
+            matches!(req.action, Action::Rooms),
+            "event stream handshake requires Action::Rooms"
+        );
+        let actor = req.actor.clone();
+        let push_key = session.derive_key(EVENTS_PUSH_KEY_LABEL);
+        let (result, events_rx) = {
+            let mut store = state_bg
+                .store
+                .lock()
+                .map_err(|_| anyhow::anyhow!("store unavailable"))?;
+            // Subscribe before applying Rooms while holding store lock so no event can race.
+            let rx = state_bg.events_tx.subscribe();
+            let out = store.apply_with_public(&public, req, now());
+            (out, rx)
+        };
+        let (response, subscriber) = match result {
+            Ok(v) if v.get("error").is_some() => (json!({"error": v}), None),
+            Ok(v) => {
+                let joined_rooms = extract_joined_rooms(&v);
+                (
+                    json!({"result": v}),
+                    Some(AuthenticatedEventSubscriber {
+                        actor,
+                        push_key,
+                        joined_rooms,
+                        events_rx,
+                    }),
+                )
+            }
+            Err(e) => (
+                json!({"error": e.to_string(), "retryable": e.is::<horon_network_core::Deferred>()}),
+                None,
+            ),
+        };
+        let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
+        let reply = session.reply(&encoded)?;
+        Ok((reply, subscriber))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+fn seal_push_event(key: &[u8; 32], event: &RelayPushEvent) -> Result<Vec<u8>> {
+    let encoded = Zeroizing::new(serde_json::to_vec(event)?);
+    seal(key, EVENTS_PUSH_AAD, &encoded)
+}
+
+async fn event_frames(state: Shared, mut socket: WebSocket) {
+    let mut quit = state.quit.subscribe();
+    let mut unauth_pings: u8 = 0;
+
+    // Phase 1: authenticated Action::Rooms handshake within WS_AUTH_TIMEOUT.
+    let mut sub = loop {
+        if *quit.borrow() || state.draining.load(Ordering::SeqCst) {
+            let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
+            return;
+        }
+        let next = tokio::select! {
+            _ = quit.changed() => {
+                let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
+                return;
+            }
+            msg = timeout(WS_AUTH_TIMEOUT, socket.recv()) => msg,
+        };
+        match next {
+            Ok(Some(Ok(Message::Binary(bytes)))) => {
+                match authenticate_event_handshake(state.clone(), bytes).await {
+                    Ok((reply, Some(subscriber))) => {
+                        if !matches!(
+                            timeout(
+                                Duration::from_secs(5),
+                                socket.send(Message::Binary(reply.into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            return;
+                        }
+                        break subscriber;
+                    }
+                    Ok((reply, None)) => {
+                        let _ = timeout(
+                            Duration::from_secs(2),
+                            socket.send(Message::Binary(reply.into())),
+                        )
+                        .await;
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(WS_CLOSE_UNAUTHORIZED, "unauthorized")),
+                        )
+                        .await;
+                        return;
+                    }
+                    Err(status) => {
+                        let frame = if state.draining.load(Ordering::SeqCst)
+                            || status == StatusCode::SERVICE_UNAVAILABLE
+                        {
+                            restart_close_frame()
+                        } else if status == StatusCode::TOO_MANY_REQUESTS {
+                            close_frame(WS_CLOSE_TRY_AGAIN_LATER, "try again later")
+                        } else {
+                            close_frame(1008, "invalid event handshake")
+                        };
+                        let _ = timeout(Duration::from_secs(1), socket.send(frame)).await;
+                        return;
+                    }
+                }
+            }
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+                unauth_pings = unauth_pings.saturating_add(1);
+                if unauth_pings > MAX_UNAUTH_PINGS {
+                    let _ = timeout(
+                        Duration::from_secs(1),
+                        socket.send(close_frame(1008, "authentication required")),
+                    )
+                    .await;
+                    return;
+                }
+            }
+            Ok(Some(Ok(Message::Text(_)))) => {
+                // Reject pre-auth text frames including premature ping frames.
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    socket.send(close_frame(1008, "authentication required")),
+                )
+                .await;
+                return;
+            }
+            _ => return,
+        }
+    };
+
+    // Phase 2: stream encrypted metadata wake notifications until disconnect, revoke/rekey, or drain.
+    loop {
+        if *quit.borrow() || state.draining.load(Ordering::SeqCst) {
+            let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
+            break;
+        }
+        tokio::select! {
+            _ = quit.changed() => {
+                let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
+                break;
+            }
+            ev = sub.events_rx.recv() => {
+                match ev {
+                    Ok(RelayEvent::ActorKeyChanged { actor, reason }) if actor == sub.actor => {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(WS_CLOSE_UNAUTHORIZED, reason)),
+                        )
+                        .await;
+                        break;
+                    }
+                    Ok(RelayEvent::MembershipAdded { room, actor }) if actor == sub.actor => {
+                        sub.joined_rooms.insert(room.clone());
+                        if let Ok(sealed) = seal_push_event(
+                            &sub.push_key,
+                            &RelayPushEvent::RoomsChanged { room: Some(room) },
+                        ) && !matches!(
+                            timeout(Duration::from_secs(5), socket.send(Message::Binary(sealed.into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(RelayEvent::MembershipRemoved { room, actor }) if actor == sub.actor => {
+                        sub.joined_rooms.remove(&room);
+                        if let Ok(sealed) = seal_push_event(
+                            &sub.push_key,
+                            &RelayPushEvent::RoomsChanged { room: Some(room) },
+                        ) && !matches!(
+                            timeout(Duration::from_secs(5), socket.send(Message::Binary(sealed.into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(RelayEvent::Invited { room, actor }) if actor == sub.actor => {
+                        // Never add invited rooms to `joined_rooms`; only notify room-list change.
+                        if let Ok(sealed) = seal_push_event(
+                            &sub.push_key,
+                            &RelayPushEvent::RoomsChanged { room: Some(room) },
+                        ) && !matches!(
+                            timeout(Duration::from_secs(5), socket.send(Message::Binary(sealed.into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(RelayEvent::Message { room, seq, actor }) => {
+                        if sub.joined_rooms.contains(&room)
+                            && let Ok(sealed) = seal_push_event(
+                                &sub.push_key,
+                                &RelayPushEvent::Message { room, seq, actor },
+                            )
+                            && !matches!(
+                                timeout(Duration::from_secs(5), socket.send(Message::Binary(sealed.into()))).await,
+                                Ok(Ok(()))
+                            )
+                        {
+                            break;
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Fail closed on lag: a Revoke, Rekey, or Role remove may have been skipped.
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(WS_CLOSE_TRY_AGAIN_LATER, "resync required")),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+            msg = timeout(EVENTS_IDLE_TIMEOUT, socket.recv()) => {
+                match msg {
+                    Ok(Some(Ok(Message::Text(text)))) if text.as_str() == EVENTS_PING_TEXT => {
+                        if !matches!(
+                            timeout(
+                                Duration::from_secs(5),
+                                socket.send(Message::Text(EVENTS_PONG_TEXT.into())),
+                            )
+                            .await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
+                    Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
+                    Ok(Some(Ok(Message::Text(_)))) => {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(1008, "unexpected text frame")),
+                        )
+                        .await;
+                        break;
+                    }
+                    Ok(Some(Ok(Message::Binary(_)))) => {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(1008, "unexpected binary frame")),
+                        )
+                        .await;
+                        break;
+                    }
+                    _ => break,
+                }
+            }
+        }
+    }
 }
 
 async fn frames(state: Shared, mut socket: WebSocket) {
@@ -502,20 +990,25 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
     let bound_addr = listener.local_addr()?;
 
     let (quit, mut rx) = watch::channel(false);
+    let (events_tx, _) = broadcast::channel(EVENTS_CHANNEL_CAPACITY);
     let state = Arc::new(Relay {
         store: Mutex::new(store),
         key,
         workers: Arc::new(Semaphore::new(16)),
         sockets: Arc::new(Semaphore::new(128)),
+        event_sockets: Arc::new(Semaphore::new(256)),
         draining: AtomicBool::new(false),
         active_requests: AtomicUsize::new(0),
         active_sockets: AtomicUsize::new(0),
+        active_event_sockets: AtomicUsize::new(0),
+        events_tx,
         quit: quit.clone(),
     });
     let app = Router::new()
         .route("/health", get(health))
         .route("/v1/rpc", post(rpc))
         .route("/v1/ws", get(upgrade))
+        .route("/v1/events", get(upgrade_events))
         .layer(DefaultBodyLimit::max(MAX_PACKET))
         .layer(middleware::from_fn(security_headers))
         .with_state(state.clone());
@@ -633,6 +1126,7 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
     let _ = timeout(drain_budget, async {
         while state.active_requests.load(Ordering::SeqCst) > 0
             || state.active_sockets.load(Ordering::SeqCst) > 0
+            || state.active_event_sockets.load(Ordering::SeqCst) > 0
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }

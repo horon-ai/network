@@ -382,6 +382,13 @@ impl Session {
         }
     }
 
+    /// Derives an independent 32-byte key from this authenticated request session
+    /// for follow-up channel encryption (such as authenticated server-push event frames).
+    #[must_use]
+    pub fn derive_key(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(derive(&self.reply_key, label))
+    }
+
     /// Encrypts the answer to the accepted request.
     pub fn reply(self, plain: &[u8]) -> Result<Vec<u8>> {
         seal(&self.reply_key, &[], plain)

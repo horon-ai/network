@@ -1,0 +1,887 @@
+use futures_util::{SinkExt, StreamExt};
+use horon_network_crypto::request;
+use horon_network_sdk::{
+    Action, Client, EVENTS_PING_TEXT, Endpoint, EventStream, EventStreamError, Identity, Public,
+    RelayPushEvent, Request, Store,
+    net::{self, CaEnv, ProxyEnv},
+    now, random_id, serve,
+};
+use ring::{
+    rand::SystemRandom,
+    signature::{Ed25519KeyPair, KeyPair},
+};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+use std::{
+    net::{Ipv4Addr, SocketAddr, TcpListener as StdTcpListener},
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::{Duration, Instant},
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    task::JoinHandle,
+};
+use tokio_rustls::TlsAcceptor;
+use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+fn clone_identity(id: &Identity) -> Identity {
+    serde_json::from_slice(&serde_json::to_vec(id).unwrap()).unwrap()
+}
+
+struct TestRelay {
+    _dir: tempfile::TempDir,
+    addr: SocketAddr,
+    relay_pub: Public,
+    admin_id: Identity,
+    task: JoinHandle<anyhow::Result<()>>,
+}
+
+impl TestRelay {
+    async fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let relay_id = Identity::generate();
+        let relay_pub = relay_id.public();
+        let admin_id = Identity::generate();
+        let store = Store::init(
+            &dir.path().join("relay.db"),
+            [7; 32],
+            &admin_id.public().fingerprint(),
+        )
+        .unwrap();
+        let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        let task = tokio::spawn(async move { serve(store, relay_id, addr, None).await });
+        let probe = net::local_http_client_builder().build().unwrap();
+        for _ in 0..100 {
+            if probe
+                .get(format!("http://{addr}/health"))
+                .send()
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        Self {
+            _dir: dir,
+            addr,
+            relay_pub,
+            admin_id,
+            task,
+        }
+    }
+
+    fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            url: format!("http://{}", self.addr),
+            relay: self.relay_pub.clone(),
+        }
+    }
+
+    fn admin_client(&self) -> Client {
+        Client::new_direct(
+            self.endpoint(),
+            "admin".into(),
+            clone_identity(&self.admin_id),
+        )
+        .unwrap()
+    }
+
+    async fn shutdown(self) {
+        let _ = self.admin_client().call(Action::Shutdown).await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+    }
+}
+
+#[tokio::test]
+async fn realtime_push_delivers_sub_500ms_with_heartbeat_and_clean_shutdown_1012() {
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    let bot_id = Identity::generate();
+    admin
+        .call(Action::Register {
+            id: "bot".into(),
+            fingerprint: bot_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Create {
+            room: "live".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "live".into(),
+            peer: "bot".into(),
+        })
+        .await
+        .unwrap();
+    let bot_client =
+        Client::new_direct(relay.endpoint(), "bot".into(), clone_identity(&bot_id)).unwrap();
+    bot_client
+        .call(Action::Join {
+            room: "live".into(),
+        })
+        .await
+        .unwrap();
+
+    let (initial_rooms, mut stream) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "bot",
+        &bot_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+    assert!(
+        initial_rooms
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["room"] == "live" && r["role"] == "writer")
+    );
+
+    // Trigger heartbeat cycle (1s interval) before sending message so horon-ping/pong is exercised.
+    let sent_at = Instant::now();
+    let send_task = tokio::spawn({
+        let admin_ep = relay.endpoint();
+        let admin_key = clone_identity(&relay.admin_id);
+        async move {
+            tokio::time::sleep(Duration::from_millis(1200)).await;
+            let c = Client::new_direct(admin_ep, "admin".into(), admin_key).unwrap();
+            let t0 = Instant::now();
+            let res = c
+                .call(Action::Send {
+                    room: "live".into(),
+                    text: "instant wake".into(),
+                    parent: None,
+                    id: None,
+                    permit: None,
+                    link: None,
+                    attachment: None,
+                    ciphertext: None,
+                    epoch: None,
+                })
+                .await
+                .unwrap();
+            (res["seq"].as_i64().unwrap(), t0)
+        }
+    });
+
+    let event = tokio::time::timeout(
+        Duration::from_secs(5),
+        stream.next_event(Duration::from_secs(1)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let (seq, send_started) = send_task.await.unwrap();
+    let wake_latency = send_started.elapsed();
+    assert!(
+        sent_at.elapsed() >= Duration::from_millis(1100),
+        "heartbeat interval elapsed"
+    );
+    assert!(
+        wake_latency < Duration::from_millis(500),
+        "expected <500ms wake latency, got {wake_latency:?}"
+    );
+    assert_eq!(
+        event,
+        RelayPushEvent::Message {
+            room: "live".into(),
+            seq,
+            actor: "admin".into(),
+        }
+    );
+
+    // Clean shutdown closes active /v1/events immediately with Close(1012) and drains fast.
+    let shutdown_started = Instant::now();
+    admin.call(Action::Shutdown).await.unwrap();
+    let err = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_event(Duration::from_secs(5)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    match err {
+        EventStreamError::Closed(reason) => {
+            assert!(
+                reason.contains("1012") || reason.contains("service restart"),
+                "expected 1012 restart close, got {reason}"
+            );
+        }
+        other => panic!("expected Closed(1012) on shutdown, got {other:?}"),
+    }
+    tokio::time::timeout(Duration::from_secs(3), relay.task)
+        .await
+        .expect("relay should drain /v1/events promptly without 30s hang")
+        .unwrap()
+        .unwrap();
+    assert!(shutdown_started.elapsed() < Duration::from_secs(3));
+}
+
+#[tokio::test]
+async fn events_enforces_invited_exclusion_role_remove_rekey_and_revoke() {
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    let bot_id = Identity::generate();
+    admin
+        .call(Action::Register {
+            id: "bot".into(),
+            fingerprint: bot_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Create {
+            room: "secret-invite".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "secret-invite".into(),
+            peer: "bot".into(),
+        })
+        .await
+        .unwrap();
+
+    // Connect BEFORE joining `secret-invite` (actor only has role="invited").
+    let (_, mut stream) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "bot",
+        &bot_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+
+    // Messages sent to an invited-only room must NOT push to the unjoined actor.
+    admin
+        .call(Action::Send {
+            room: "secret-invite".into(),
+            text: "before join".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            stream.next_event(Duration::from_secs(10)),
+        )
+        .await
+        .is_err(),
+        "invited-only room must not push Message events"
+    );
+
+    // Join the room -> receives RoomsChanged, then receives Message pushes.
+    let bot_client =
+        Client::new_direct(relay.endpoint(), "bot".into(), clone_identity(&bot_id)).unwrap();
+    bot_client
+        .call(Action::Join {
+            room: "secret-invite".into(),
+        })
+        .await
+        .unwrap();
+    let joined_ev = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        joined_ev,
+        RelayPushEvent::RoomsChanged {
+            room: Some("secret-invite".into()),
+        }
+    );
+
+    admin
+        .call(Action::Send {
+            room: "secret-invite".into(),
+            text: "after join".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    let msg_ev = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(matches!(
+        msg_ev,
+        RelayPushEvent::Message {
+            ref room,
+            seq: 2,
+            ..
+        } if room == "secret-invite"
+    ));
+
+    // Role remove -> RoomsChanged delivered, subsequent messages in removed room are blocked.
+    admin
+        .call(Action::Role {
+            room: "secret-invite".into(),
+            peer: "bot".into(),
+            role: "remove".into(),
+        })
+        .await
+        .unwrap();
+    let removed_ev = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        removed_ev,
+        RelayPushEvent::RoomsChanged {
+            room: Some("secret-invite".into()),
+        }
+    );
+    admin
+        .call(Action::Send {
+            room: "secret-invite".into(),
+            text: "after remove".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(300),
+            stream.next_event(Duration::from_secs(10)),
+        )
+        .await
+        .is_err(),
+        "removed member must not receive further Message pushes"
+    );
+
+    // Rekey -> old fingerprint's open /v1/events stream closes immediately with 4003 Unauthorized.
+    let rotated_bot_id = Identity::generate();
+    admin
+        .call(Action::Rekey {
+            id: "bot".into(),
+            fingerprint: rotated_bot_id.public().fingerprint(),
+        })
+        .await
+        .unwrap();
+    let rekey_err = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(rekey_err, EventStreamError::Unauthorized(_)),
+        "expected Unauthorized(4003) on Rekey, got {rekey_err:?}"
+    );
+
+    // Reconnect with new key, then Revoke -> closes immediately with 4003 Unauthorized.
+    let (_, mut rotated_stream) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "bot",
+        &rotated_bot_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+    admin
+        .call(Action::Revoke { id: "bot".into() })
+        .await
+        .unwrap();
+    let revoke_err = tokio::time::timeout(
+        Duration::from_secs(3),
+        rotated_stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(
+        matches!(revoke_err, EventStreamError::Unauthorized(_)),
+        "expected Unauthorized(4003) on Revoke, got {revoke_err:?}"
+    );
+
+    relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn events_rejects_pre_auth_text_wrong_action_and_classifies_legacy_404_and_unix() {
+    let relay = TestRelay::start().await;
+
+    // Pre-auth text frame (including horon-ping) must close with 1008.
+    let (mut ws_ping, _) = connect_async(format!("ws://{}/v1/events", relay.addr))
+        .await
+        .unwrap();
+    ws_ping
+        .send(Message::Text(EVENTS_PING_TEXT.into()))
+        .await
+        .unwrap();
+    let code = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws_ping.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(code, Some(1008));
+
+    // Sealed packet carrying Action::Status instead of Action::Rooms must close with 1008.
+    let (mut ws_wrong, _) = connect_async(format!("ws://{}/v1/events", relay.addr))
+        .await
+        .unwrap();
+    let plain = serde_json::to_vec(&Request {
+        actor: "admin".into(),
+        nonce: random_id(),
+        time: now(),
+        action: Action::Status { room: None },
+    })
+    .unwrap();
+    let (packet, _) = request(&relay.admin_id, &relay.relay_pub, &plain).unwrap();
+    ws_wrong
+        .send(Message::Binary(serde_json::to_vec(&packet).unwrap().into()))
+        .await
+        .unwrap();
+    let wrong_code = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws_wrong.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(wrong_code, Some(1008));
+
+    // Unknown identity fails with EventStreamError::Unauthorized.
+    let stranger = Identity::generate();
+    let auth_err = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "stranger",
+        &stranger,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(auth_err, EventStreamError::Unauthorized(_)),
+        "expected Unauthorized, got {auth_err:?}"
+    );
+
+    // unix: endpoint returns EventStreamError::Unsupported.
+    let unix_ep = Endpoint {
+        url: "unix:/tmp/horon-nonexistent.sock".into(),
+        relay: relay.relay_pub.clone(),
+    };
+    let unix_err = EventStream::connect_with_env(
+        &unix_ep,
+        "admin",
+        &relay.admin_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(matches!(unix_err, EventStreamError::Unsupported(_)));
+
+    // Legacy HTTP server returning 404 on /v1/events returns EventStreamError::Unsupported.
+    let legacy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let legacy_addr = legacy_listener.local_addr().unwrap();
+    let legacy_task = tokio::spawn(async move {
+        if let Ok((mut s, _)) = legacy_listener.accept().await {
+            let mut buf = [0u8; 1024];
+            let _ = s.read(&mut buf).await;
+            let _ = s
+                .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found")
+                .await;
+        }
+    });
+    let legacy_ep = Endpoint {
+        url: format!("http://{legacy_addr}"),
+        relay: relay.relay_pub.clone(),
+    };
+    let legacy_err = EventStream::connect_with_env(
+        &legacy_ep,
+        "admin",
+        &relay.admin_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .err()
+    .unwrap();
+    assert!(
+        matches!(legacy_err, EventStreamError::Unsupported(_)),
+        "expected Unsupported on 404, got {legacy_err:?}"
+    );
+    let _ = legacy_task.await;
+
+    relay.shutdown().await;
+}
+
+// Minimal ephemeral X.509 v3 CA/leaf builder for custom CA + HTTP CONNECT proxy test.
+fn der_tag(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(6 + content.len());
+    out.push(tag);
+    let len = content.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xff {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push(len as u8);
+    }
+    out.extend_from_slice(content);
+    out
+}
+fn der_seq(parts: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for p in parts {
+        body.extend_from_slice(p);
+    }
+    der_tag(0x30, &body)
+}
+fn der_set(parts: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for p in parts {
+        body.extend_from_slice(p);
+    }
+    der_tag(0x31, &body)
+}
+fn der_oid(oid: &[u8]) -> Vec<u8> {
+    der_tag(0x06, oid)
+}
+fn der_int(val: u64) -> Vec<u8> {
+    let raw = val.to_be_bytes();
+    let first = raw.iter().position(|&b| b != 0).unwrap_or(raw.len() - 1);
+    let mut body = Vec::new();
+    if raw[first] & 0x80 != 0 {
+        body.push(0);
+    }
+    body.extend_from_slice(&raw[first..]);
+    der_tag(0x02, &body)
+}
+fn der_bits(unused: u8, bytes: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(1 + bytes.len());
+    body.push(unused);
+    body.extend_from_slice(bytes);
+    der_tag(0x03, &body)
+}
+fn der_cn(cn: &str) -> Vec<u8> {
+    der_seq(&[&der_set(&[&der_seq(&[
+        &der_oid(&[0x55, 0x04, 0x03]),
+        &der_tag(0x0c, cn.as_bytes()),
+    ])])])
+}
+fn der_ext(oid: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
+    let o = der_oid(oid);
+    let v = der_tag(0x04, value);
+    if critical {
+        der_seq(&[&o, &der_tag(0x01, &[0xff]), &v])
+    } else {
+        der_seq(&[&o, &v])
+    }
+}
+fn build_cert(
+    serial: u64,
+    issuer: &str,
+    subject: &str,
+    pub_key: &[u8],
+    signer: &Ed25519KeyPair,
+    exts: &[Vec<u8>],
+) -> Vec<u8> {
+    let alg = der_seq(&[&der_oid(&[0x2b, 0x65, 0x70])]);
+    let validity = der_seq(&[
+        &der_tag(0x17, b"200101000000Z"),
+        &der_tag(0x17, b"491231235959Z"),
+    ]);
+    let spki = der_seq(&[&alg, &der_bits(0, pub_key)]);
+    let ext_refs: Vec<&[u8]> = exts.iter().map(Vec::as_slice).collect();
+    let tbs = der_seq(&[
+        &der_tag(0xa0, &der_int(2)),
+        &der_int(serial),
+        &alg,
+        &der_cn(issuer),
+        &validity,
+        &der_cn(subject),
+        &spki,
+        &der_tag(0xa3, &der_seq(&ext_refs)),
+    ]);
+    let sig = signer.sign(&tbs);
+    der_seq(&[&tbs, &alg, &der_bits(0, sig.as_ref())])
+}
+fn pem_cert(der: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut b64 = String::new();
+    for c in der.chunks(3) {
+        let n = (u32::from(c[0]) << 16)
+            | (u32::from(*c.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*c.get(2).unwrap_or(&0));
+        b64.push(T[((n >> 18) & 63) as usize] as char);
+        b64.push(T[((n >> 12) & 63) as usize] as char);
+        b64.push(if c.len() > 1 {
+            T[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        b64.push(if c.len() > 2 {
+            T[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    let mut pem = String::from("-----BEGIN CERTIFICATE-----\n");
+    for chunk in b64.as_bytes().chunks(64) {
+        pem.push_str(std::str::from_utf8(chunk).unwrap());
+        pem.push('\n');
+    }
+    pem.push_str("-----END CERTIFICATE-----\n");
+    pem
+}
+
+#[tokio::test]
+async fn events_works_through_custom_ca_and_http_connect_proxy_and_rejects_untrusted_ca() {
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    admin
+        .call(Action::Create {
+            room: "proxy-room".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+
+    // Generate ephemeral custom CA + localhost leaf certificate.
+    let rng = SystemRandom::new();
+    let ca_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ca_key = Ed25519KeyPair::from_pkcs8(ca_pkcs8.as_ref()).unwrap();
+    let ca_der = build_cert(
+        1,
+        "Events Test CA",
+        "Events Test CA",
+        ca_key.public_key().as_ref(),
+        &ca_key,
+        &[
+            der_ext(
+                &[0x55, 0x1d, 0x13],
+                true,
+                &der_seq(&[&der_tag(0x01, &[0xff])]),
+            ),
+            der_ext(&[0x55, 0x1d, 0x0f], true, &der_bits(1, &[0x06])),
+        ],
+    );
+    let leaf_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let leaf_key = Ed25519KeyPair::from_pkcs8(leaf_pkcs8.as_ref()).unwrap();
+    let san = der_seq(&[
+        &der_tag(0x82, b"localhost"),
+        &der_tag(0x87, &Ipv4Addr::LOCALHOST.octets()),
+    ]);
+    let eku = der_seq(&[&der_oid(&[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01])]);
+    let leaf_der = build_cert(
+        2,
+        "Events Test CA",
+        "localhost",
+        leaf_key.public_key().as_ref(),
+        &ca_key,
+        &[
+            der_ext(&[0x55, 0x1d, 0x13], true, &der_seq(&[])),
+            der_ext(&[0x55, 0x1d, 0x0f], true, &der_bits(7, &[0x80])),
+            der_ext(&[0x55, 0x1d, 0x25], false, &eku),
+            der_ext(&[0x55, 0x1d, 0x11], false, &san),
+        ],
+    );
+
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut tls_cfg = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(leaf_der)],
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(leaf_pkcs8.as_ref().to_vec())),
+        )
+        .unwrap();
+    tls_cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(tls_cfg));
+
+    // TLS frontend terminating custom-CA TLS and forwarding TCP to the plain relay.
+    let tls_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let tls_addr = tls_listener.local_addr().unwrap();
+    let relay_addr = relay.addr;
+    let tls_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = tls_listener.accept().await {
+            let acc = acceptor.clone();
+            tokio::spawn(async move {
+                if let Ok(mut tls_stream) = acc.accept(stream).await
+                    && let Ok(mut backend) = TcpStream::connect(relay_addr).await
+                {
+                    let _ = tokio::io::copy_bidirectional(&mut tls_stream, &mut backend).await;
+                }
+            });
+        }
+    });
+
+    // Minimal HTTP CONNECT proxy counting tunnel hits.
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_hits = Arc::new(AtomicUsize::new(0));
+    let hits_bg = proxy_hits.clone();
+    let proxy_task = tokio::spawn(async move {
+        while let Ok((mut client, _)) = proxy_listener.accept().await {
+            let hits = hits_bg.clone();
+            tokio::spawn(async move {
+                let mut req = Vec::new();
+                let mut b = [0u8; 1];
+                while req.len() < 4096 {
+                    if client.read(&mut b).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    req.push(b[0]);
+                    if req.ends_with(b"\r\n\r\n") {
+                        break;
+                    }
+                }
+                let line = String::from_utf8_lossy(&req);
+                let target = line
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("");
+                if let Ok(mut upstream) = TcpStream::connect(target).await {
+                    hits.fetch_add(1, Ordering::SeqCst);
+                    let _ = client
+                        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                        .await;
+                    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
+                }
+            });
+        }
+    });
+
+    let ca_file = relay._dir.path().join("custom-ca.pem");
+    std::fs::write(&ca_file, pem_cert(&ca_der)).unwrap();
+
+    let tls_ep = Endpoint {
+        url: format!("https://localhost:{}", tls_addr.port()),
+        relay: relay.relay_pub.clone(),
+    };
+    let proxy_env = ProxyEnv {
+        https_proxy: Some(format!("http://{proxy_addr}")),
+        ..Default::default()
+    };
+
+    // Without trusting the custom CA, connection must fail closed.
+    let untrusted = EventStream::connect_with_env(
+        &tls_ep,
+        "admin",
+        &relay.admin_id,
+        &CaEnv::default(),
+        &proxy_env,
+    )
+    .await;
+    assert!(untrusted.is_err(), "untrusted custom CA must be rejected");
+
+    // With SSL_CERT_FILE pointing at custom CA + HTTPS_PROXY, /v1/events succeeds through proxy!
+    let ca_env = CaEnv {
+        ssl_cert_file: Some(ca_file),
+        ..Default::default()
+    };
+    let (_, mut stream) =
+        EventStream::connect_with_env(&tls_ep, "admin", &relay.admin_id, &ca_env, &proxy_env)
+            .await
+            .unwrap();
+    assert!(
+        proxy_hits.load(Ordering::SeqCst) >= 1,
+        "CONNECT proxy must have handled /v1/events tunnel"
+    );
+
+    admin
+        .call(Action::Send {
+            room: "proxy-room".into(),
+            text: "via custom ca proxy".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    let ev = tokio::time::timeout(
+        Duration::from_secs(3),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        ev,
+        RelayPushEvent::Message {
+            room: "proxy-room".into(),
+            seq: 1,
+            actor: "admin".into(),
+        }
+    );
+
+    stream.close().await;
+    tls_task.abort();
+    proxy_task.abort();
+    relay.shutdown().await;
+}

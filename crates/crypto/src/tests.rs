@@ -104,3 +104,22 @@ fn e2ee_message_authenticates_metadata_and_rejects_tampering() {
         b"hi"
     );
 }
+
+#[test]
+fn session_derived_keys_match_across_peers_and_separate_domains() {
+    let alice = Identity::generate();
+    let relay = Identity::generate();
+    let (packet, client_session) = request(&alice, &relay.public(), b"rooms").unwrap();
+    let (_sender, _plain, server_session) = accept(&relay, packet).unwrap();
+
+    let client_push = client_session.derive_key(b"horon-network/v1/events-push");
+    let server_push = server_session.derive_key(b"horon-network/v1/events-push");
+    let other_domain = server_session.derive_key(b"horon-network/v1/other");
+
+    assert_eq!(*client_push, *server_push);
+    assert_ne!(*client_push, *other_domain);
+
+    // Reply encryption still succeeds independently of derived subkeys.
+    let sealed_reply = server_session.reply(b"ok").unwrap();
+    assert_eq!(client_session.open(&sealed_reply).unwrap(), b"ok");
+}

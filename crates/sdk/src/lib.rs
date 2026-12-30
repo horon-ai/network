@@ -1,7 +1,12 @@
 //! A pinned relay and a signing identity are sufficient for all transports.
+pub mod events;
 pub mod net;
 mod relay;
 use anyhow::{Context, Result, bail, ensure};
+pub use events::{
+    EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_PUSH_AAD, EVENTS_PUSH_KEY_LABEL, EventStream,
+    EventStreamError, RelayPushEvent, WS_CLOSE_UNAUTHORIZED, events_ws_url,
+};
 use futures_util::{SinkExt, StreamExt};
 pub use horon_network_core::{Action, Request, Store, now};
 pub use horon_network_crypto::{Identity, Public, WrappedRoomKey};
