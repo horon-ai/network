@@ -50,8 +50,8 @@ const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LOG_READ_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CONTEXT_CACHE: usize = 32;
 const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
-const MIN_POLL_INTERVAL_MS: u64 = 200;
-const MAX_POLL_INTERVAL_MS: u64 = 30_000;
+const MIN_POLL_INTERVAL_MS: u64 = 250;
+const MAX_POLL_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_RECONCILE_SECS: u64 = 30;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
 /// Hard total budget inside a single 120s relay `Claim` lease (retries + adapter execution).
@@ -895,7 +895,7 @@ pub async fn run_daemon_with_shutdown(
     let reconcile_secs = cfg
         .reconcile_interval_secs
         .unwrap_or(DEFAULT_RECONCILE_SECS)
-        .clamp(5, 600);
+        .clamp(5, 3600);
 
     let shared = Arc::new(SharedRuntime {
         home: home.clone(),
@@ -1016,7 +1016,6 @@ fn finalize_shutdown(shared: &SharedRuntime) {
 }
 
 struct ActorContext {
-    actor: String,
     client: Client,
     bots: Vec<(String, BotSpec)>,
     /// Active joined rooms (`role == "writer" || role == "reader"`), mapping room -> role.
@@ -1029,9 +1028,8 @@ struct ActorContext {
 }
 
 impl ActorContext {
-    fn new(actor: String, client: Client, bots: Vec<(String, BotSpec)>) -> Self {
+    fn new(client: Client, bots: Vec<(String, BotSpec)>) -> Self {
         Self {
-            actor,
             client,
             bots,
             room_roles: HashMap::new(),
@@ -1133,7 +1131,7 @@ async fn run_actor_supervisor(
     mut shutdown_rx: watch::Receiver<bool>,
     once: bool,
 ) {
-    let mut ctx = ActorContext::new(actor.clone(), client, bots);
+    let mut ctx = ActorContext::new(client, bots);
     ctx.refresh_agents(true).await;
 
     if once {
@@ -2244,7 +2242,7 @@ mod tests {
     use horon_network_adapters::bot::BotDriver;
     use horon_network_core::valid_id;
     use horon_network_sdk::{Endpoint, Identity, Store, serve};
-    use std::net::{SocketAddr, TcpListener as StdTcpListener};
+    use std::net::TcpListener as StdTcpListener;
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -2253,7 +2251,6 @@ mod tests {
     struct MiniRelay {
         _dir: tempfile::TempDir,
         home: Home,
-        addr: SocketAddr,
         task: tokio::task::JoinHandle<Result<()>>,
     }
 
@@ -2347,7 +2344,6 @@ mod tests {
             Self {
                 _dir: dir,
                 home,
-                addr,
                 task,
             }
         }

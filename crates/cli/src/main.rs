@@ -1,16 +1,16 @@
 #![forbid(unsafe_code)]
 mod automation;
-#[allow(dead_code)]
 mod bot_daemon;
 mod gui;
 mod home;
-#[allow(dead_code)]
 mod service;
 mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use home::{Home, LocalServeConfig};
-use horon_network_sdk::{Action, Client, Rejected, random_id};
+use horon_network_sdk::{
+    Action, Client, EventStream, EventStreamError, Rejected, RelayPushEvent, random_id,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -60,6 +60,18 @@ enum Cmd {
         bind: Option<SocketAddr>,
         #[arg(long)]
         no_start: bool,
+        /// Also initialize bots.json and install the background real-time bot daemon service.
+        #[arg(long)]
+        bot_daemon: bool,
+        /// Bot preset to initialize with --bot-daemon when bots.json does not exist yet.
+        #[arg(long)]
+        bot_preset: Option<String>,
+        /// Override target OS service directory when using --bot-daemon (for isolated tests).
+        #[arg(long, hide = true)]
+        bot_service_dir: Option<PathBuf>,
+        /// Write the OS service manifest without loading it into launchd/systemd (--bot-daemon).
+        #[arg(long, hide = true)]
+        bot_no_load: bool,
     },
     /// Start an initialized relay in the foreground. Stop with Ctrl-C.
     #[command(visible_aliases=["relay","daemon","server"])]
@@ -242,6 +254,12 @@ enum Cmd {
     },
     /// Synchronize and distribute post-quantum E2EE room keys for active members.
     SyncKeys { room: String },
+    /// Manage the always-on real-time bot daemon, templates, logs, and OS auto-start service.
+    #[command(visible_alias = "bridge")]
+    Bot {
+        #[command(subcommand)]
+        command: BotCommand,
+    },
     /// Create, inspect, share or run an immutable skill.
     Skill {
         #[command(subcommand)]
@@ -250,6 +268,138 @@ enum Cmd {
     #[command(flatten)]
     Network(Action),
 }
+#[derive(Subcommand)]
+enum BotCommand {
+    /// Initialize or update bots.json with a preset (pickle, grok-bot, muse, claude-duet, omp, ...).
+    Init {
+        /// Preset name (pickle, grok-bot, muse, claude-duet, omp, horon-agent, claude, codex, omo, openai, anthropic, webhook, ndjson, command, inbox).
+        preset: String,
+        /// Relay actor identity bound to this bot (must be a non-human agent key).
+        #[arg(long = "actor", default_value = "horon")]
+        bot_actor: String,
+        /// Room name to subscribe to (repeat for multiple rooms; omit for all joined rooms).
+        #[arg(long = "room")]
+        rooms: Vec<String>,
+        /// Optional custom path for bots.json.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Overwrite an existing bot entry with the same preset name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print a preset bots.json snippet and required bot.env variables without writing files.
+    Template {
+        preset: String,
+        #[arg(long = "actor", default_value = "horon")]
+        bot_actor: String,
+        #[arg(long = "room")]
+        rooms: Vec<String>,
+    },
+    /// Run the real-time bot supervisor in the foreground until Ctrl-C/SIGTERM (or one pass with --once).
+    Run {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Perform one synchronization pass across enabled bots and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Install the per-home OS background auto-start service (macOS LaunchAgent, Linux systemd --user, or Windows helper).
+    Install {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override destination directory for the generated service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Write the service manifest without invoking launchctl/systemctl.
+        #[arg(long)]
+        no_load: bool,
+        /// Override target platform format (macos, linux, windows) for manifest generation.
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Unload and remove the managed OS background service manifest (keeps keys, bots.json, and data).
+    Uninstall {
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_load: bool,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Start the installed OS background bot service.
+    Start {
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_load: bool,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Stop the installed OS background bot service.
+    Stop {
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_load: bool,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Restart the installed OS background bot service.
+    Restart {
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        #[arg(long)]
+        no_load: bool,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Show live bot daemon status, cursors, failure counters, and OS service installation state.
+    Status {
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Print recent metadata-only JSONL log entries from logs/bot-daemon.jsonl.
+    Logs {
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Verify bots.json, bot.env permissions/secrets, agent keys, and relay /v1/events push support.
+    Doctor {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        #[arg(long)]
+        platform: Option<String>,
+    },
+}
+
+fn parse_service_platform(raw: Option<&str>) -> Result<service::ServicePlatform> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("auto") => Ok(service::ServicePlatform::current()),
+        Some(v) if v.eq_ignore_ascii_case("macos") || v.eq_ignore_ascii_case("launchd") => {
+            Ok(service::ServicePlatform::MacOsLaunchAgent)
+        }
+        Some(v) if v.eq_ignore_ascii_case("linux") || v.eq_ignore_ascii_case("systemd") => {
+            Ok(service::ServicePlatform::LinuxSystemdUser)
+        }
+        Some(v) if v.eq_ignore_ascii_case("windows") || v.eq_ignore_ascii_case("win") => {
+            Ok(service::ServicePlatform::WindowsTaskHelper)
+        }
+        Some(other) => bail!("unknown service platform `{other}` (use macos, linux, or windows)"),
+    }
+}
+
+fn default_preset_actor(preset: &str) -> &str {
+    match preset {
+        "horon-agent" => "horon",
+        "omp" | "claude" | "codex" | "omo" => preset,
+        _ => "horon",
+    }
+}
+
 #[derive(Subcommand)]
 enum SkillCommand {
     New {
@@ -410,6 +560,7 @@ async fn execute(
             | Watch { .. }
             | SyncKeys { .. }
             | Adapter { .. }
+            | Bot { .. }
             | Mcp
             | Skill { .. }
             | Tool { .. }
@@ -432,7 +583,49 @@ async fn execute(
     }
     match cmd {
         Gui { no_open } => gui::serve(home, no_open).await,
-        Setup { bind, no_start } => home.setup(bind, no_start).await,
+        Setup {
+            bind,
+            no_start,
+            bot_daemon,
+            bot_preset,
+            bot_service_dir,
+            bot_no_load,
+        } => {
+            let mut out = home.setup(bind, no_start).await?;
+            if bot_daemon {
+                let preset = bot_preset.as_deref().unwrap_or("omp");
+                let init_info = if !home.path("bots.json").exists() {
+                    Some(bot_daemon::init_bot_config(
+                        home,
+                        preset,
+                        default_preset_actor(preset),
+                        Vec::new(),
+                        None,
+                        false,
+                    )?)
+                } else {
+                    None
+                };
+                let svc_opts = service::ServiceOptions {
+                    platform: service::ServicePlatform::current(),
+                    service_dir: bot_service_dir,
+                    config_path: None,
+                    no_load: bot_no_load || no_start,
+                    executable: None,
+                };
+                let installed_svc = service::install_service(home, &svc_opts)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "bot_daemon".to_owned(),
+                        json!({
+                            "initialized": init_info,
+                            "service": installed_svc,
+                        }),
+                    );
+                }
+            }
+            Ok(out)
+        }
         Serve {
             bind,
             socket,
@@ -471,6 +664,8 @@ async fn execute(
             .into_iter()
             .map(|p| (p.to_owned(), Value::Bool(available(p))))
             .collect::<serde_json::Map<_, _>>();
+            let bot_summary = bot_daemon::read_status(home, &service::ServiceOptions::default())
+                .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
             Ok(json!({
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
@@ -479,6 +674,7 @@ async fn execute(
                 "outbox_pending": home.outbox_pending(actor),
                 "status": status,
                 "executables": programs,
+                "bot_daemon": bot_summary,
             }))
         }
         Keygen { id } => home.generate(&id),
@@ -557,8 +753,13 @@ async fn execute(
             public_out,
         } => upgrade::sign_manifest_file(&manifest, &key, &output, public_out.as_deref()),
         Uninstall => {
+            let bot_service = service::uninstall_managed_if_present(home)?;
             home.stop_if_running().await?;
-            horon_network_setup::uninstall(&home.0)
+            let mut out = horon_network_setup::uninstall(&home.0)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("bot_service".to_owned(), bot_service);
+            }
+            Ok(out)
         }
         Flush => home.flush(actor).await,
         SyncKeys { room } => {
@@ -569,35 +770,145 @@ async fn execute(
         Watch { room, mut after } => {
             ensure!(after >= 0, "after cursor must be non-negative");
             let client = cached_client(home, actor, cache)?;
-            let mut delay = 1;
-            loop {
-                let response = tokio::select! {_=tokio::signal::ctrl_c()=>break, r=client.call(Action::History{room:room.clone(),after,thread:None})=>r};
-                let mut full_page = false;
-                match response {
-                    Ok(page) => {
-                        delay = 1;
-                        let rows = page.as_array().context("invalid history")?;
-                        full_page = rows.len() >= 32;
-                        for msg in rows {
-                            let seq = msg["seq"].as_i64().context("no cursor")?;
-                            ensure!(
-                                seq > after,
-                                "relay returned non-monotonic message cursor {seq} <= {after}"
-                            );
-                            after = seq;
-                            print_result(msg.clone(), compact);
+            let endpoint = home.resolved_endpoint(None)?;
+            let identity = home.identity(actor)?;
+            let mut polling_only = false;
+            let mut delay = 1u64;
+
+            async fn drain_watch_room(
+                client: &Client,
+                room: &str,
+                after: &mut i64,
+                compact: bool,
+            ) -> Result<()> {
+                loop {
+                    let page = client
+                        .call(Action::History {
+                            room: room.to_owned(),
+                            after: *after,
+                            thread: None,
+                        })
+                        .await?;
+                    let rows = page.as_array().context("invalid history")?;
+                    let full_page = rows.len() >= 32;
+                    for msg in rows {
+                        let seq = msg["seq"].as_i64().context("no cursor")?;
+                        ensure!(
+                            seq > *after,
+                            "relay returned non-monotonic message cursor {seq} <= {}",
+                            *after
+                        );
+                        *after = seq;
+                        print_result(msg.clone(), compact);
+                    }
+                    if !full_page {
+                        return Ok(());
+                    }
+                }
+            }
+
+            'outer: loop {
+                if polling_only {
+                    let response = tokio::select! {
+                        _ = tokio::signal::ctrl_c() => break 'outer,
+                        r = drain_watch_room(&client, &room, &mut after, compact) => r,
+                    };
+                    match response {
+                        Ok(()) => delay = 1,
+                        Err(e) if e.is::<Rejected>() => return Err(e),
+                        Err(_) => {
+                            delay = (delay * 2).min(30);
+                            eprintln!("relay unavailable, retrying in {delay}s from {after}");
                         }
                     }
-                    Err(e) if e.is::<Rejected>() => return Err(e),
+                    tokio::select! {
+                        _ = tokio::signal::ctrl_c() => break 'outer,
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    }
+                    continue;
+                }
+
+                let connect = tokio::select! {
+                    _ = tokio::signal::ctrl_c() => break 'outer,
+                    res = EventStream::connect(&endpoint, actor, &identity) => res,
+                };
+                match connect {
+                    Ok((_, mut stream)) => {
+                        delay = 1;
+                        let catchup = tokio::select! {
+                            _ = tokio::signal::ctrl_c() => {
+                                stream.close().await;
+                                break 'outer;
+                            }
+                            r = drain_watch_room(&client, &room, &mut after, compact) => r,
+                        };
+                        if let Err(e) = catchup
+                            && e.is::<Rejected>()
+                        {
+                            stream.close().await;
+                            return Err(e);
+                        }
+                        loop {
+                            let ev = tokio::select! {
+                                _ = tokio::signal::ctrl_c() => {
+                                    stream.close().await;
+                                    break 'outer;
+                                }
+                                r = stream.next_event(Duration::from_secs(25)) => r,
+                            };
+                            match ev {
+                                Ok(RelayPushEvent::Message { room: r, .. }) if r == room => {
+                                    match drain_watch_room(&client, &room, &mut after, compact)
+                                        .await
+                                    {
+                                        Ok(()) => {}
+                                        Err(e) if e.is::<Rejected>() => {
+                                            stream.close().await;
+                                            return Err(e);
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                Ok(RelayPushEvent::RoomsChanged { .. })
+                                | Ok(RelayPushEvent::Resync) => {
+                                    match drain_watch_room(&client, &room, &mut after, compact)
+                                        .await
+                                    {
+                                        Ok(()) => {}
+                                        Err(e) if e.is::<Rejected>() => {
+                                            stream.close().await;
+                                            return Err(e);
+                                        }
+                                        Err(_) => break,
+                                    }
+                                }
+                                Ok(RelayPushEvent::Message { .. }) => {}
+                                Err(EventStreamError::Unsupported(_)) => {
+                                    polling_only = true;
+                                    break;
+                                }
+                                Err(EventStreamError::Unauthorized(reason)) => {
+                                    return Err(Rejected(reason).into());
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    Err(EventStreamError::Unsupported(_)) => {
+                        polling_only = true;
+                    }
+                    Err(EventStreamError::Unauthorized(reason)) => {
+                        return Err(Rejected(reason).into());
+                    }
                     Err(_) => {
                         delay = (delay * 2).min(30);
                         eprintln!("relay unavailable, retrying in {delay}s from {after}");
+                        tokio::select! {
+                            _ = tokio::signal::ctrl_c() => break 'outer,
+                            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        }
                     }
                 }
-                if full_page {
-                    continue;
-                }
-                tokio::select! {_=tokio::signal::ctrl_c()=>break,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
             }
             Ok(json!({"after":after}))
         }
@@ -639,6 +950,142 @@ async fn execute(
                 serde_json::from_str(&arguments)?,
             )
             .await
+        }
+        Bot { command } => {
+            use BotCommand::*;
+            match command {
+                Init {
+                    preset,
+                    bot_actor,
+                    rooms,
+                    config,
+                    force,
+                } => bot_daemon::init_bot_config(
+                    home,
+                    &preset,
+                    &bot_actor,
+                    rooms,
+                    config.as_deref(),
+                    force,
+                ),
+                Template {
+                    preset,
+                    bot_actor,
+                    rooms,
+                } => bot_daemon::render_template(&preset, &bot_actor, rooms),
+                Run { config, once } => {
+                    bot_daemon::run_daemon(
+                        home,
+                        bot_daemon::RunOptions {
+                            config_path: config,
+                            once,
+                        },
+                    )
+                    .await
+                }
+                Install {
+                    config,
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: config,
+                        no_load,
+                        executable: None,
+                    };
+                    service::install_service(home, &opts)
+                }
+                Uninstall {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::uninstall_service(home, &opts)
+                }
+                Start {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::control_service(home, &opts, "start")
+                }
+                Stop {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::control_service(home, &opts, "stop")
+                }
+                Restart {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::control_service(home, &opts, "restart")
+                }
+                Status {
+                    service_dir,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load: true,
+                        executable: None,
+                    };
+                    bot_daemon::read_status(home, &opts)
+                }
+                Logs { lines } => {
+                    let entries = bot_daemon::read_logs(home, lines)?;
+                    Ok(json!({"lines": entries.len(), "entries": entries}))
+                }
+                Doctor {
+                    config,
+                    service_dir,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: config.clone(),
+                        no_load: true,
+                        executable: None,
+                    };
+                    bot_daemon::doctor_bots(home, config.as_deref(), &opts).await
+                }
+            }
         }
         Skill { command } => {
             use SkillCommand::*;
@@ -754,8 +1201,16 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let parsed = Cli::try_parse_from(args.into_iter().chain(parts));
             match parsed {
-                Ok(sub) if matches!(sub.cmd, Cmd::Mcp) => {
-                    eprintln!("exit the shell to run mcp");
+                Ok(sub)
+                    if matches!(
+                        sub.cmd,
+                        Cmd::Mcp
+                            | Cmd::Bot {
+                                command: BotCommand::Run { .. }
+                            }
+                    ) =>
+                {
+                    eprintln!("exit the shell to run long-lived mcp or bot daemon");
                 }
                 Ok(sub) => {
                     match execute(&home, &sub.actor, sub.cmd, cli.json || sub.json, &mut cache)
