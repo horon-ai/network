@@ -88,6 +88,19 @@ fn read_secret<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(&bytes).context("invalid local secret file")
 }
 pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
+    if replace {
+        match fs::symlink_metadata(path) {
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "destination must be a regular non-symlink file: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+            }
+        }
+    }
     let dir = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -130,13 +143,13 @@ fn private(path: &Path) -> Result<()> {
     Ok(())
 }
 fn secret(path: &Path) -> Result<Identity> {
-    if !path.exists() {
+    if fs::symlink_metadata(path).is_err() {
         write(path, &Identity::generate(), false)?;
     }
     read_secret(path)
 }
 fn key(path: &Path) -> Result<Zeroizing<[u8; 32]>> {
-    if !path.exists() {
+    if fs::symlink_metadata(path).is_err() {
         let raw = Zeroizing::new(random_key());
         save(path, raw.as_slice(), false)?;
     }
@@ -387,12 +400,21 @@ impl Home {
         let Ok(meta) = fs::symlink_metadata(&path) else {
             return;
         };
-        if meta.file_type().is_symlink() || !meta.is_file() {
+        if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_BYTES as u64 {
             return;
         }
-        let Ok(bytes) = fs::read(&path) else {
+        let Ok(file) = File::open(&path) else {
             return;
         };
+        let mut bytes = Vec::new();
+        if file
+            .take(MAX_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+            || bytes.len() > MAX_STATE_BYTES
+        {
+            return;
+        }
         let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
             return;
         };
@@ -470,9 +492,22 @@ impl Home {
                     // Wait briefly for ready metadata written by serve_with_options, then publish
                     // it as the canonical daemon-state.json now that we own daemon.lock.
                     for _ in 0..40 {
-                        if let Ok(bytes) = fs::read(&probe_copy) {
-                            let _ = save(&home_clone.daemon_state_path(), &bytes, true);
-                            break;
+                        if let Ok(meta) = fs::symlink_metadata(&probe_copy)
+                            && !meta.file_type().is_symlink()
+                            && meta.is_file()
+                            && meta.len() <= MAX_STATE_BYTES as u64
+                            && let Ok(file) = File::open(&probe_copy)
+                        {
+                            let mut bytes = Vec::new();
+                            if file
+                                .take(MAX_STATE_BYTES as u64 + 1)
+                                .read_to_end(&mut bytes)
+                                .is_ok()
+                                && bytes.len() <= MAX_STATE_BYTES
+                            {
+                                let _ = save(&home_clone.daemon_state_path(), &bytes, true);
+                                break;
+                            }
                         }
                         if *stop_rx.borrow() {
                             break;

@@ -136,6 +136,8 @@ fn https_client(total_timeout: Duration) -> Result<reqwest::Client> {
             attempt.error("too many redirects")
         } else if attempt.url().scheme() != "https" {
             attempt.error("refusing redirect to non-HTTPS URL")
+        } else if attempt.url().as_str().contains('\\') {
+            attempt.error("refusing redirect URL with backslashes")
         } else if !attempt.url().username().is_empty() || attempt.url().password().is_some() {
             attempt.error("refusing redirect URL with embedded credentials")
         } else {
@@ -322,9 +324,11 @@ pub fn sign_manifest_file(
         );
     }
     let manifest: ReleaseManifest = home::read(manifest_path)?;
-    let key_bytes = Zeroizing::new(
-        fs::read(key_path).with_context(|| format!("cannot read {}", key_path.display()))?,
-    );
+    let key_bytes = Zeroizing::new(read_bounded_regular_file(
+        key_path,
+        64 * 1024,
+        "release signing key",
+    )?);
     let signer: Identity =
         serde_json::from_slice(&key_bytes).context("invalid release signing identity key JSON")?;
     let signed = SignedReleaseManifest::sign(manifest, &signer)?;
@@ -1051,6 +1055,15 @@ async fn live_cutover(
     drain_secs: u64,
     health_secs: u64,
 ) -> Result<(&'static str, u32, String)> {
+    let validated_old_ctrl = match old_ctrl.map(parse_loopback_control_addr).transpose() {
+        Ok(addr) => addr,
+        Err(err) => {
+            let _ = restore_previous_binary(home, prev_backup);
+            return Err(err).context(
+                "invalid previous daemon control address; rolled back automatically while keeping the running daemon alive",
+            );
+        }
+    };
     let probe_ready = home.path(&format!(
         ".handover-probe-{}.json",
         horon_network_sdk::random_id()
@@ -1094,7 +1107,6 @@ async fn live_cutover(
 
     // New daemon is live on the same SO_REUSEPORT address and passed signed probes.
     // Drain the previous daemon cleanly through its private control listener.
-    let validated_old_ctrl = old_ctrl.map(parse_loopback_control_addr).transpose()?;
     if let Err(drain_err) = send_shutdown(home, old_ctrl).await {
         // Avoid leaving two versions splitting SO_REUSEPORT traffic if the previous daemon failed
         // to accept shutdown: stop the candidate and roll back the installed binary.
@@ -1251,6 +1263,8 @@ pub async fn auto_check_loop(home: Home, mut stop_rx: tokio::sync::watch::Receiv
                 cmd.arg("--home")
                     .arg(&home.0)
                     .arg("update")
+                    .env_remove("HORON_NETWORK_URL")
+                    .env_remove("HORON_NETWORK_ACTOR")
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());

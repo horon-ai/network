@@ -713,4 +713,41 @@ fn update_policy_and_offline_update_rollback_preserve_state() {
     assert_eq!(off_rb["updated"], true);
     assert_eq!(off_rb["mode"], "offline");
     assert_eq!(file_sha256(&installed_bin).unwrap(), orig_sha);
+
+    // Oversized signing key (> 64 KiB) is refused before parsing.
+    let unsigned_manifest = work.path().join("offline.unsigned.json");
+    let oversized_key = work.path().join("oversized.key");
+    fs::write(&oversized_key, vec![b' '; 64 * 1024 + 16]).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&oversized_key, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let out_ignored = work.path().join("out-ignored.json");
+    n.deny(&[
+        "manifest-sign",
+        unsigned_manifest.to_str().unwrap(),
+        "--key",
+        oversized_key.to_str().unwrap(),
+        "--output",
+        out_ignored.to_str().unwrap(),
+    ]);
+
+    // Symlinked output destinations are refused without modifying the symlink target.
+    #[cfg(unix)]
+    {
+        let protected = work.path().join("protected.txt");
+        fs::write(&protected, "untouched").unwrap();
+        let symlink_out = work.path().join("out-link.json");
+        std::os::unix::fs::symlink(&protected, &symlink_out).unwrap();
+        n.deny(&[
+            "manifest-sign",
+            unsigned_manifest.to_str().unwrap(),
+            "--key",
+            signer_key.to_str().unwrap(),
+            "--output",
+            symlink_out.to_str().unwrap(),
+        ]);
+        assert_eq!(fs::read_to_string(&protected).unwrap(), "untouched");
+    }
 }
