@@ -1,0 +1,34 @@
+{$HORON_DOMAIN} {
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "no-referrer"
+		-Server
+	}
+
+	request_body {
+		max_size 260KB
+	}
+
+	@rpc {
+		method POST
+		path /v1/rpc
+	}
+	handle @rpc {
+		reverse_proxy horon-relay:8787
+	}
+
+	@ws {
+		method GET
+		path /v1/ws
+	}
+	handle @ws {
+		reverse_proxy horon-relay:8787
+	}
+
+	# /health stays internal-only on the Docker network for container healthchecks.
+	handle {
+		respond "Not found" 404
+	}
+}

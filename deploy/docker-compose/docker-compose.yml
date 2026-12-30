@@ -1,0 +1,46 @@
+services:
+  horon-relay:
+    image: ${HORON_IMAGE:-ghcr.io/horon-ai/network:latest}
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HORON_NETWORK_HOME: /data
+      PORT: "8787"
+    volumes:
+      - horon_data:/data
+    networks:
+      - horon_internal
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    depends_on:
+      horon-relay:
+        condition: service_healthy
+    environment:
+      HORON_DOMAIN: ${HORON_DOMAIN:?Set HORON_DOMAIN in .env (e.g. relay.example.com)}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    networks:
+      - horon_internal
+
+volumes:
+  horon_data:
+  caddy_data:
+  caddy_config:
+
+networks:
+  horon_internal:
+    driver: bridge

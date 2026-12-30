@@ -12,13 +12,12 @@ RUN apt-get update \
     && useradd --system --uid 10001 --user-group --home-dir /data --no-create-home horon \
     && install --directory --owner horon --group horon --mode 0700 /data
 COPY --from=build /src/target/release/horon-network /usr/local/bin/horon-network
+COPY --chmod=0755 docker/entrypoint.sh /usr/local/bin/horon-entrypoint
 COPY LICENSE /usr/share/licenses/horon-network/LICENSE
 USER 10001:10001
 VOLUME ["/data"]
 EXPOSE 8787
 HEALTHCHECK --interval=30s --timeout=3s --start-period=30s --start-interval=1s \
-    CMD ["horon-network", "health", "--url", "http://127.0.0.1:8787"]
-# Initialize the volume once before the first start:
-#   docker run --rm -v horon:/data <image> --home /data setup --no-start
-ENTRYPOINT ["tini", "--", "horon-network"]
-CMD ["--home", "/data", "serve", "--bind", "0.0.0.0:8787"]
+    CMD ["sh", "-c", "horon-network health --url \"http://127.0.0.1:${PORT:-8787}\""]
+ENTRYPOINT ["tini", "--", "horon-entrypoint"]
+CMD ["serve-auto"]

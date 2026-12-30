@@ -1,0 +1,39 @@
+services:
+  horon-relay:
+    image: ${HORON_IMAGE:-ghcr.io/horon-ai/network:latest}
+    restart: unless-stopped
+    user: "10001:10001"
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m,noexec,nosuid
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      HORON_NETWORK_HOME: /data
+      PORT: "8787"
+    volumes:
+      - horon_data:/data
+    networks:
+      - horon_tunnel
+
+  cloudflared:
+    # Pin a specific cloudflared version or digest in production.
+    image: ${CLOUDFLARED_IMAGE:-cloudflare/cloudflared:latest}
+    restart: unless-stopped
+    depends_on:
+      horon-relay:
+        condition: service_healthy
+    command: tunnel --no-autoupdate run
+    environment:
+      TUNNEL_TOKEN: ${CLOUDFLARE_TUNNEL_TOKEN:?Set CLOUDFLARE_TUNNEL_TOKEN in .env}
+    networks:
+      - horon_tunnel
+
+volumes:
+  horon_data:
+
+networks:
+  horon_tunnel:
+    driver: bridge

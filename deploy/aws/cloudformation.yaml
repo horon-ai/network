@@ -1,0 +1,370 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >-
+  Horon Network single-instance relay on Amazon EC2 (x86_64) with a retained encrypted gp3 EBS
+  data volume, automatic Caddy Let's Encrypt HTTPS/WSS termination, IMDSv2 enforcement, and
+  AWS Systems Manager Session Manager access.
+
+Metadata:
+  AWS::CloudFormation::Interface:
+    ParameterGroups:
+      - Label:
+          default: Relay Configuration
+        Parameters:
+          - DomainName
+          - HoronImage
+      - Label:
+          default: Compute and Storage
+        Parameters:
+          - InstanceType
+          - VolumeSizeGiB
+          - LatestAmiId
+      - Label:
+          default: Networking and Access
+        Parameters:
+          - VpcId
+          - SubnetId
+          - SshCidr
+
+Parameters:
+  DomainName:
+    Type: String
+    Description: Public DNS hostname pointing to this relay's Elastic IP (used by Caddy for TLS).
+    AllowedPattern: "^[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(\\.[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+$"
+    ConstraintDescription: Must be a valid fully qualified domain name such as relay.example.com.
+
+  HoronImage:
+    Type: String
+    Default: ghcr.io/horon-ai/network:0.1.0
+    Description: Verified Horon Network linux/amd64 container image tag or digest.
+
+  InstanceType:
+    Type: String
+    Default: t3.micro
+    AllowedValues:
+      - t3.micro
+      - t3.small
+      - t3.medium
+      - t3a.micro
+      - t3a.small
+    Description: x86_64 EC2 instance type matching the linux/amd64 Horon Network image.
+
+  VolumeSizeGiB:
+    Type: Number
+    Default: 20
+    MinValue: 8
+    MaxValue: 500
+    Description: Size in GiB for the retained encrypted gp3 EBS volume mounted at /var/lib/horon.
+
+  VpcId:
+    Type: AWS::EC2::VPC::Id
+    Description: VPC in which to deploy the relay security group.
+
+  SubnetId:
+    Type: AWS::EC2::Subnet::Id
+    Description: Public subnet in the selected VPC for the relay instance.
+
+  LatestAmiId:
+    Type: AWS::SSM::Parameter::Value<AWS::EC2::Image::Id>
+    Default: /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64
+    Description: Amazon Linux 2023 x86_64 AMI SSM parameter path.
+
+  SshCidr:
+    Type: String
+    Default: ""
+    Description: Optional CIDR allowed on TCP port 22 (leave empty to use AWS SSM Session Manager only).
+
+Conditions:
+  EnableSsh: !Not [!Equals [!Ref SshCidr, ""]]
+
+Resources:
+  HoronRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service:
+                - ec2.amazonaws.com
+            Action:
+              - sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/AmazonSSMManagedInstanceCore
+
+  HoronInstanceProfile:
+    Type: AWS::IAM::InstanceProfile
+    Properties:
+      Roles:
+        - !Ref HoronRole
+
+  HoronSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Properties:
+      GroupDescription: Horon Network relay HTTPS/WSS ingress and minimal outbound traffic
+      VpcId: !Ref VpcId
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: ACME HTTP-01 challenge and HTTPS redirect
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: HTTPS RPC and WSS transport via Caddy
+      SecurityGroupEgress:
+        - IpProtocol: tcp
+          FromPort: 443
+          ToPort: 443
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTPS for GHCR, AL2023 packages, ACME, and SSM
+        - IpProtocol: tcp
+          FromPort: 80
+          ToPort: 80
+          CidrIp: 0.0.0.0/0
+          Description: Outbound HTTP for package mirrors and OCSP
+        - IpProtocol: udp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: Outbound DNS (UDP)
+        - IpProtocol: tcp
+          FromPort: 53
+          ToPort: 53
+          CidrIp: 0.0.0.0/0
+          Description: Outbound DNS (TCP)
+        - IpProtocol: udp
+          FromPort: 123
+          ToPort: 123
+          CidrIp: 0.0.0.0/0
+          Description: Outbound NTP for replay timestamp accuracy
+
+  HoronSshIngress:
+    Type: AWS::EC2::SecurityGroupIngress
+    Condition: EnableSsh
+    Properties:
+      GroupId: !Ref HoronSecurityGroup
+      IpProtocol: tcp
+      FromPort: 22
+      ToPort: 22
+      CidrIp: !Ref SshCidr
+      Description: Optional administrator SSH access
+
+  HoronInstance:
+    Type: AWS::EC2::Instance
+    Properties:
+      ImageId: !Ref LatestAmiId
+      InstanceType: !Ref InstanceType
+      SubnetId: !Ref SubnetId
+      SecurityGroupIds:
+        - !Ref HoronSecurityGroup
+      IamInstanceProfile: !Ref HoronInstanceProfile
+      MetadataOptions:
+        HttpEndpoint: enabled
+        HttpTokens: required
+        HttpPutResponseHopLimit: 1
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeType: gp3
+            VolumeSize: 16
+            Encrypted: true
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-horon-relay"
+      UserData:
+        Fn::Base64: !Sub |
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          DOMAIN="${DomainName}"
+          IMAGE="${HoronImage}"
+          DATA_DIR="/var/lib/horon"
+
+          dnf install -y docker
+          systemctl enable --now docker
+
+          # Wait for the retained secondary EBS data volume to attach.
+          ROOT_SRC="$(findmnt -no SOURCE /)"
+          ROOT_DISK="$(lsblk -no PKNAME "$ROOT_SRC" | head -n 1)"
+          DATA_DEV=""
+          for _ in $(seq 1 60); do
+            CANDIDATE="$(lsblk -dn -o NAME,TYPE | awk -v root="$ROOT_DISK" '$2=="disk" && $1!=root {print "/dev/"$1; exit}')"
+            if [ -n "$CANDIDATE" ] && [ -b "$CANDIDATE" ]; then
+              DATA_DEV="$CANDIDATE"
+              break
+            fi
+            sleep 2
+          done
+          if [ -z "$DATA_DEV" ]; then
+            echo "[horon-network] Timed out waiting for EBS data volume." >&2
+            exit 1
+          fi
+
+          if ! blkid "$DATA_DEV" >/dev/null 2>&1; then
+            mkfs.ext4 -L horon-data "$DATA_DEV"
+          fi
+
+          mkdir -p "$DATA_DIR" /var/backups/horon /etc/horon /var/lib/caddy/data /var/lib/caddy/config
+          DEV_UUID="$(blkid -s UUID -o value "$DATA_DEV")"
+          if ! grep -q "$DEV_UUID" /etc/fstab; then
+            echo "UUID=$DEV_UUID $DATA_DIR ext4 defaults,nofail 0 2" >> /etc/fstab
+          fi
+          mountpoint -q "$DATA_DIR" || mount "$DATA_DIR"
+          chown 10001:10001 "$DATA_DIR"
+          chmod 700 "$DATA_DIR" /var/backups/horon
+
+          cat > /etc/horon/Caddyfile <<EOF
+          $DOMAIN {
+              header {
+                  Strict-Transport-Security "max-age=63072000; includeSubDomains"
+                  X-Content-Type-Options "nosniff"
+                  X-Frame-Options "DENY"
+                  Referrer-Policy "no-referrer"
+                  -Server
+              }
+              request_body {
+                  max_size 260KB
+              }
+              @rpc {
+                  method POST
+                  path /v1/rpc
+              }
+              handle @rpc {
+                  reverse_proxy horon-relay:8787
+              }
+              @ws {
+                  method GET
+                  path /v1/ws
+              }
+              handle @ws {
+                  reverse_proxy horon-relay:8787
+              }
+              handle {
+                  respond "Not found" 404
+              }
+          }
+          EOF
+
+          docker network inspect horon-net >/dev/null 2>&1 || docker network create horon-net
+          docker pull "$IMAGE"
+          docker pull caddy:2.10-alpine
+
+          # Initialize /data once and emit only the public relay fingerprint (never private keys).
+          if [ ! -f "$DATA_DIR/endpoint.json" ]; then
+            BOOTSTRAP_OUT="$(docker run --rm --user 10001:10001 -v "$DATA_DIR:/data" "$IMAGE" --home /data setup --bind 127.0.0.1:8787 --no-start --json)"
+            RELAY_FP="$(printf '%s' "$BOOTSTRAP_OUT" | sed -n 's/.*"relay":"\([0-9a-f]\{64\}\)".*/\1/p')"
+            echo "[horon-network] Initialized relay data volume; public relay fingerprint: $RELAY_FP"
+          fi
+
+          docker rm -f horon-relay caddy >/dev/null 2>&1 || true
+          docker run -d --name horon-relay --restart unless-stopped \
+            --network horon-net \
+            --user 10001:10001 \
+            --read-only --tmpfs /tmp:size=64m,noexec,nosuid \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            -v "$DATA_DIR:/data" \
+            "$IMAGE" --home /data serve --bind 0.0.0.0:8787
+
+          docker run -d --name caddy --restart unless-stopped \
+            --network horon-net \
+            -p 80:80 -p 443:443 \
+            -v /etc/horon/Caddyfile:/etc/caddy/Caddyfile:ro \
+            -v /var/lib/caddy/data:/data \
+            -v /var/lib/caddy/config:/config \
+            caddy:2.10-alpine
+
+          cat > /usr/local/bin/horon-backup.sh <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+          docker exec horon-relay horon-network --home /data backup "/tmp/snapshot-$STAMP.hn" >/dev/null
+          docker cp "horon-relay:/tmp/snapshot-$STAMP.hn" "/var/backups/horon/snapshot-$STAMP.hn"
+          docker exec horon-relay rm -f "/tmp/snapshot-$STAMP.hn"
+          chmod 600 "/var/backups/horon/snapshot-$STAMP.hn"
+          find /var/backups/horon -name 'snapshot-*.hn' -mtime +14 -delete
+          EOF
+          chmod 700 /usr/local/bin/horon-backup.sh
+
+          cat > /etc/systemd/system/horon-backup.service <<'EOF'
+          [Unit]
+          Description=Encrypted Horon Network SQLite snapshot
+          [Service]
+          Type=oneshot
+          ExecStart=/usr/local/bin/horon-backup.sh
+          EOF
+
+          cat > /etc/systemd/system/horon-backup.timer <<'EOF'
+          [Unit]
+          Description=Daily Horon Network encrypted backup
+          [Timer]
+          OnCalendar=daily
+          Persistent=true
+          [Install]
+          WantedBy=timers.target
+          EOF
+
+          systemctl daemon-reload
+          systemctl enable --now horon-backup.timer
+
+  HoronDataVolume:
+    Type: AWS::EC2::Volume
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      AvailabilityZone: !GetAtt HoronInstance.AvailabilityZone
+      Encrypted: true
+      Size: !Ref VolumeSizeGiB
+      VolumeType: gp3
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-horon-data"
+
+  HoronVolumeAttachment:
+    Type: AWS::EC2::VolumeAttachment
+    Properties:
+      Device: /dev/sdf
+      InstanceId: !Ref HoronInstance
+      VolumeId: !Ref HoronDataVolume
+
+  HoronEip:
+    Type: AWS::EC2::EIP
+    Properties:
+      Domain: vpc
+      Tags:
+        - Key: Name
+          Value: !Sub "${AWS::StackName}-horon-eip"
+
+  HoronEipAssociation:
+    Type: AWS::EC2::EIPAssociation
+    Properties:
+      AllocationId: !GetAtt HoronEip.AllocationId
+      InstanceId: !Ref HoronInstance
+
+Outputs:
+  PublicIp:
+    Description: Static Elastic IP to point your DNS A record at
+    Value: !Ref HoronEip
+
+  RelayUrl:
+    Description: HTTPS RPC base URL once DNS points at PublicIp
+    Value: !Sub "https://${DomainName}"
+
+  RelayWsUrl:
+    Description: WebSocket URL once DNS points at PublicIp
+    Value: !Sub "wss://${DomainName}/v1/ws"
+
+  DataVolumeId:
+    Description: Retained encrypted EBS volume ID storing SQLite and relay keys
+    Value: !Ref HoronDataVolume
+
+  InstanceId:
+    Description: EC2 instance ID for AWS Systems Manager Session Manager
+    Value: !Ref HoronInstance
+
+  SsmSessionCommand:
+    Description: Connect without SSH keys using AWS Systems Manager Session Manager
+    Value: !Sub "aws ssm start-session --target ${HoronInstance}"
