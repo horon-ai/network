@@ -884,17 +884,27 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
             );
         }
         BotDriver::Openai {
-            api_key_env: Some(var),
+            api_key_env,
+            extra_headers_env,
             ..
         } => {
-            ensure!(
-                env.has_non_empty(var),
-                "missing required secret environment variable `{var}`"
-            );
+            if let Some(var) = api_key_env {
+                ensure!(
+                    env.has_non_empty(var),
+                    "missing required secret environment variable `{var}`"
+                );
+            }
+            for var in extra_headers_env.values() {
+                ensure!(
+                    env.has_non_empty(var),
+                    "missing required secret environment variable `{var}`"
+                );
+            }
         }
         BotDriver::Webhook {
             auth_bearer_env,
             hmac_secret_env,
+            headers_env,
             ..
         } => {
             if let Some(var) = auth_bearer_env {
@@ -904,6 +914,12 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
                 );
             }
             if let Some(var) = hmac_secret_env {
+                ensure!(
+                    env.has_non_empty(var),
+                    "missing required secret environment variable `{var}`"
+                );
+            }
+            for var in headers_env.values() {
                 ensure!(
                     env.has_non_empty(var),
                     "missing required secret environment variable `{var}`"
@@ -1528,19 +1544,8 @@ fn validate_subprocess_env_name(name: &str, bot_name: &str) -> Result<()> {
 }
 
 fn is_blocked_env(name: &str) -> bool {
-    [
-        "HORON_NETWORK_",
-        "HORON_RELAY_",
-        "HORON_RELEASE_",
-        "HORON_STORE_",
-        "HORON_ADMIN_",
-        "HORON_BACKUP_",
-    ]
-    .iter()
-    .any(|prefix| {
-        name.get(..prefix.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-    })
+    name.get(..6)
+        .is_some_and(|head| head.eq_ignore_ascii_case("HORON_"))
 }
 
 #[derive(Deserialize)]
