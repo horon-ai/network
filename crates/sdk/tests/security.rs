@@ -98,6 +98,22 @@ async fn relay_rejects_browser_origin_and_fetch_metadata_and_sets_security_heade
         }
     }
 
+    // Non-loopback control_bind must be refused before binding any public listener.
+    let bad_ctrl_dir = tempfile::tempdir().unwrap();
+    let bad_ctrl_store = Store::init(
+        &bad_ctrl_dir.path().join("bad-ctrl.db"),
+        [33; 32],
+        &admin_id.public().fingerprint(),
+    )
+    .unwrap();
+    let mut bad_ctrl_opts = horon_network_sdk::ServeOptions::new(([127, 0, 0, 1], 0).into());
+    bad_ctrl_opts.control_bind = Some(([0, 0, 0, 0], 0).into());
+    assert!(
+        horon_network_sdk::serve_with_options(bad_ctrl_store, Identity::generate(), bad_ctrl_opts)
+            .await
+            .is_err()
+    );
+
     let client = Client::new(
         Endpoint {
             url: format!("http://{addr}"),
@@ -657,6 +673,24 @@ async fn unauthenticated_websocket_ping_flood_is_disconnected_without_exhausting
         closed,
         "relay should promptly disconnect unauthenticated WebSocket ping floods"
     );
+
+    // Text frames on /v1/ws violate the binary-sealed protocol and are closed with 1008.
+    let (mut ws_text, _) = connect_async(format!("ws://{addr}/v1/ws")).await.unwrap();
+    ws_text
+        .send(Message::Text("plaintext".into()))
+        .await
+        .unwrap();
+    let text_close_code = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws_text.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(text_close_code, Some(1008));
 
     // Legitimate authenticated WebSocket client still works and reuses its slot cleanly.
     let ws_client = Client::new(

@@ -95,6 +95,15 @@ fn is_browser_request(headers: &HeaderMap) -> bool {
         || headers.contains_key("sec-fetch-dest")
 }
 
+fn exceeds_packet_limit(headers: &HeaderMap) -> bool {
+    headers.get(header::CONTENT_LENGTH).is_some_and(|raw| {
+        !raw.to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+            .is_some_and(|len| len <= MAX_PACKET)
+    })
+}
+
 async fn security_headers(req: HttpRequest, next: Next) -> Response {
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
@@ -179,6 +188,9 @@ async fn rpc(
     }
     if state.draining.load(Ordering::SeqCst) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if exceeds_packet_limit(&headers) {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     let bytes = timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_PACKET))
         .await
@@ -284,6 +296,17 @@ async fn frames(state: Shared, mut socket: WebSocket) {
                     break;
                 }
                 continue;
+            }
+            Ok(Some(Ok(Message::Text(_)))) => {
+                let _ = timeout(
+                    Duration::from_secs(2),
+                    socket.send(Message::Close(Some(CloseFrame {
+                        code: 1008,
+                        reason: "expected binary sealed packet".into(),
+                    }))),
+                )
+                .await;
+                break;
             }
             _ => break,
         }
@@ -440,6 +463,12 @@ pub async fn serve(
 
 /// Serve the authenticated relay with zero-downtime handover, drain timeout, and control options.
 pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptions) -> Result<()> {
+    if let Some(control_bind) = options.control_bind {
+        ensure!(
+            control_bind.ip().is_loopback(),
+            "control listener must bind to loopback"
+        );
+    }
     let listener = bind_tcp_listener(options.bind, options.handover).await?;
     let bound_addr = listener.local_addr()?;
 
@@ -463,10 +492,6 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         .with_state(state.clone());
 
     let control = if let Some(control_bind) = options.control_bind {
-        ensure!(
-            control_bind.ip().is_loopback(),
-            "control listener must bind to loopback"
-        );
         let ctrl_listener = TcpListener::bind(control_bind)
             .await
             .context("cannot bind relay control address")?;
