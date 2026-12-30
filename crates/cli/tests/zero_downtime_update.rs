@@ -229,6 +229,20 @@ fn manifest_signing_enforces_pin_integrity_protocol_downgrade_and_lock_rules() {
     assert_eq!(check["eligible"], true);
     assert_eq!(check["target_version"], "0.2.0");
 
+    // Local manifest loader refuses symlinks.
+    #[cfg(unix)]
+    {
+        let manifest_link = work.path().join("manifest-link.json");
+        std::os::unix::fs::symlink(&signed, &manifest_link).unwrap();
+        n.deny(&[
+            "update-check",
+            "--manifest",
+            manifest_link.to_str().unwrap(),
+            "--signer",
+            pub_key.to_str().unwrap(),
+        ]);
+    }
+
     // Untrusted signer key is rejected.
     n.deny(&[
         "update-check",

@@ -14,8 +14,8 @@ use horon_network_setup::{
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, OpenOptions},
-    io::Write,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
@@ -35,6 +35,46 @@ fn parse_loopback_control_addr(raw: &str) -> Result<SocketAddr> {
         "daemon control address must be a loopback host with a non-zero port"
     );
     Ok(addr)
+}
+
+fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "{label} must be a regular non-symlink file: {}",
+        path.display()
+    );
+    ensure!(
+        meta.len() <= max_bytes as u64,
+        "{label} exceeds {max_bytes} bytes"
+    );
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    File::open(path)
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .take(max_bytes as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    ensure!(
+        bytes.len() <= max_bytes,
+        "{label} exceeds {max_bytes} bytes"
+    );
+    Ok(bytes)
+}
+
+fn read_bounded_log_prefix(path: &Path, max_bytes: usize) -> String {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return String::new();
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return String::new();
+    }
+    let Ok(file) = File::open(path) else {
+        return String::new();
+    };
+    let mut bytes = Vec::new();
+    let _ = file.take(max_bytes as u64).read_to_end(&mut bytes);
+    String::from_utf8_lossy(&bytes).chars().take(1024).collect()
 }
 
 async fn read_bounded_health_json(mut resp: reqwest::Response) -> Result<Value> {
@@ -157,13 +197,7 @@ async fn load_manifest_bytes(source: &str) -> Result<Vec<u8>> {
         !source.starts_with("http://"),
         "manifest URL must use HTTPS (or pass a verified local file path)"
     );
-    let path = Path::new(source);
-    let meta = fs::metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
-    ensure!(
-        meta.len() <= MAX_MANIFEST_BYTES as u64,
-        "release manifest exceeds {MAX_MANIFEST_BYTES} bytes"
-    );
-    fs::read(path).with_context(|| format!("cannot read {}", path.display()))
+    read_bounded_regular_file(Path::new(source), MAX_MANIFEST_BYTES, "release manifest")
 }
 
 fn resolve_signer(signer_path: Option<&Path>, policy: &UpdatePolicy) -> Result<Public> {
@@ -224,10 +258,14 @@ async fn download_artifact(
         );
     }
 
-    let mut file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&dest)?;
+    let mut open_opts = OpenOptions::new();
+    open_opts.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let mut file = open_opts.open(&dest)?;
     let mut hasher = Sha256::new();
     let mut written: u64 = 0;
     while let Some(chunk) = res.chunk().await? {
@@ -256,7 +294,7 @@ async fn download_artifact(
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&dest, fs::Permissions::from_mode(0o755))?;
+        fs::set_permissions(&dest, fs::Permissions::from_mode(0o700))?;
     }
     Ok((dest, dir))
 }
@@ -515,6 +553,7 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
         let (source_path, temp_dir) = if let Some(local_artifact) = opts.artifact {
             let meta = fs::metadata(&local_artifact)
                 .with_context(|| format!("cannot inspect {}", local_artifact.display()))?;
+            ensure!(meta.is_file(), "artifact path must be a regular file");
             ensure!(
                 meta.len() == artifact.size,
                 "artifact size {} does not match manifest size {}",
@@ -918,19 +957,15 @@ async fn verify_candidate(
 
     while Instant::now() < deadline {
         if let Some(status) = child.try_wait()? {
-            let log = log_path
-                .and_then(|p| fs::read_to_string(p).ok())
+            let detail = log_path
+                .map(|p| read_bounded_log_prefix(p, 4096))
                 .unwrap_or_default();
-            let detail: String = log.chars().take(1024).collect();
             bail!(
                 "replacement daemon exited prematurely ({status}): {}",
                 detail.trim()
             );
         }
-        if let Ok(meta_fs) = fs::symlink_metadata(ready_file)
-            && !meta_fs.file_type().is_symlink()
-            && meta_fs.is_file()
-            && let Ok(raw) = fs::read(ready_file)
+        if let Ok(raw) = read_bounded_regular_file(ready_file, MAX_LOCAL_HEALTH_BYTES, "ready file")
             && let Ok(meta) = serde_json::from_slice::<Value>(&raw)
             && meta["pid"].as_u64() == Some(u64::from(expected_pid))
             && let Some(ctrl_addr_str) = meta["control_addr"].as_str()
@@ -1209,8 +1244,10 @@ pub async fn auto_check_loop(home: Home, mut stop_rx: tokio::sync::watch::Receiv
                 "bin/horon-network{}",
                 std::env::consts::EXE_SUFFIX
             ));
-            if installed.is_file() {
-                let mut cmd = Command::new(installed);
+            let is_regular = fs::symlink_metadata(&installed)
+                .is_ok_and(|meta| !meta.file_type().is_symlink() && meta.is_file());
+            if is_regular {
+                let mut cmd = Command::new(&installed);
                 cmd.arg("--home")
                     .arg(&home.0)
                     .arg("update")
@@ -1222,7 +1259,18 @@ pub async fn auto_check_loop(home: Home, mut stop_rx: tokio::sync::watch::Receiv
                     use std::os::windows::process::CommandExt;
                     cmd.creation_flags(0x08000000).inherit_handles(false);
                 }
-                let _ = cmd.spawn();
+                if let Ok(mut child) = cmd.spawn() {
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) | Err(_) => break,
+                            Ok(None) => {}
+                        }
+                        tokio::select! {
+                            _ = stop_rx.changed() => return,
+                            _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                        }
+                    }
+                }
             }
         }
     }
