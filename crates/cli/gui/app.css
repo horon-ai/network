@@ -130,6 +130,37 @@ label {
   margin-bottom: 9px;
   font-weight: 550;
 }
+.check-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 14px 0 0;
+  min-height: 44px;
+  font-weight: 500;
+  color: #dcebff;
+  cursor: pointer;
+}
+.check-row input[type='checkbox'] {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  min-height: 22px;
+  padding: 0;
+  margin: 0;
+  accent-color: #93f2ca;
+  cursor: pointer;
+}
+.e2ee-badge {
+  flex: none;
+  font-size: 0.82rem;
+  font-weight: 650;
+  color: #092420;
+  background: #93f2ca;
+  border: 1px solid #93f2ca;
+  border-radius: 999px;
+  padding: 5px 12px;
+  white-space: nowrap;
+}
 button,
 input,
 select,
@@ -336,7 +367,8 @@ dialog::backdrop {
   header,
   #messages,
   #notice,
-  .meta-tag {
+  .meta-tag,
+  .e2ee-badge {
     border: 1px solid CanvasText;
   }
   button:focus-visible,

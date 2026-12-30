@@ -43,6 +43,8 @@ enum Operation {
     Rooms,
     Create {
         room: String,
+        #[serde(default)]
+        e2ee: bool,
     },
     History {
         room: String,
@@ -57,38 +59,48 @@ enum Operation {
         room: String,
         peer: String,
     },
+    SyncKeys {
+        room: String,
+    },
 }
 
 async fn dispatch(
     State(local): State<Arc<Local>>,
     Json(operation): Json<Operation>,
 ) -> Result<Json<Value>, StatusCode> {
-    let action = match operation {
-        Operation::Rooms => Action::Rooms,
-        Operation::Create { room } => Action::Create { room, e2ee: false },
-        Operation::History { room, after } => Action::History {
-            room,
-            after,
-            thread: None,
-        },
-        Operation::Invite { room, peer } => {
-            if !matches!(peer.as_str(), "horon" | "omp" | "codex" | "claude" | "omo") {
-                return Err(StatusCode::BAD_REQUEST);
-            }
-            Action::Invite { room, peer }
+    let result = match operation {
+        Operation::SyncKeys { room } => local.client.sync_room_keys(&room).await,
+        other => {
+            let action = match other {
+                Operation::Rooms => Action::Rooms,
+                Operation::Create { room, e2ee } => Action::Create { room, e2ee },
+                Operation::History { room, after } => Action::History {
+                    room,
+                    after,
+                    thread: None,
+                },
+                Operation::Invite { room, peer } => {
+                    if !matches!(peer.as_str(), "horon" | "omp" | "codex" | "claude" | "omo") {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    Action::Invite { room, peer }
+                }
+                Operation::Send { room, text, id } => Action::Send {
+                    room,
+                    text,
+                    id: Some(id),
+                    parent: None,
+                    permit: None,
+                    link: None,
+                    attachment: None,
+                    ciphertext: None,
+                },
+                Operation::SyncKeys { .. } => unreachable!(),
+            };
+            local.client.call(action).await
         }
-        Operation::Send { room, text, id } => Action::Send {
-            room,
-            text,
-            id: Some(id),
-            parent: None,
-            permit: None,
-            link: None,
-            attachment: None,
-            ciphertext: None,
-        },
     };
-    local.client.call(action).await.map(Json).map_err(|error| {
+    result.map(Json).map_err(|error| {
         if error.is::<horon_network_sdk::Rejected>() {
             StatusCode::CONFLICT
         } else {

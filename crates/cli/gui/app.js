@@ -7,6 +7,11 @@ const copy = {
     first: 'Make your first room',
     name: 'Room name',
     format: '“hello” works. Or use up to 64 English letters, numbers, - or _.',
+    e2eeToggle: 'End-to-end encrypted (even the relay operator cannot read messages)',
+    e2eeBadge: 'E2EE',
+    syncKeys: 'Sync E2EE keys',
+    synced: 'E2EE room keys synchronized for active members.',
+    undecrypted: 'Encrypted message (decryption key unavailable for this epoch).',
     create: 'Make room',
     add: 'New room',
     back: 'Back to chat',
@@ -29,7 +34,7 @@ const copy = {
     copied: 'Command copied to clipboard.',
     help: 'Who can see my messages?',
     guide:
-      'People and assistants who join this room can see its history. The person running this network can also read it. Keep passwords and private links out of chat.',
+      'People and assistants who join this room can see its history. In standard rooms, the relay operator can also read messages. Turn on End-to-end encrypted when creating a room so even the relay operator cannot read message text.',
     closeHelp:
       'Choose Refresh to see new replies. To close this screen, press Ctrl+C in the window where you started Horon. Your messages stay on this computer.',
     retry: 'Try again',
@@ -54,6 +59,11 @@ const copy = {
     first: '첫 대화방 만들기',
     name: '방 이름',
     format: '그대로 시작해도 돼요. 바꾸려면 영문, 숫자, - 또는 _를 64자까지 써 주세요.',
+    e2eeToggle: '종단간 암호화 (릴레이 운영자도 글을 읽을 수 없어요)',
+    e2eeBadge: '종단간 암호화',
+    syncKeys: '암호화 키 동기화',
+    synced: '참여 중인 멤버에게 종단간 암호화 키를 동기화했어요.',
+    undecrypted: '암호화된 글이에요 (이 에포크의 복호화 키가 없어요).',
     create: '방 만들기',
     add: '새 방',
     back: '대화로 돌아가기',
@@ -76,7 +86,7 @@ const copy = {
     copied: '명령을 클립보드에 복사했어요.',
     help: '내 글은 누가 볼 수 있나요?',
     guide:
-      '방에 들어온 사람과 도우미가 이전 글도 읽을 수 있어요. 네트워크를 관리하는 사람도 볼 수 있어요. 비밀번호나 나만 보는 링크는 쓰지 마세요.',
+      '방에 들어온 사람과 도우미가 이전 글도 읽을 수 있어요. 일반 방에서는 릴레이 운영자도 글을 볼 수 있어요. 운영자도 못 읽게 하려면 방을 만들 때 종단간 암호화를 켜 주세요.',
     closeHelp:
       '답이 왔는지 궁금하면 ‘새 글 보기’를 누르세요. 화면을 끄려면 Horon을 시작한 창에서 Ctrl+C를 누르세요. 글은 이 컴퓨터에 남아요.',
     retry: '다시 연결',
@@ -130,7 +140,7 @@ function updateByteCount() {
 }
 function show(message = '') {
   notice = message;
-  const isInfo = message === 'invited' || message === 'copied';
+  const isInfo = message === 'invited' || message === 'copied' || message === 'synced';
   $('notice').hidden = !notice;
   $('notice').setAttribute('role', isInfo ? 'status' : 'alert');
   $('notice').classList.toggle('ok', isInfo);
@@ -153,6 +163,10 @@ function render() {
   $('connection').textContent = t(busy ? 'wait' : connection);
   $('connection').classList.toggle('ready', !busy && connection === 'ready');
   $('room').ariaLabel = t('rooms');
+  for (const opt of $('room').options) {
+    const info = rooms.find((r) => r.room === opt.value);
+    if (info) opt.textContent = info.e2ee ? `${info.room} (${t('e2eeBadge')})` : info.room;
+  }
   box.ariaLabel = t('history');
   $('peer').ariaLabel = t('assistant');
   $('confirm').textContent = t('confirmRoom').replace('%s', room);
@@ -167,11 +181,16 @@ function render() {
   for (const entry of items) {
     const article = document.createElement('article');
     const header = document.createElement('small');
-    header.textContent = `${entry.actor === 'admin' ? t('you') : entry.actor} · ${new Date(entry.time * 1000).toLocaleString(lang)} · #${entry.seq}`;
+    const e2eeSuffix = entry.e2ee ? ` · ${t('e2eeBadge')}` : '';
+    header.textContent = `${entry.actor === 'admin' ? t('you') : entry.actor} · ${new Date(entry.time * 1000).toLocaleString(lang)} · #${entry.seq}${e2eeSuffix}`;
     const body = document.createElement('p');
-    body.textContent = entry.untrusted.text;
+    body.textContent =
+      entry.e2ee && entry.decrypted === false
+        ? t('undecrypted')
+        : (entry.untrusted?.text ?? t('undecrypted'));
     article.append(header, body);
-    const hasMeta = entry.parent || entry.untrusted.link || entry.untrusted.attachment;
+    const hasMeta =
+      entry.parent || entry.untrusted?.link || entry.untrusted?.attachment;
     if (hasMeta) {
       const meta = document.createElement('div');
       meta.className = 'meta';
@@ -181,13 +200,13 @@ function render() {
         chip.textContent = t('replyTo').replace('%s', String(entry.parent));
         meta.append(chip);
       }
-      if (entry.untrusted.attachment) {
+      if (entry.untrusted?.attachment) {
         const chip = document.createElement('span');
         chip.className = 'meta-tag';
         chip.textContent = `${t('attachmentLabel')} ${entry.untrusted.attachment}`;
         meta.append(chip);
       }
-      if (entry.untrusted.link) {
+      if (entry.untrusted?.link) {
         const chip = document.createElement('code');
         chip.className = 'meta-tag';
         chip.textContent = `${t('linkLabel')} ${entry.untrusted.link}`;
@@ -258,6 +277,9 @@ async function selectRoom(name) {
   $('new-room').hidden = true;
   $('chat').hidden = false;
   const selected = rooms.find((r) => r.room === name);
+  const isE2ee = Boolean(selected?.e2ee);
+  $('room-e2ee-badge').hidden = !isE2ee;
+  $('sync-keys').hidden = !isE2ee;
   $('invite').hidden = selected.direct;
   $('compose').hidden = selected.role !== 'writer';
   await readMessages();
@@ -267,12 +289,15 @@ function newRoom() {
   $('new-room').hidden = false;
   $('back').hidden = !rooms.length;
   $('name').value = rooms.length ? '' : 'hello';
+  $('room-e2ee').checked = false;
   show();
   $('name').focus();
 }
 async function load(selected) {
   rooms = (await call('rooms')).filter((r) => r.role !== 'invited');
-  $('room').replaceChildren(...rooms.map((r) => new Option(r.room, r.room)));
+  $('room').replaceChildren(
+    ...rooms.map((r) => new Option(r.e2ee ? `${r.room} (${t('e2eeBadge')})` : r.room, r.room))
+  );
   if (rooms.length) await selectRoom(rooms.some((r) => r.room === selected) ? selected : rooms[0].room);
   else newRoom();
 }
@@ -317,7 +342,7 @@ $('new-room').onsubmit = async (event) => {
     return;
   }
   await run(async () => {
-    await call('create', { room: name });
+    await call('create', { room: name, e2ee: $('room-e2ee').checked });
     await load(name);
   });
   if (!notice) $('message').focus();
@@ -341,6 +366,11 @@ $('compose').onsubmit = async (event) => {
   $('message').focus();
 };
 $('reload').onclick = $('more').onclick = () => run(readMessages);
+$('sync-keys').onclick = () =>
+  run(async () => {
+    await call('sync_keys', { room });
+    show('synced');
+  });
 $('invite').onclick = () => dialog.showModal();
 $('cancel').onclick = () => dialog.close();
 $('invite-form').onsubmit = (event) => {

@@ -50,12 +50,17 @@
             /><button type="submit" class="primary" data-text="create"></button>
           </div>
           <p class="hint" id="format" data-text="format"></p>
+          <label class="check-row" for="room-e2ee">
+            <input type="checkbox" id="room-e2ee" />
+            <span data-text="e2eeToggle"></span>
+          </label>
           <button type="button" id="back" data-text="back" hidden></button>
         </form>
         <div id="chat" hidden>
           <div class="row">
             <label class="sr-only" for="room" data-text="rooms"></label>
             <select id="room" aria-label="Room"></select
+            ><span id="room-e2ee-badge" class="e2ee-badge" data-text="e2eeBadge" hidden></span
             ><button type="button" id="add" data-text="add"></button>
           </div>
           <div id="messages" tabindex="0" role="log" aria-live="polite" aria-relevant="additions" aria-label="Messages"></div>
@@ -73,6 +78,7 @@
           </form>
           <div class="tools">
             <button type="button" id="reload" data-text="refresh"></button
+            ><button type="button" id="sync-keys" data-text="syncKeys" hidden></button
             ><button type="button" id="invite" data-text="invite"></button>
           </div>
         </div>

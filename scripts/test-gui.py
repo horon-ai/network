@@ -64,6 +64,23 @@ def test_gui(binary, home):
         call('invite', room='hello', peer='horon')
         rooms = subprocess.check_output(command + ['--as', 'horon', 'rooms'], timeout=10)
         assert json.loads(rooms)[0]['role'] == 'invited'
+
+        # End-to-end encrypted room via GUI API: plaintext stays off network.db.
+        call('create', room='vault', e2ee=True)
+        listed = {r['room']: r for r in call('rooms')}
+        assert listed['vault']['e2ee'] is True
+        assert listed['hello']['e2ee'] is False
+        secret_note = 'GUI-E2EE-비밀-메모-9401'
+        call('send', room='vault', text=secret_note, id='e2ee-first')
+        e2ee_page = call('history', room='vault', after=0)
+        assert len(e2ee_page) == 1
+        assert e2ee_page[0]['e2ee'] is True
+        assert e2ee_page[0]['decrypted'] is True
+        assert e2ee_page[0]['untrusted']['text'] == secret_note
+        synced = call('sync_keys', room='vault')
+        assert synced['e2ee'] is True
+        raw_db = (Path(home) / 'network.db').read_bytes()
+        assert secret_note.encode('utf-8') not in raw_db
     finally:
         gui.terminate()
         gui.wait(timeout=10)
