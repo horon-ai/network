@@ -646,7 +646,7 @@ dependencies = [
 
 [[package]]
 name = "horon-network"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -671,7 +671,7 @@ dependencies = [
 
 [[package]]
 name = "horon-network-adapters"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "hex",
@@ -685,7 +685,7 @@ dependencies = [
 
 [[package]]
 name = "horon-network-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "clap",
@@ -701,7 +701,7 @@ dependencies = [
 
 [[package]]
 name = "horon-network-crypto"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "base64ct",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "horon-network-sdk"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "axum",
@@ -737,7 +737,7 @@ dependencies = [
 
 [[package]]
 name = "horon-network-setup"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "horon-network-crypto",
@@ -750,7 +750,7 @@ dependencies = [
 
 [[package]]
 name = "horon-network-tools"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "futures-util",

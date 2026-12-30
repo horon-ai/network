@@ -34,7 +34,7 @@ Parameters:
 
   HoronImage:
     Type: String
-    Default: ghcr.io/horon-ai/network:0.1.0
+    Default: ghcr.io/horon-ai/network:0.1.1
     AllowedPattern: "^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,255}$"
     ConstraintDescription: Must be a valid container image reference without whitespace or shell metacharacters.
     Description: Verified Horon Network linux/amd64 container image tag or digest.

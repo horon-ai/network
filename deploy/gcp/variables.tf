@@ -56,7 +56,7 @@ variable "data_disk_size_gb" {
 variable "horon_image" {
   description = "Verified Horon Network linux/amd64 container image tag or digest."
   type        = string
-  default     = "ghcr.io/horon-ai/network:0.1.0"
+  default     = "ghcr.io/horon-ai/network:0.1.1"
 
   validation {
     condition     = can(regex("^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,255}$", var.horon_image))

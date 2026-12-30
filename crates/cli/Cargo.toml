@@ -13,12 +13,12 @@ axum = "0.8"
 clap = {version="4",features=["derive","env"]}
 clap_complete = "4"
 hex = "0.4"
-horon-network-core = {path="../core", version="0.1.0"}
-horon-network-crypto = {path="../crypto",version="0.1.0"}
-horon-network-sdk = {path="../sdk",version="0.1.0"}
-horon-network-adapters = {path="../adapters",version="0.1.0"}
-horon-network-tools = {path="../tools",version="0.1.0"}
-horon-network-setup = {path="../setup",version="0.1.0"}
+horon-network-core = {path="../core", version="0.1.1"}
+horon-network-crypto = {path="../crypto",version="0.1.1"}
+horon-network-sdk = {path="../sdk",version="0.1.1"}
+horon-network-adapters = {path="../adapters",version="0.1.1"}
+horon-network-tools = {path="../tools",version="0.1.1"}
+horon-network-setup = {path="../setup",version="0.1.1"}
 reqwest = {version="0.12",default-features=false,features=["rustls-tls"]}
 serde_json = "1"
 serde = {version="1",features=["derive"]}
