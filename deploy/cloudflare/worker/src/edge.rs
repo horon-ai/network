@@ -161,14 +161,13 @@ pub async fn queue(batch: MessageBatch<AuditEvent>, env: Env, _ctx: Context) -> 
     for msg in batch.messages()? {
         let ev = msg.body();
         if let Some(db) = &d1 {
-            let room_val = match &ev.room {
-                Some(r) => wasm_bindgen::JsValue::from_str(r),
-                None => wasm_bindgen::JsValue::NULL,
-            };
-            let seq_val = match ev.seq {
-                Some(s) => wasm_bindgen::JsValue::from_f64(s as f64),
-                None => wasm_bindgen::JsValue::NULL,
-            };
+            let room_val = ev
+                .room
+                .as_deref()
+                .map_or(wasm_bindgen::JsValue::NULL, wasm_bindgen::JsValue::from_str);
+            let seq_val = ev.seq.map_or(wasm_bindgen::JsValue::NULL, |s| {
+                wasm_bindgen::JsValue::from_f64(s as f64)
+            });
             db.prepare(
                 "INSERT INTO horon_audit_mirror(stamp,actor,action,outcome,room,seq) VALUES(?1,?2,?3,?4,?5,?6)",
             )

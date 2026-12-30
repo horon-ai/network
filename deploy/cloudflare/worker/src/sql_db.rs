@@ -1,7 +1,7 @@
 //! Synchronous SQLite abstraction implemented over Cloudflare Durable Object `SqlStorage`
 //! on `wasm32` and over in-memory `rusqlite` in native unit tests.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SqlVal {
@@ -191,10 +191,10 @@ impl SqlDb for DoSqlDb {
         let cursor = self
             .sql
             .exec(sql, bindings)
-            .map_err(|e| anyhow!("DO SQLite error: {e}"))?;
+            .map_err(|e| anyhow::anyhow!("DO SQLite error: {e}"))?;
         let mut rows = Vec::new();
         for raw_row in cursor.raw() {
-            let vals = raw_row.map_err(|e| anyhow!("DO SQLite row error: {e}"))?;
+            let vals = raw_row.map_err(|e| anyhow::anyhow!("DO SQLite row error: {e}"))?;
             let mut converted = Vec::with_capacity(vals.len());
             for v in vals {
                 converted.push(from_do_val(v)?);
@@ -222,7 +222,7 @@ impl SqlDb for DoSqlDb {
         });
         match result {
             Some(out) => out,
-            None => Err(anyhow!("DO SQLite transaction failed: {tx_res:?}")),
+            None => Err(anyhow::anyhow!("DO SQLite transaction failed: {tx_res:?}")),
         }
     }
 }
