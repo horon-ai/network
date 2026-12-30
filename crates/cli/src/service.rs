@@ -16,11 +16,12 @@ use crate::home::{self, Home};
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use std::process::Command;
 use std::{
     collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
-    process::Command,
 };
 
 const SAFE_CA_AND_RUNTIME_ENV: [&str; 7] = [
@@ -645,6 +646,7 @@ fn macos_gui_domain() -> Result<String> {
     Ok(format!("gui/{uid}"))
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_service_cmd(program: &str, args: &[&str]) -> Result<String> {
     let output = Command::new(program)
         .args(args)
@@ -663,6 +665,7 @@ fn run_service_cmd(program: &str, args: &[&str]) -> Result<String> {
     Ok(stdout)
 }
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 fn run_service_cmd_status(program: &str, args: &[&str]) -> Result<(Option<i32>, String, String)> {
     let output = Command::new(program)
         .args(args)
@@ -746,6 +749,7 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     };
     home::save(&target, content.as_bytes(), true)?;
 
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
     let mut loaded = false;
     let mut notes = Vec::new();
     match opts.platform {
@@ -856,6 +860,7 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     }
     ensure_non_symlink_target(&target)?;
     let existed = fs::symlink_metadata(&target).is_ok();
+    #[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(unused_mut))]
     let mut unloaded = false;
     let mut notes = Vec::new();
     if !opts.no_load {
@@ -1040,6 +1045,7 @@ pub fn uninstall_managed_if_present(home: &Home) -> Result<Value> {
 }
 
 /// Checks whether the OS service manager currently has this home's service loaded/active.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub fn is_service_active(home: &Home, opts: &ServiceOptions) -> bool {
     match opts.platform {
         ServicePlatform::MacOsLaunchAgent => {

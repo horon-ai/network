@@ -1027,9 +1027,9 @@ impl Client {
                 payload.len() <= MAX_PACKET,
                 Rejected("request exceeds relay frame limit".into())
             );
-            let exchanged = timeout(Duration::from_secs(15), self.exchange(payload)).await;
-            let mut response = Zeroizing::new(match exchanged {
-                Ok(Ok(bytes)) => bytes,
+            let exchanged = timeout(Duration::from_secs(15), self.exchange(payload, session)).await;
+            match exchanged {
+                Ok(Ok(decoded)) => return decoded,
                 Ok(Err(err)) => {
                     if let Some(delay_ms) = delays.next() {
                         let _ = err;
@@ -1039,30 +1039,26 @@ impl Client {
                     return Err(err);
                 }
                 Err(elapsed) => return Err(elapsed.into()),
-            });
-            let decoded: Result<Value> = (|| {
-                session.open_in_place(&mut response)?;
-                let v: Value = serde_json::from_slice(&response)?;
-                if let Some(error) = v.get("error") {
-                    if v["retryable"] == true {
-                        bail!("relay deferred request: {error}")
-                    }
-                    return Err(Rejected(error.to_string()).into());
-                }
-                v.get("result").cloned().context("incomplete response")
-            })();
-            if decoded.is_err()
-                && let Transport::Ws { conn, .. } = &self.transport
-            {
-                // Drop any cached `/v1/ws` socket on decode/protocol/error replies (`1013` /
-                // `4003` / corrupt or out-of-sync frames) so a following non-idempotent RPC never
-                // writes into a server-closed or desynchronized stream.
-                *conn.lock().await = None;
             }
-            return decoded;
         }
     }
-    async fn exchange(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
+    fn decode_reply(session: horon_network_crypto::Session, response: Vec<u8>) -> Result<Value> {
+        let mut response = Zeroizing::new(response);
+        session.open_in_place(&mut response)?;
+        let v: Value = serde_json::from_slice(&response)?;
+        if let Some(error) = v.get("error") {
+            if v["retryable"] == true {
+                bail!("relay deferred request: {error}")
+            }
+            return Err(Rejected(error.to_string()).into());
+        }
+        v.get("result").cloned().context("incomplete response")
+    }
+    async fn exchange(
+        &self,
+        payload: Vec<u8>,
+        session: horon_network_crypto::Session,
+    ) -> Result<Result<Value>> {
         match &self.transport {
             Transport::Ws {
                 ws_url,
@@ -1103,11 +1099,17 @@ impl Client {
                     match m? {
                         Message::Binary(bytes) => {
                             ensure!(bytes.len() <= MAX_REPLY, "reply exceeds limit");
-                            *guard = Some(Box::new(WsConn {
-                                stream: ws,
-                                last_used: Instant::now(),
-                            }));
-                            return Ok(bytes.to_vec());
+                            // Validate and decrypt while still holding `guard` so a corrupt,
+                            // incomplete, or error-closing socket is never re-cached or handed
+                            // to a concurrent caller waiting on `conn.lock()`.
+                            let decoded = Self::decode_reply(session, bytes.to_vec());
+                            if decoded.is_ok() {
+                                *guard = Some(Box::new(WsConn {
+                                    stream: ws,
+                                    last_used: Instant::now(),
+                                }));
+                            }
+                            return Ok(decoded);
                         }
                         Message::Ping(_) | Message::Pong(_) => {
                             control_frames = control_frames.saturating_add(1);
@@ -1142,7 +1144,7 @@ impl Client {
                     ensure!(out.len() + chunk.len() <= MAX_REPLY, "reply exceeds limit");
                     out.extend_from_slice(&chunk);
                 }
-                Ok(out)
+                Ok(Self::decode_reply(session, out))
             }
         }
     }

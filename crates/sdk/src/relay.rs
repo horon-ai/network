@@ -2,7 +2,7 @@ use super::{
     EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_PUSH_AAD, EVENTS_PUSH_KEY_LABEL, Identity,
     MAX_PACKET, RelayPushEvent, Request, Store, WS_CLOSE_UNAUTHORIZED, now,
 };
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
@@ -1556,6 +1556,7 @@ fn preload_filters(
         std::process::id(),
         &super::random_id()[..16]
     ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
@@ -1759,7 +1760,7 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
                 for _ in 0..8 {
                     let candidate = parent.join(format!(".s{}", &super::random_id()[..4]));
                     if candidate.as_os_str().len() > MAX_SUN_PATH_BYTES {
-                        bail!(
+                        anyhow::bail!(
                             "Unix socket staging path {} exceeds platform sun_path limit ({MAX_SUN_PATH_BYTES} bytes); choose a shorter socket directory",
                             candidate.display()
                         );

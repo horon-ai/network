@@ -1848,6 +1848,37 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         !edge_dbg.contains("socks-secret") && !edge_dbg.contains("carol"),
         "socks5:// credentials leaked: {edge_dbg}"
     );
+    // R15A-1: single-slash scheme typos, backslashes, and proxy path tokens must NEVER leak
+    // secrets in Debug output and MUST fail closed in `resolve_proxy` instead of downgrading to
+    // plaintext `http://https` or `http://socks5`.
+    let relay_target = reqwest::Url::parse("https://relay.example.com").unwrap();
+    for bad_proxy in [
+        "https:/alice:s3cr3t@proxy.corp:8443",
+        "socks5:/proxy.corp:1080",
+        "https:/",
+        r"http:\\alice:s3cr3t@proxy.corp:8080",
+        "http://proxy.corp:8080/token/s3cr3t",
+    ] {
+        let p = ProxyEnv {
+            http_proxy: None,
+            https_proxy: Some(bad_proxy.into()),
+            all_proxy: None,
+            no_proxy: None,
+        };
+        let p_dbg = format!("{p:?}");
+        assert!(
+            !p_dbg.contains("s3cr3t") && !p_dbg.contains("alice"),
+            "malformed proxy leaked secret in Debug ({bad_proxy}): {p_dbg}"
+        );
+        assert!(
+            p_dbg.contains("[invalid-proxy-url]"),
+            "malformed proxy must render as [invalid-proxy-url] ({bad_proxy}): {p_dbg}"
+        );
+        assert!(
+            net::resolve_proxy(&relay_target, &p).is_err(),
+            "malformed proxy must fail closed in resolve_proxy ({bad_proxy})"
+        );
+    }
 
     // H-1: E2EE sent_ciphertexts cache must bind `parent` so retrying the same `id` with a
     // different parent after a rejected send produces a valid decryptable message.
@@ -2844,4 +2875,150 @@ async fn round14_ws_decode_error_discards_cached_socket() {
 
     drop(client);
     let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
+
+    // R15A-3: Concurrent callers sharing an `Arc<Client>` over `/v1/ws` must never observe a
+    // poisoned socket from an earlier failed decode (nor have a late cleanup wipe the next
+    // caller's healthy cached socket).
+    let relay_id2 = Identity::generate();
+    let relay_pub2 = relay_id2.public();
+    let alice_id2 = Identity::generate();
+    let listener2 = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr2 = listener2.local_addr().unwrap();
+    let conn_seq2 = Arc::new(AtomicUsize::new(0));
+    let conn_seq2_srv = Arc::clone(&conn_seq2);
+    let (conn0_got_req_tx, conn0_got_req_rx) = tokio::sync::oneshot::channel::<()>();
+    let (conn0_send_reply_tx, conn0_send_reply_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let server2 = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        let mut got_req_tx = Some(conn0_got_req_tx);
+        let mut send_reply_rx = Some(conn0_send_reply_rx);
+        for _ in 0..2 {
+            let Ok((stream, _)) = listener2.accept().await else {
+                break;
+            };
+            let idx = conn_seq2_srv.fetch_add(1, Ordering::SeqCst);
+            let relay_copy = clone_identity(&relay_id2);
+            let tx = if idx == 0 { got_req_tx.take() } else { None };
+            let rx = if idx == 0 { send_reply_rx.take() } else { None };
+            tasks.push(tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                match idx {
+                    0 => {
+                        let Some(Ok(Message::Binary(_))) = ws.next().await else {
+                            return;
+                        };
+                        if let Some(tx) = tx {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = rx {
+                            let _ = rx.await;
+                        }
+                        let _ = ws
+                            .send(Message::Binary(b"corrupt-frame".to_vec().into()))
+                            .await;
+                        while let Some(Ok(Message::Binary(_))) = ws.next().await {
+                            let _ = ws
+                                .send(Message::Binary(b"poisoned-reused".to_vec().into()))
+                                .await;
+                        }
+                    }
+                    _ => {
+                        // Healthy Conn 1 serves BOTH Task B and Task C over the same cached socket.
+                        for _ in 0..2 {
+                            let Some(Ok(Message::Binary(req_bytes))) = ws.next().await else {
+                                break;
+                            };
+                            let packet: horon_network_crypto::Packet =
+                                serde_json::from_slice(&req_bytes).unwrap();
+                            let (_, _, session) =
+                                horon_network_crypto::accept(&relay_copy, packet).unwrap();
+                            let reply = session.reply(br#"{"result":{"ok":true}}"#).unwrap();
+                            let _ = ws.send(Message::Binary(reply.into())).await;
+                        }
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    });
+
+    let shared_client = Arc::new(
+        Client::new_direct(
+            Endpoint {
+                url: format!("ws://{addr2}"),
+                relay: relay_pub2,
+            },
+            "alice".into(),
+            alice_id2,
+        )
+        .unwrap(),
+    );
+    let client_a = Arc::clone(&shared_client);
+    let task_a = tokio::spawn(async move {
+        client_a
+            .call(Action::Create {
+                room: "r15a".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+    });
+    // Wait until Task A holds `conn.lock()` and its request reached Conn 0.
+    conn0_got_req_rx.await.unwrap();
+    // Spawn Task B so it queues directly behind Task A on `conn.lock()`.
+    let client_b = Arc::clone(&shared_client);
+    let task_b = tokio::spawn(async move {
+        client_b
+            .call(Action::Create {
+                room: "r15b".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+    });
+    // Give Task B a brief scheduling turn to park on the FIFO mutex before Conn 0 replies.
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let _ = conn0_send_reply_tx.send(());
+
+    assert!(
+        task_a.await.unwrap().is_err(),
+        "Task A must fail on corrupt reply"
+    );
+    let res_b = task_b
+        .await
+        .unwrap()
+        .expect("concurrent Task B must not receive Task A's poisoned socket");
+    assert_eq!(res_b["ok"], true);
+    // Task C must reuse Task B's healthy Conn 1 (proving Task A did not wipe Task B's socket).
+    let res_c = shared_client
+        .call(Action::Create {
+            room: "r15c".into(),
+            e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .expect("Task C must succeed on Task B's reused healthy socket");
+    assert_eq!(res_c["ok"], true);
+    assert_eq!(
+        conn_seq2.load(Ordering::SeqCst),
+        2,
+        "Task A used conn 0, Task B+C must share conn 1 without late cache wipe"
+    );
+
+    drop(shared_client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server2).await;
 }

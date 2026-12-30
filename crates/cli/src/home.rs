@@ -101,8 +101,78 @@ pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
     opts.open(path)
 }
 
+#[cfg(unix)]
+enum ReadAttempt<T> {
+    Done(T),
+    Retry,
+}
+
+#[cfg(unix)]
+fn read_once_unix<T: DeserializeOwned>(path: &Path, allow_retry: bool) -> Result<ReadAttempt<T>> {
+    use std::os::unix::fs::MetadataExt;
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "local file must be a regular non-symlink file: {}",
+        path.display()
+    );
+    ensure!(
+        meta.len() <= MAX_LOCAL_JSON_BYTES as u64,
+        "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+        path.display()
+    );
+    let file =
+        open_regular_nofollow(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let fmeta = file.metadata()?;
+    ensure!(
+        fmeta.is_file(),
+        "local file must be a regular non-symlink file: {}",
+        path.display()
+    );
+    if fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+        if allow_retry
+            && let Ok(fresh) = fs::symlink_metadata(path)
+            && !fresh.file_type().is_symlink()
+            && fresh.is_file()
+        {
+            return Ok(ReadAttempt::Retry);
+        }
+        bail!(
+            "local file changed concurrently or resolved through symlink: {}",
+            path.display()
+        );
+    }
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
+    file.take(MAX_LOCAL_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    ensure!(
+        bytes.len() <= MAX_LOCAL_JSON_BYTES,
+        "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+        path.display()
+    );
+    Ok(ReadAttempt::Done(
+        serde_json::from_slice(&bytes).context("invalid local file")?,
+    ))
+}
+
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    for attempt in 0..3u8 {
+    #[cfg(unix)]
+    {
+        for attempt in 0..3u8 {
+            match read_once_unix(path, attempt < 2)? {
+                ReadAttempt::Done(value) => return Ok(value),
+                ReadAttempt::Retry => continue,
+            }
+        }
+        bail!(
+            "local file changed concurrently or resolved through symlink: {}",
+            path.display()
+        )
+    }
+    #[cfg(not(unix))]
+    {
         let meta = fs::symlink_metadata(path)
             .with_context(|| format!("cannot inspect {}", path.display()))?;
         ensure!(
@@ -117,31 +187,6 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         );
         let file = open_regular_nofollow(path)
             .with_context(|| format!("cannot open {}", path.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            let fmeta = file.metadata()?;
-            ensure!(
-                fmeta.is_file(),
-                "local file must be a regular non-symlink file: {}",
-                path.display()
-            );
-            if fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
-                if attempt < 2
-                    && let Ok(fresh) = fs::symlink_metadata(path)
-                    && !fresh.file_type().is_symlink()
-                    && fresh.is_file()
-                {
-                    continue;
-                }
-                bail!(
-                    "local file changed concurrently or resolved through symlink: {}",
-                    path.display()
-                );
-            }
-        }
-        #[cfg(not(unix))]
-        let _ = attempt;
         let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
         file.take(MAX_LOCAL_JSON_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
@@ -151,12 +196,8 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
             "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
             path.display()
         );
-        return serde_json::from_slice(&bytes).context("invalid local file");
+        serde_json::from_slice(&bytes).context("invalid local file")
     }
-    bail!(
-        "local file changed concurrently or resolved through symlink: {}",
-        path.display()
-    )
 }
 fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let meta =
