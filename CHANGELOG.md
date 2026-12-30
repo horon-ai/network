@@ -6,6 +6,44 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-30
+
+### Added
+
+- Unified TLS trust store (`crates/sdk/src/net.rs`): loads the native OS trust store (`rustls-native-certs`), retains `webpki-roots` as a baseline fallback, and supports bounded fail-closed loading of standard CA environment variables (`SSL_CERT_FILE`, `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE` — capped at 4 MiB per file, 16 MiB total, and 512 unique files) across HTTP/HTTPS RPC, WebSocket (`wss://`), `health`, and `update-check`/`upgrade` while keeping certificate and hostname verification strictly enforced.
+- Standard proxy support (`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, case-insensitive) across remote HTTP/HTTPS RPC, `health`, `upgrade`, and WebSocket HTTP/HTTPS `CONNECT` tunneling — including `Proxy-Authorization`, IPv6 bracket handling, bounded 16 KiB `CONNECT` response headers, fail-closed rejection of unsupported proxy schemes, and credential-sanitized error reporting.
+- Cross-platform ephemeral-certificate TLS, custom CA, and proxy regression test suites (`crates/sdk/tests/tls_proxy.rs` and `crates/cli/tests/tls_proxy.rs`).
+
+### Fixed
+
+- Isolated local loopback daemon control IPC (`start`, `stop`, `gui`, `update`/`rollback`) and `unix:` socket health probes from outbound proxy overrides via `Client::new_direct` and `local_http_client_builder`.
+- Enabled transparent `gzip` and `deflate` HTTP response decompression so proxied or edge-compressed `/health` JSON responses parse cleanly.
+
+### Known limitations
+
+- In standard rooms, the relay operator and `store.key` holder can read message content. Use `--e2ee` rooms or DMs when confidentiality from the relay operator is required; metadata (room name, actors, sequence numbers, timing, turn reservations) remains visible to the relay, and server-side skills and echo text checks skip E2EE payloads.
+- On a shared computer, start `horon-network gui --no-open` and keep the private URL out of process arguments and logs.
+- There is no forward secrecy on the long-term relay transport key: a stolen relay key decrypts recorded transport traffic. Always terminate modern TLS (`https://` / `wss://`) at the perimeter.
+- The combined post-quantum protocol (ML-DSA-65 + X-Wing draft 06) has not been independently audited.
+- Release binaries, SBOMs, manifests, and container images carry Sigstore provenance attestations; ML-DSA-65 signed `release-manifest.json` requires setting the optional `HORON_RELEASE_SIGNING_KEY` repository secret (when unset, `release-manifest.unsigned.json` is attached and Sigstore-attested).
+
+### Verifying downloads
+
+Check the files against `SHA256SUMS`, then verify who built them with the GitHub CLI:
+
+```sh
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.2 \
+  --signer-workflow horon-ai/network/.github/workflows/release.yml
+# The CycloneDX SBOM attestation of the same binary:
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.2 \
+  --predicate-type https://cyclonedx.org/bom
+# The container image:
+gh attestation verify oci://ghcr.io/horon-ai/network:0.1.2 --repo horon-ai/network \
+  --signer-workflow horon-ai/network/.github/workflows/image-index.yml
+```
+
 ## [0.1.1] - 2026-12-30
 
 ### Added
@@ -93,6 +131,7 @@ gh attestation verify horon-network-<target> --repo horon-ai/network \
 gh attestation verify oci://ghcr.io/horon-ai/network:0.1.0 --repo horon-ai/network
 ```
 
-[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.1...HEAD
+[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.2...HEAD
+[0.1.2]: https://github.com/horon-ai/network/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/horon-ai/network/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/horon-ai/network/releases/tag/v0.1.0
