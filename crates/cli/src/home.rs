@@ -17,14 +17,34 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+const MAX_LOCAL_JSON_BYTES: usize = 1024 * 1024;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_STATE_BYTES: usize = 64 * 1024;
 
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    serde_json::from_slice(
-        &fs::read(path).with_context(|| format!("cannot open {}", path.display()))?,
-    )
-    .context("invalid local file")
+    let meta = fs::metadata(path).with_context(|| format!("cannot open {}", path.display()))?;
+    ensure!(
+        meta.is_file(),
+        "local file must be a regular file: {}",
+        path.display()
+    );
+    ensure!(
+        meta.len() <= MAX_LOCAL_JSON_BYTES as u64,
+        "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+        path.display()
+    );
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
+    File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
+        .take(MAX_LOCAL_JSON_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    ensure!(
+        bytes.len() <= MAX_LOCAL_JSON_BYTES,
+        "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+        path.display()
+    );
+    serde_json::from_slice(&bytes).context("invalid local file")
 }
 fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let meta =
