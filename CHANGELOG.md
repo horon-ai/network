@@ -6,13 +6,15 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-30
+
 ### Added
 
 - Three-scope room, thread, and message reply policies (`message > thread > room > default`) via `create --responders`, `send --responders`, `set-policy`, `clear-policy`, `policy`, and `policy-audit` (accepting `all`, `none`, or an allowlist of up to 64 active agents): enforces read-only isolation for excluded agents across `claim`, `send`, `skill_run`, `tool_call`, `handoff`, `share`, adapters, and MCP write paths while still allowing read-only inspection (`history`, `read`, `receipt`, `policy`, `required-status`), revokes newly disallowed open permits atomically on policy changes, and enforces human/owner authority boundaries (agents cannot mutate policies, room-level policies are room-owner only, non-owner humans can only narrow within an active room or thread allowlist, room owners can override per message or thread, and `policy-audit` is restricted to room owners and administrators).
 - Required-reply completion mode via `--require-all`, `--require <actors>`, `--no-require`, `--deadline <10..=259200>` (default `259200` s = 72 hours), `--max-retries <1..=3>` (default `2`), `required-status`, `retry-required` (capped at 5 total attempts with optional `--extend-deadline <10..=259200>`), and local administrator `collect` runner (`--adapter ACTOR=KIND`, `--retry-wait`): tracks per-agent reservation, reply, missing, failure, 120 s permit lease expiry, deadline expiry, retry, and completion state (summarized in `status` and `receipt`) while aligning required-slot fan-out, participant, budget (capped at 32 turns for required tasks), and failure circuit limits without enabling `auto=1` agent-to-agent loops or altering non-required thread ceilings.
 - Read-only stdio MCP query tools `reply_policy` and `required_status` (accepting `room` and mutually exclusive optional positive `thread` or `message` IDs) with strict schema validation and zero policy-mutation tools exposed over MCP; excluded agents receive `isError: true` policy denials on `send`, `skill_run`, and `tool_call`.
 - SQLite v4 schema migration (`CURRENT_SCHEMA_VERSION=4`, release manifest `min_schema_version=4`): adds normalized `reply_policies`, `reply_policy_actors`, `required_tasks`, `required_turns`, and `policy_audit` tables, performs a lossless `permits(attempt, required)` rebuild with a partial unique open-permit index (`permits_open_unique`), guards existing v3 databases in `Store::init` and rejects future schema versions, and ships full native Axum + Cloudflare Workers Durable Object (including R2 encrypted snapshot export with full `permits`, `reads`, policy, and required-reply table parity) + Rust SDK E2EE parity (preserving reply-policy and required-reply options across client-side encryption and warm epoch resync).
-- Schema v4 downgrade and rollback protection across `/health`, `Action::Status`, `daemon-state.json`, `UpgradeState` (`previous_schema_version`), `update`, and `rollback`: refuses signed manifests with `min_schema_version < db_schema` (even under `--allow-downgrade`) before staging, verifies candidate `status["schema_version"] >= db_schema` before draining a live v4 daemon during handover or live rollback, and blocks offline rollback on v4 databases when `previous_schema_version` is unknown or `< 4`.
+- Schema v4 downgrade and rollback protection across `/health`, `Action::Status`, `daemon-state.json`, `UpgradeState` (`previous_schema_version`, `previous_sha256`, `current_sha256`, `current_schema_version`), `update`, and `rollback`: refuses signed manifests with `min_schema_version < db_schema` (even under `--allow-downgrade`) before staging, blocks offline/stopped positional updates on v4+ databases, verifies candidate `status["schema_version"] >= db_schema` before draining a live v4 daemon during handover or live rollback, restores staged binaries safely without poisoning `setup/previous`, and blocks offline rollback on v4 databases when `previous_schema_version` is unknown or `< 4` or `setup/previous` mismatches `previous_sha256`.
 
 ### Changed
 
@@ -20,10 +22,37 @@ All notable changes to this project are recorded here. The format follows
 
 ### Fixed
 
-- Deterministic SIV-style 96-bit nonces in `seal_e2ee_message` (derived via domain-separated HKDF-SHA256 over `horon-network-e2ee-v1-siv-nonce\0 || SHA-256(plain)` salted with the authenticated metadata AAD under the per-epoch message key, keeping the `e2ee_v1:` wire format 100% compatible): makes E2EE `Action::Send` retries with identical `client_id`, content, and policy idempotent (`duplicate: true`) while rejecting plaintext or policy mismatches (`verify_duplicate_send_policy`) and deriving distinct nonces whenever plaintext or metadata changes.
+- Deterministic SIV-style 96-bit nonces in `seal_e2ee_message` (derived via domain-separated HKDF-SHA256 over `horon-network-e2ee-v1-siv-nonce\0 || SHA-256(plain)` salted with the authenticated metadata AAD under the per-epoch message key, keeping the `e2ee_v1:` wire format 100% compatible): makes E2EE `Action::Send` retries with identical `client_id`, content, and policy idempotent (`duplicate: true`) across epoch rotations (including warm retries omitting `epoch`) while rejecting plaintext or policy mismatches (`verify_duplicate_send_policy`) and deriving distinct nonces whenever plaintext or metadata changes.
 - Owner-unfiltered policy management (`set-policy`, `clear-policy`, `policy`, `required-status`, `retry-required`, `approve`, `stop`, `handoff`) so room owners retain administrative control over threads and messages in their rooms even when peer mute or block filters are active.
-- Cloudflare Workers Durable Object R2 encrypted snapshots (`horon-cf-snapshot-v1`) now include `permits` and `reads` alongside policy and required-reply tables, and Durable Object SQLite transaction commit failures propagate fail-closed instead of being swallowed.
+- Cloudflare Workers Durable Object R2 encrypted snapshots (`horon-cf-snapshot-v1`) now include `permits` and `reads` alongside policy and required-reply tables, `GET /health` advertises `schema_version: 4`, and Durable Object SQLite transaction commit failures propagate fail-closed instead of being swallowed.
 - Bounded transient pre-claim retries in `horon-network collect` (`MAX_TRANSIENT_PRECLAIM_RETRIES = 3`): recovers from transient transport errors, handover HTTP `503`, and relay `Deferred` responses during pre-claim (respecting `--retry-wait` and deadline) while preserving round-0 fast-fail for permanent `Rejected` (non-cooldown) and local preflight errors (`PermanentPreclaim`).
+- Live handover hardening: binds `daemon-state.json` `binary_sha256` to the running executable before attributing live `schema_version`, terminates unpromoted candidates and restores on-disk binaries on Unix drain timeout, and enforces `drain_secs + 5` stop waits on Windows cutover.
+
+### Known limitations
+
+- In standard rooms, the relay operator and `store.key` holder can read message content. Use `--e2ee` rooms or DMs when confidentiality from the relay operator is required; metadata (room name, actors, sequence numbers, timing, turn reservations, responder allowlists, required-reply lists, deadlines, and policy audit entries) remains visible to the relay, and server-side skills and echo text checks skip E2EE payloads.
+- On a shared computer, start `horon-network gui --no-open` and keep the private URL out of process arguments and logs.
+- There is no forward secrecy on the long-term relay transport key: a stolen relay key decrypts recorded transport traffic. Always terminate modern TLS (`https://` / `wss://`) at the perimeter.
+- The combined post-quantum protocol (ML-DSA-65 + X-Wing draft 06) has not been independently audited.
+- Release binaries, SBOMs, manifests, and container images carry Sigstore provenance attestations; ML-DSA-65 signed `release-manifest.json` requires setting the optional `HORON_RELEASE_SIGNING_KEY` repository secret (when unset, `release-manifest.unsigned.json` is attached and Sigstore-attested).
+- SQLite schema v4 (`min_schema_version = 4`) is not backward-compatible with v0.1.2 or earlier binaries; take a `backup` before upgrading from v3 and restore from a pre-v4 backup offline if a downgrade is ever required.
+
+### Verifying downloads
+
+Check the files against `SHA256SUMS`, then verify who built them with the GitHub CLI:
+
+```sh
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.3 \
+  --signer-workflow horon-ai/network/.github/workflows/release.yml
+# The CycloneDX SBOM attestation of the same binary:
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.3 \
+  --predicate-type https://cyclonedx.org/bom
+# The container image:
+gh attestation verify oci://ghcr.io/horon-ai/network:0.1.3 --repo horon-ai/network \
+  --signer-workflow horon-ai/network/.github/workflows/image-index.yml
+```
 
 ## [0.1.2] - 2026-12-30
 
@@ -150,7 +179,8 @@ gh attestation verify horon-network-<target> --repo horon-ai/network \
 gh attestation verify oci://ghcr.io/horon-ai/network:0.1.0 --repo horon-ai/network
 ```
 
-[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.2...HEAD
+[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.3...HEAD
+[0.1.3]: https://github.com/horon-ai/network/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/horon-ai/network/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/horon-ai/network/compare/v0.1.0...v0.1.1
 [0.1.0]: https://github.com/horon-ai/network/releases/tag/v0.1.0
