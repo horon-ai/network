@@ -2127,7 +2127,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 &[SqlVal::from(self.at), SqlVal::from(target_seq)],
             )?;
         }
-        if !thread_auto {
+        if !thread_auto && !all_answered {
             let spent = self
                 .db
                 .exec(
@@ -2526,9 +2526,32 @@ impl<D: SqlDb> ContextOp<'_, D> {
             Vec::new()
         };
 
+        let orig_deadline_secs: Option<i64> = if stored_task.is_some() {
+            self.db
+                .exec(
+                    "SELECT detail FROM policy_audit \
+                     WHERE room=?1 AND scope='message' AND target_seq=?2 AND change='require' \
+                     ORDER BY seq ASC LIMIT 1",
+                    &[SqlVal::from(room), SqlVal::from(seq)],
+                )?
+                .optional()
+                .map(|r| r.col(0)?.as_str().map(str::to_owned))
+                .transpose()?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.get("deadline_secs").and_then(Value::as_i64))
+        } else {
+            None
+        };
+
         let deadline_matches = |d: i64, created_at: i64, deadline: i64| -> bool {
-            d == deadline - created_at
-                || (thread_auto && (created_at + d).min(thread_expires) == deadline)
+            if let Some(orig) = orig_deadline_secs {
+                orig == d
+            } else {
+                d == deadline - created_at
+                    || (thread_auto
+                        && (created_at + d).min(thread_expires) == deadline.min(thread_expires)
+                        && created_at + d >= deadline)
+            }
         };
 
         if opts.require_all {
@@ -2964,7 +2987,12 @@ impl<D: SqlDb> ContextOp<'_, D> {
         let p = self
             .db
             .exec(
-                "SELECT count(*),count(*) FILTER(WHERE actor=?1),count(DISTINCT actor),count(*) FILTER(WHERE parent=?2),max(stamp) FILTER(WHERE actor=?1) FROM permits WHERE root=?3",
+                "SELECT count(*), \
+                        count(*) FILTER(WHERE actor=?1 AND required=0), \
+                        count(DISTINCT actor) FILTER(WHERE required=0), \
+                        count(*) FILTER(WHERE parent=?2 AND required=0), \
+                        max(stamp) FILTER(WHERE actor=?1) \
+                 FROM permits WHERE root=?3",
                 &[
                     SqlVal::from(self.actor),
                     SqlVal::from(parent),
@@ -9252,5 +9280,286 @@ mod tests {
         );
         assert_eq!(tp6["result"]["thread_policy"]["mode"], "all");
         assert_eq!(tp6["result"]["thread_policy"]["require_mode"], "none");
+    }
+
+    #[test]
+    fn round3_bug_r3_1_r3_3_r3_4_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let bots: Vec<Identity> = (0..5).map(|_| Identity::generate()).collect();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+        let mut ts = 1_760_100_000i64;
+
+        for (i, bot) in bots.iter().enumerate() {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":format!("bot{i}"),"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                ts,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            ts,
+        );
+        for (i, bot) in bots.iter().enumerate() {
+            let id = format!("bot{i}");
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"r","peer":id}),
+                ts,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                &id,
+                json!({"op":"join","room":"r"}),
+                ts,
+            );
+        }
+
+        // BUG-R3-1: 4 required claims + 1 optional claim on same message succeeds without tripping;
+        // 5 non-required claims on a plain message still trip at 5th (fanout >= 4).
+        let (r31_req, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"worker four required","id":"r3-1-req","require":["bot0","bot1","bot2","bot3"]}),
+            ts + 1,
+        );
+        let req_seq = r31_req["result"]["seq"].as_i64().unwrap();
+        let mut req_permits = Vec::new();
+        for (i, bot) in bots.iter().enumerate().take(4) {
+            let who = format!("bot{i}");
+            let (p, _) = sealed_json(
+                &store,
+                &relay,
+                bot,
+                &who,
+                json!({"op":"claim","room":"r","parent":req_seq,"kind":"reply"}),
+                ts + 2,
+            );
+            assert!(
+                p["result"]["permit"].is_string(),
+                "bot{i} claim failed: {p}"
+            );
+            req_permits.push((i, p["result"]["permit"].as_str().unwrap().to_owned()));
+        }
+        let (opt_p, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[4],
+            "bot4",
+            json!({"op":"claim","room":"r","parent":req_seq,"kind":"reply"}),
+            ts + 2,
+        );
+        assert!(
+            opt_p["result"]["permit"].is_string(),
+            "optional bot4 claim tripped required thread: {opt_p}"
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bots[4],
+            "bot4",
+            json!({"op":"send","room":"r","parent":req_seq,"permit":opt_p["result"]["permit"],"text":"worker optional observer feedback","id":"r3-1-opt"}),
+            ts + 2,
+        );
+        let req_texts = [
+            "worker alpha review passed",
+            "worker bravo audit complete",
+            "worker charlie latency clean",
+            "worker delta backup intact",
+        ];
+        for ((i, permit), text) in req_permits.into_iter().zip(req_texts) {
+            let who = format!("bot{i}");
+            let (ans, _) = sealed_json(
+                &store,
+                &relay,
+                &bots[i],
+                &who,
+                json!({"op":"send","room":"r","parent":req_seq,"permit":permit,"text":text,"id":format!("r3-1-ans-{i}")}),
+                ts + 3,
+            );
+            assert!(ans["result"]["seq"].is_i64(), "bot{i} send failed: {ans}");
+        }
+        let (r31_st, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":req_seq}),
+            ts + 4,
+        );
+        assert_eq!(r31_st["result"]["status"], "completed");
+        assert_eq!(r31_st["result"]["complete"], true);
+
+        let (r31_plain, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"worker plain fanout","id":"r3-1-plain"}),
+            ts + 5,
+        );
+        let plain_seq = r31_plain["result"]["seq"].as_i64().unwrap();
+        for (i, bot) in bots.iter().enumerate().take(4) {
+            let who = format!("bot{i}");
+            let (p, _) = sealed_json(
+                &store,
+                &relay,
+                bot,
+                &who,
+                json!({"op":"claim","room":"r","parent":plain_seq,"kind":"reply"}),
+                ts + 6,
+            );
+            assert!(p["result"]["permit"].is_string());
+        }
+        let (fifth, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[4],
+            "bot4",
+            json!({"op":"claim","room":"r","parent":plain_seq,"kind":"reply"}),
+            ts + 6,
+        );
+        assert_eq!(fifth["error"]["error"], "sender or fan-out limit");
+
+        // BUG-R3-3: Retroactive --require when all_answered == true does not resurrect expired auto=0 thread.
+        ts += 20;
+        let (r33_root, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"expiring root","id":"r3-3-root"}),
+            ts,
+        );
+        let r33_seq = r33_root["result"]["seq"].as_i64().unwrap();
+        let (r33_p0, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"r","parent":r33_seq,"kind":"reply"}),
+            ts + 5,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"send","room":"r","parent":r33_seq,"permit":r33_p0["result"]["permit"],"text":"answered before expiry","id":"r3-3-ans"}),
+            ts + 5,
+        );
+        let (r33_sp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","message":r33_seq,"require":["bot0"],"deadline":3600}),
+            ts + 400,
+        );
+        assert!(r33_sp["result"]["required_task"].is_object(), "{r33_sp}");
+        let (r33_rs, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":r33_seq}),
+            ts + 400,
+        );
+        assert_eq!(r33_rs["result"]["status"], "completed");
+        assert_eq!(r33_rs["result"]["completed_at"], ts + 400);
+        let (r33_st, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"status","room":"r"}),
+            ts + 400,
+        );
+        let r33_row = r33_st["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["root"] == r33_seq)
+            .unwrap();
+        assert_eq!(r33_row["expires"], ts + 300);
+        let (r33_claim, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"claim","room":"r","parent":r33_seq,"kind":"reply"}),
+            ts + 401,
+        );
+        assert_eq!(r33_claim["error"]["error"], "expired");
+
+        // BUG-R3-4: Identical duplicate retry of clamped auto=1 required Send succeeds after Approve tightens TTL,
+        // while retrying with a different deadline (600 or 200) is rejected.
+        ts += 500;
+        let (r34_root, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"tighten ttl root","id":"r3-4-root"}),
+            ts,
+        );
+        let r34_seq = r34_root["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"approve","room":"r","root":r34_seq,"turns":8,"depth":4,"ttl":300,"tokens":32768,"micros":80000}),
+            ts,
+        );
+        let m2_req = json!({"op":"send","room":"r","parent":r34_seq,"text":"clamped worker task","id":"r3-4-m2","require":["bot0"],"deadline":500});
+        let (m2_first, _) = sealed_json(&store, &relay, &admin, "admin", m2_req.clone(), ts + 10);
+        assert_eq!(m2_first["result"]["required"]["deadline"], ts + 300);
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"approve","room":"r","root":r34_seq,"turns":8,"depth":4,"ttl":100,"tokens":32768,"micros":80000}),
+            ts + 20,
+        );
+        let (m2_dup, _) = sealed_json(&store, &relay, &admin, "admin", m2_req, ts + 25);
+        assert_eq!(m2_dup["result"]["duplicate"], true, "{m2_dup}");
+        assert_eq!(m2_dup["result"]["seq"], m2_first["result"]["seq"]);
+        assert_eq!(m2_dup["result"]["required"]["deadline"], ts + 120);
+        for bad_deadline in [600, 200] {
+            let (m2_bad, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"send","room":"r","parent":r34_seq,"text":"clamped worker task","id":"r3-4-m2","require":["bot0"],"deadline":bad_deadline}),
+                ts + 26,
+            );
+            assert!(
+                m2_bad["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("message ID reused with different content"),
+                "deadline={bad_deadline} got: {m2_bad}"
+            );
+        }
     }
 }

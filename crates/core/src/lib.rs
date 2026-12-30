@@ -145,6 +145,22 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
         "database schema version {version} is newer than supported version {SCHEMA_VERSION}; upgrade horon-network"
     );
     if version == SCHEMA_VERSION {
+        let has_required: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permits') WHERE name='required')",
+            [],
+            |r| r.get(0),
+        )?;
+        if has_required {
+            return Ok(());
+        }
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        add_column_if_missing(
+            &tx,
+            "permits",
+            "required",
+            "INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
+        )?;
+        tx.commit()?;
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;

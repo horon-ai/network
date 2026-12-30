@@ -4607,3 +4607,324 @@ fn required_task_prevalidates_thread_hop_depth() {
         .contains("hop limit exceeded for required replies")
     );
 }
+
+#[test]
+fn non_required_claim_ignores_required_permits_for_fanout_and_keeps_legacy_limit() {
+    // 5-agent room (responders=all): 4 required claims + 1 optional claim on the same message
+    // must not trip the thread or disrupt the 4 required turns.
+    let (_dir, mut db) = room(5);
+    let req_msg = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"Need four required reviews","id":"r3-1-req","require":["bot0","bot1","bot2","bot3"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let mut req_permits = Vec::new();
+    for i in 0..4 {
+        let who = format!("bot{i}");
+        let p = call(&mut db, &who, 102, claim(req_msg)).unwrap();
+        assert_eq!(p["attempt"], 1);
+        req_permits.push((who, p));
+    }
+    let opt_permit = call(&mut db, "bot4", 102, claim(req_msg)).unwrap();
+    assert!(opt_permit["permit"].is_string());
+    call(
+        &mut db,
+        "bot4",
+        102,
+        json!({"op":"send","room":"r","parent":req_msg,"permit":opt_permit["permit"],"text":"optional observer perspective noted","id":"r3-1-opt"}),
+    )
+    .unwrap();
+    let req_texts = [
+        "alpha security checklist verified",
+        "bravo performance budget confirmed",
+        "charlie schema migration validated",
+        "delta rollback runbook approved",
+    ];
+    for ((who, p), text) in req_permits.into_iter().zip(req_texts) {
+        call(
+            &mut db,
+            &who,
+            103,
+            json!({"op":"send","room":"r","parent":req_msg,"permit":p["permit"],"text":text,"id":format!("r3-1-{who}")}),
+        )
+        .unwrap();
+    }
+    let req_st = call(
+        &mut db,
+        "admin",
+        104,
+        json!({"op":"required_status","room":"r","message":req_msg}),
+    )
+    .unwrap();
+    assert_eq!(req_st["status"], "completed");
+    assert_eq!(req_st["complete"], true);
+    assert_eq!(req_st["answered"], json!(["bot0", "bot1", "bot2", "bot3"]));
+
+    // 5 non-required claims on a plain message still trip on the 5th (fanout >= 4).
+    for i in 0..4 {
+        let who = format!("bot{i}");
+        call(&mut db, &who, 105, claim(1)).unwrap();
+    }
+    assert!(
+        call(&mut db, "bot4", 105, claim(1))
+            .unwrap_err()
+            .to_string()
+            .contains("sender or fan-out limit")
+    );
+
+    // Required permits also do not count toward non-required participants (>=6) or own (>=3) limits.
+    let (_dir7, mut db7) = room(7);
+    let r6_msg = call(
+        &mut db7,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"Six required plus optional","id":"r3-1-p6","require":["bot0","bot1","bot2","bot3","bot4","bot5"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    for i in 0..6 {
+        let who = format!("bot{i}");
+        let p = call(&mut db7, &who, 102, claim(r6_msg)).unwrap();
+        call(
+            &mut db7,
+            &who,
+            102,
+            json!({"op":"finish","permit":p["permit"],"failed":false}),
+        )
+        .unwrap();
+    }
+    let p_opt7 = call(&mut db7, "bot6", 103, claim(r6_msg)).unwrap();
+    assert!(p_opt7["permit"].is_string());
+
+    // An actor with 3 required permits in a thread can still claim a non-required message (own isolated).
+    let own_root = call(
+        &mut db7,
+        "admin",
+        200,
+        json!({"op":"send","room":"r","text":"own root","id":"r3-1-o1","require":["bot0"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p_o1 = call(&mut db7, "bot0", 201, claim(own_root)).unwrap();
+    call(
+        &mut db7,
+        "bot0",
+        201,
+        json!({"op":"send","room":"r","parent":own_root,"permit":p_o1["permit"],"text":"first required response amber","id":"r3-1-oa1"}),
+    )
+    .unwrap();
+    let own_m2 = call(
+        &mut db7,
+        "admin",
+        204,
+        json!({"op":"send","room":"r","parent":own_root,"text":"own follow 2","id":"r3-1-o2","require":["bot0"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p_o2 = call(&mut db7, "bot0", 205, claim(own_m2)).unwrap();
+    call(
+        &mut db7,
+        "bot0",
+        205,
+        json!({"op":"send","room":"r","parent":own_m2,"permit":p_o2["permit"],"text":"second required response cobalt","id":"r3-1-oa2"}),
+    )
+    .unwrap();
+    let own_m3 = call(
+        &mut db7,
+        "admin",
+        208,
+        json!({"op":"send","room":"r","parent":own_root,"text":"own follow 3","id":"r3-1-o3","require":["bot0"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p_o3 = call(&mut db7, "bot0", 209, claim(own_m3)).unwrap();
+    call(
+        &mut db7,
+        "bot0",
+        209,
+        json!({"op":"send","room":"r","parent":own_m3,"permit":p_o3["permit"],"text":"third required response emerald","id":"r3-1-oa3"}),
+    )
+    .unwrap();
+    let plain_fu = call(
+        &mut db7,
+        "admin",
+        212,
+        json!({"op":"send","room":"r","parent":own_root,"text":"plain follow up","id":"r3-1-o4"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p_nonreq = call(&mut db7, "bot0", 213, claim(plain_fu)).unwrap();
+    assert!(p_nonreq["permit"].is_string());
+}
+
+#[test]
+fn pre_round2_v4_database_adds_missing_permits_required_column_on_open() {
+    let make_pre_round2_v4 = |path: &std::path::Path| {
+        {
+            let mut db = Store::init(path, [17; 32], &key("admin")).unwrap();
+            call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+            call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"register","id":"bot0","fingerprint":key("bot0"),"capability":"chat"}),
+            )
+            .unwrap();
+            call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"invite","room":"r","peer":"bot0"}),
+            )
+            .unwrap();
+            call(&mut db, "bot0", 100, json!({"op":"join","room":"r"})).unwrap();
+            call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"send","room":"r","text":"hello pre-r2 v4","id":"m1"}),
+            )
+            .unwrap();
+        }
+        let raw = rusqlite::Connection::open(path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = OFF;
+             DROP TABLE permits;
+             CREATE TABLE permits(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt));
+             CREATE INDEX spending ON permits(root,actor,stamp);
+             CREATE INDEX open_permits ON permits(actor,status) WHERE status = 'open';
+             CREATE UNIQUE INDEX permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';
+             PRAGMA user_version = 4;",
+        )
+        .unwrap();
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let load_path = dir.path().join("pre-r2-load.db");
+    let init_path = dir.path().join("pre-r2-init.db");
+    make_pre_round2_v4(&load_path);
+    make_pre_round2_v4(&init_path);
+
+    let mut loaded = Store::load(&load_path, [17; 32]).unwrap();
+    let p_load = call(&mut loaded, "bot0", 101, claim(1)).unwrap();
+    call(
+        &mut loaded,
+        "bot0",
+        101,
+        json!({"op":"finish","permit":p_load["permit"],"failed":false}),
+    )
+    .unwrap();
+
+    let mut inited = Store::init(&init_path, [17; 32], &key("admin")).unwrap();
+    let p_init = call(&mut inited, "bot0", 101, claim(1)).unwrap();
+    call(
+        &mut inited,
+        "bot0",
+        101,
+        json!({"op":"finish","permit":p_init["permit"],"failed":true}),
+    )
+    .unwrap();
+}
+
+#[test]
+fn retroactive_require_all_answered_does_not_resurrect_expired_thread() {
+    let (_dir, mut db) = room(2);
+    // Msg 1 created at t=100 has default expires=400.
+    let p0 = call(&mut db, "bot0", 105, claim(1)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        105,
+        json!({"op":"send","room":"r","parent":1,"permit":p0["permit"],"text":"early answer completed","id":"r3-3-ans"}),
+    )
+    .unwrap();
+
+    // At t=500 (past expires=400), retroactively require bot0 (already answered).
+    call(
+        &mut db,
+        "admin",
+        500,
+        json!({"op":"set_policy","room":"r","message":1,"require":["bot0"],"deadline":3600}),
+    )
+    .unwrap();
+    let req_st = call(
+        &mut db,
+        "admin",
+        500,
+        json!({"op":"required_status","room":"r","message":1}),
+    )
+    .unwrap();
+    assert_eq!(req_st["status"], "completed");
+    assert_eq!(req_st["complete"], true);
+    assert_eq!(req_st["completed_at"], 500);
+
+    let room_st = call(&mut db, "admin", 500, json!({"op":"status","room":"r"})).unwrap();
+    assert_eq!(room_st[0]["expires"], 400);
+    assert_eq!(room_st[0]["remaining"], 7);
+    assert_eq!(room_st[0]["alert"], "expired");
+
+    // Unrelated agent claim at t=501 must still trip "expired".
+    assert!(
+        call(&mut db, "bot1", 501, claim(1))
+            .unwrap_err()
+            .to_string()
+            .contains("expired")
+    );
+}
+
+#[test]
+fn duplicate_send_accepts_identical_clamped_retry_after_approve_tightens_ttl() {
+    let (_dir, mut db) = room(1);
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"approve","room":"r","root":1,"turns":8,"depth":4,"ttl":300,"tokens":32768,"micros":80000}),
+    )
+    .unwrap();
+
+    let send_500 = json!({"op":"send","room":"r","parent":1,"text":"clamped required task","id":"m2","require":["bot0"],"deadline":500});
+    let first = call(&mut db, "admin", 110, send_500.clone()).unwrap();
+    assert_eq!(first["required"]["deadline"], 400);
+
+    // Owner tightens Approve TTL so thread expires at 120 + 100 = 220.
+    call(
+        &mut db,
+        "admin",
+        120,
+        json!({"op":"approve","room":"r","root":1,"turns":8,"depth":4,"ttl":100,"tokens":32768,"micros":80000}),
+    )
+    .unwrap();
+
+    // Identical retry with deadline=500 succeeds as duplicate with updated clamped effective deadline.
+    let dup = call(&mut db, "admin", 125, send_500).unwrap();
+    assert_eq!(dup["duplicate"], true);
+    assert_eq!(dup["seq"], first["seq"]);
+    assert_eq!(dup["required"]["deadline"], 220);
+    assert_eq!(dup["required"]["actors"], json!(["bot0"]));
+
+    // Retrying with a different deadline (600 or 200) must be rejected.
+    for bad_deadline in [600, 200] {
+        let err = call(
+            &mut db,
+            "admin",
+            126,
+            json!({"op":"send","room":"r","parent":1,"text":"clamped required task","id":"m2","require":["bot0"],"deadline":bad_deadline}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("message ID reused with different content"),
+            "deadline={bad_deadline} got unexpected error: {err}"
+        );
+    }
+}

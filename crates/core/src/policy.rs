@@ -1074,7 +1074,7 @@ impl ContextTx<'_> {
                 .prepare_cached("UPDATE required_tasks SET completed_at=?1 WHERE target_seq=?2")?
                 .execute(params![self.at, target_seq])?;
         }
-        if !thread_auto {
+        if !thread_auto && !all_answered {
             let spent: i64 = self
                 .db
                 .prepare_cached("SELECT count(*) FROM permits WHERE root=?1")?
@@ -1444,9 +1444,30 @@ impl ContextTx<'_> {
             Vec::new()
         };
 
+        let orig_deadline_secs: Option<i64> = if stored_task.is_some() {
+            self.db
+                .prepare_cached(
+                    "SELECT detail FROM policy_audit \
+                     WHERE room=?1 AND scope='message' AND target_seq=?2 AND change='require' \
+                     ORDER BY seq ASC LIMIT 1",
+                )?
+                .query_row(params![room, seq], |r| r.get::<_, String>(0))
+                .optional()?
+                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                .and_then(|v| v.get("deadline_secs").and_then(Value::as_i64))
+        } else {
+            None
+        };
+
         let deadline_matches = |d: i64, created_at: i64, deadline: i64| -> bool {
-            d == deadline - created_at
-                || (thread_auto && (created_at + d).min(thread_expires) == deadline)
+            if let Some(orig) = orig_deadline_secs {
+                orig == d
+            } else {
+                d == deadline - created_at
+                    || (thread_auto
+                        && (created_at + d).min(thread_expires) == deadline.min(thread_expires)
+                        && created_at + d >= deadline)
+            }
         };
 
         if opts.require_all {
@@ -1823,7 +1844,12 @@ impl ContextTx<'_> {
 
         let (total, own, participants, fanout, last): (i64, i64, i64, i64, Option<i64>) = db
             .prepare_cached(
-                "SELECT count(*),count(*) FILTER(WHERE actor=?1),count(DISTINCT actor),count(*) FILTER(WHERE parent=?2),max(stamp) FILTER(WHERE actor=?1) FROM permits WHERE root=?3",
+                "SELECT count(*), \
+                        count(*) FILTER(WHERE actor=?1 AND required=0), \
+                        count(DISTINCT actor) FILTER(WHERE required=0), \
+                        count(*) FILTER(WHERE parent=?2 AND required=0), \
+                        max(stamp) FILTER(WHERE actor=?1) \
+                 FROM permits WHERE root=?3",
             )?
             .query_row(params![me, parent, root], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
