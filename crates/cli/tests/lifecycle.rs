@@ -109,21 +109,34 @@ fn shell_signs_with_the_requested_actor() {
     use std::{io::Write, process::Stdio};
     let n = Node::new();
     n.setup();
+    let health = n.ok(&["health"]);
+    assert_eq!(health["ok"], true);
+    assert_eq!(health["draining"], false);
+    n.deny(&["health", "--url", "https://user:pass@127.0.0.1:8787"]);
+    n.deny(&["health", "--url", "http://127.0.0.1:8787/\\bad"]);
+
     let mut child = n
         .cmd()
         .arg("shell")
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .unwrap();
+    let oversized = format!("{}\n--as omp status\nexit\n", "a".repeat(70 * 1024));
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(b"--as omp status\nexit\n")
+        .write_all(oversized.as_bytes())
         .unwrap();
-    let status = decode(child.wait_with_output().unwrap());
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("command line exceeds"),
+        "expected oversized shell line rejection in stderr: {stderr}"
+    );
+    let status = decode(output);
     assert_eq!(status["actor"], "omp");
     assert_eq!(status["human"], false);
 }

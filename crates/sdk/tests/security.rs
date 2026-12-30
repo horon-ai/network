@@ -75,6 +75,29 @@ async fn relay_rejects_browser_origin_and_fetch_metadata_and_sets_security_heade
         );
     }
 
+    // Oversized RPC bodies above MAX_PACKET are rejected with 413 Payload Too Large.
+    let oversized = http
+        .post(format!("http://{addr}/v1/rpc"))
+        .body(vec![b'x'; horon_network_sdk::MAX_PACKET + 1])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(oversized.status(), 413);
+
+    // WebSocket upgrades carrying a browser Origin header are rejected with 403.
+    {
+        use tokio_tungstenite::tungstenite::{
+            Error as WsError, client::IntoClientRequest, http::HeaderValue,
+        };
+        let mut req = format!("ws://{addr}/v1/ws").into_client_request().unwrap();
+        req.headers_mut()
+            .insert("Origin", HeaderValue::from_static("https://evil.example"));
+        match tokio_tungstenite::connect_async(req).await {
+            Err(WsError::Http(resp)) => assert_eq!(resp.status().as_u16(), 403),
+            other => panic!("expected HTTP 403 on browser WebSocket Origin, got: {other:?}"),
+        }
+    }
+
     let client = Client::new(
         Endpoint {
             url: format!("http://{addr}"),
@@ -84,6 +107,33 @@ async fn relay_rejects_browser_origin_and_fetch_metadata_and_sets_security_heade
         admin_id,
     )
     .unwrap();
+    client
+        .call(Action::Create {
+            room: "bounds".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+    assert!(
+        client
+            .call(Action::History {
+                room: "bounds".into(),
+                after: -1,
+                thread: None,
+            })
+            .await
+            .is_err()
+    );
+    assert!(
+        client
+            .call(Action::History {
+                room: "bounds".into(),
+                after: 0,
+                thread: Some(0),
+            })
+            .await
+            .is_err()
+    );
     client.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }
