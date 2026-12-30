@@ -4,6 +4,10 @@ set -euo pipefail
 META_URL="http://metadata.google.internal/computeMetadata/v1/instance/attributes"
 DOMAIN="$(curl -fsS -H "Metadata-Flavor: Google" "${META_URL}/horon-domain")"
 IMAGE="$(curl -fsS -H "Metadata-Flavor: Google" "${META_URL}/horon-image")"
+if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$ ]]; then
+  echo "[horon-network] Invalid horon-domain metadata value." >&2
+  exit 1
+fi
 DATA_DEV="/dev/disk/by-id/google-horon-data"
 DATA_DIR="/var/lib/horon"
 
@@ -100,6 +104,7 @@ docker run -d --name caddy --restart unless-stopped \
 cat > /usr/local/bin/horon-backup.sh <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
+umask 077
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 trap 'docker exec horon-relay rm -f "/tmp/snapshot-${STAMP}.hn" >/dev/null 2>&1 || true' EXIT
 docker exec horon-relay horon-network --home /data backup "/tmp/snapshot-${STAMP}.hn" >/dev/null

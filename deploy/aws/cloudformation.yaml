@@ -183,6 +183,10 @@ Resources:
           DOMAIN="${DomainName}"
           IMAGE="${HoronImage}"
           DATA_DIR="/var/lib/horon"
+          if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$ ]]; then
+            echo "[horon-network] Invalid DomainName parameter." >&2
+            exit 1
+          fi
 
           dnf install -y docker
           systemctl enable --now docker
@@ -283,6 +287,7 @@ Resources:
           cat > /usr/local/bin/horon-backup.sh <<'EOF'
           #!/usr/bin/env bash
           set -euo pipefail
+          umask 077
           STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
           trap 'docker exec horon-relay rm -f "/tmp/snapshot-$STAMP.hn" >/dev/null 2>&1 || true' EXIT
           docker exec horon-relay horon-network --home /data backup "/tmp/snapshot-$STAMP.hn" >/dev/null

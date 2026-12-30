@@ -24,6 +24,16 @@ if [ "$#" -gt 0 ] && [ "$1" != "serve-auto" ]; then
 fi
 
 LISTEN_PORT="${PORT:-8787}"
+case "$LISTEN_PORT" in
+    ''|*[!0-9]*)
+        echo "[horon-network] Error: PORT must be a decimal integer in 1..65535." >&2
+        exit 1
+        ;;
+esac
+if [ "$LISTEN_PORT" -lt 1 ] || [ "$LISTEN_PORT" -gt 65535 ]; then
+    echo "[horon-network] Error: PORT must be between 1 and 65535." >&2
+    exit 1
+fi
 BIND_ADDR="${HORON_NETWORK_BIND:-0.0.0.0:${LISTEN_PORT}}"
 
 if [ ! -d "$HOME_DIR" ]; then
