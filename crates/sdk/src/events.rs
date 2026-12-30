@@ -94,6 +94,7 @@ pub struct EventStream {
     push_key: Zeroizing<[u8; 32]>,
     last_activity: Instant,
     next_heartbeat: Option<Instant>,
+    overdue_grace_until: Option<Instant>,
     awaiting_pong: bool,
     control_window: Instant,
     control_count: u8,
@@ -284,6 +285,7 @@ impl EventStream {
                 push_key,
                 last_activity: Instant::now(),
                 next_heartbeat: None,
+                overdue_grace_until: None,
                 awaiting_pong: false,
                 control_window: Instant::now(),
                 control_count: 0,
@@ -312,8 +314,13 @@ impl EventStream {
         }
 
         // If a ping is already overdue (e.g., busy stream returned many push events before the
-        // interval elapsed, or caller spent time syncing), send one immediately before waiting.
+        // interval elapsed, or caller spent time syncing), update heartbeat state BEFORE awaiting
+        // `ws.send` (cancel-safe under `tokio::select!`) and grant one bounded 5s grace window.
         if now_inst >= ping_due {
+            self.awaiting_pong = true;
+            ping_due = now_inst + interval;
+            self.next_heartbeat = Some(ping_due);
+            self.overdue_grace_until = Some(now_inst + Duration::from_secs(5));
             timeout(
                 Duration::from_secs(5),
                 self.ws.send(Message::Text(EVENTS_PING_TEXT.into())),
@@ -321,19 +328,16 @@ impl EventStream {
             .await
             .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
             .map_err(|e| EventStreamError::Closed(e.to_string()))?;
-            self.awaiting_pong = true;
-            ping_due = Instant::now() + interval;
-            self.next_heartbeat = Some(ping_due);
         }
 
-        // If caller stayed busy longer than `idle_deadline` between calls, grant a short grace
-        // window for the freshly sent ping's pong rather than falsely failing without reading.
-        let min_grace = Instant::now() + Duration::from_secs(5);
-        let mut activity_deadline = self
+        let base_deadline = self
             .last_activity
             .checked_add(idle_deadline)
-            .unwrap_or_else(|| Instant::now() + idle_deadline)
-            .max(min_grace);
+            .unwrap_or_else(|| Instant::now() + idle_deadline);
+        let mut activity_deadline = match self.overdue_grace_until {
+            Some(grace) => base_deadline.max(grace),
+            None => base_deadline,
+        };
 
         loop {
             let ping_sleep = tokio::time::sleep_until(ping_due);
@@ -345,6 +349,9 @@ impl EventStream {
                     ));
                 }
                 _ = ping_sleep => {
+                    self.awaiting_pong = true;
+                    ping_due = Instant::now() + interval;
+                    self.next_heartbeat = Some(ping_due);
                     timeout(
                         Duration::from_secs(5),
                         self.ws.send(Message::Text(EVENTS_PING_TEXT.into())),
@@ -352,14 +359,12 @@ impl EventStream {
                     .await
                     .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
                     .map_err(|e| EventStreamError::Closed(e.to_string()))?;
-                    self.awaiting_pong = true;
-                    ping_due = Instant::now() + interval;
-                    self.next_heartbeat = Some(ping_due);
                 }
                 item = self.ws.next() => {
                     match item {
                         Some(Ok(Message::Binary(bytes))) => {
                             self.last_activity = Instant::now();
+                            self.overdue_grace_until = None;
                             self.awaiting_pong = false;
                             if bytes.len() > MAX_PUSH_FRAME_BYTES {
                                 return Err(EventStreamError::Transport(anyhow!(
@@ -389,6 +394,7 @@ impl EventStream {
                             }
                             if self.awaiting_pong {
                                 self.awaiting_pong = false;
+                                self.overdue_grace_until = None;
                                 self.last_activity = Instant::now();
                                 activity_deadline = self
                                     .last_activity
@@ -407,6 +413,7 @@ impl EventStream {
                                     "excessive control frames from relay"
                                 )));
                             }
+                            self.overdue_grace_until = None;
                             self.last_activity = Instant::now();
                             activity_deadline = self
                                 .last_activity

@@ -626,9 +626,9 @@ pub fn init_bot_config(
     let req_vars = required_env_vars(&spec);
     cfg.bots.insert(bot_name.clone(), spec);
     validate_bots_config(&cfg)?;
+    let env_path = ensure_env_template(home, &req_vars)?;
     let bytes = serde_json::to_vec_pretty(&cfg)?;
     home::save(&cfg_path, &bytes, true)?;
-    let env_path = ensure_env_template(home, &req_vars)?;
     Ok(json!({
         "ok": true,
         "bot": bot_name,
@@ -662,7 +662,17 @@ pub fn render_template(
 
 /// Reads recent metadata-only JSONL records from the tail of `<home>/logs/bot-daemon.jsonl`.
 pub fn read_logs(home: &Home, limit: usize) -> Result<Vec<Value>> {
-    let path = home.path("logs").join("bot-daemon.jsonl");
+    let logs_dir = home.path("logs");
+    match fs::symlink_metadata(&logs_dir) {
+        Ok(meta) => ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "bot daemon logs directory must be a real directory, not a symlink: {}",
+            logs_dir.display()
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    }
+    let path = logs_dir.join("bot-daemon.jsonl");
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -809,22 +819,96 @@ pub async fn doctor_bots(
             None
         }
     };
+    let svc_info = service::service_info(home, service_opts);
+    let service_installed = svc_info["installed"] == true;
     let mut push_support = json!("untested");
 
     if let Some(cfg) = &cfg {
         let mut checked_actors: HashMap<String, Result<bool, String>> = HashMap::new();
         for (name, spec) in &cfg.bots {
             let mut missing_env = Vec::new();
+            let mut shell_only_env = Vec::new();
             for var in required_env_vars(spec) {
-                if !secret_env.has_non_empty(&var) {
+                let in_file = secret_env
+                    .get_file_only(&var)
+                    .is_some_and(|v| !v.trim().is_empty());
+                if service_installed {
+                    if !in_file {
+                        missing_env.push(var.clone());
+                        if secret_env.has_non_empty(&var) {
+                            shell_only_env.push(var);
+                        }
+                    }
+                } else if !secret_env.has_non_empty(&var) {
                     missing_env.push(var);
                 }
             }
             if spec.enabled && !missing_env.is_empty() {
-                issues.push(format!(
-                    "bot `{name}` missing required secret env vars: {}",
-                    missing_env.join(", ")
-                ));
+                if service_installed && !shell_only_env.is_empty() {
+                    issues.push(format!(
+                        "bot `{name}` required secret env vars missing from bot.env (shell-only env vars are not inherited by OS services): {}",
+                        missing_env.join(", ")
+                    ));
+                } else {
+                    issues.push(format!(
+                        "bot `{name}` missing required secret env vars: {}",
+                        missing_env.join(", ")
+                    ));
+                }
+            }
+            // Validate HTTP header secret values (matching `validate_invocation`) so invalid
+            // header characters in `bot.env` are caught by `bot doctor` before runtime.
+            if spec.enabled {
+                use horon_network_adapters::bot::BotDriver;
+                let check_header_var =
+                    |var: &str, prefix: Option<&str>, issues: &mut Vec<String>| {
+                        let val = if service_installed {
+                            secret_env.get_file_only(var)
+                        } else {
+                            secret_env.get_for_adapter(var)
+                        };
+                        if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
+                            let candidate = match prefix {
+                                Some(p) => format!("{p}{}", v.trim()),
+                                None => v.trim().to_owned(),
+                            };
+                            if reqwest::header::HeaderValue::try_from(candidate.as_str()).is_err() {
+                                issues.push(format!(
+                                "bot `{name}` secret env var `{var}` contains invalid HTTP header characters"
+                            ));
+                            }
+                        }
+                    };
+                match &spec.driver {
+                    BotDriver::Openai {
+                        api_key_env,
+                        extra_headers_env,
+                        ..
+                    } => {
+                        if let Some(v) = api_key_env {
+                            check_header_var(v, Some("Bearer "), &mut issues);
+                        }
+                        for v in extra_headers_env.values() {
+                            check_header_var(v, None, &mut issues);
+                        }
+                    }
+                    BotDriver::Anthropic { api_key_env, .. } => {
+                        check_header_var(api_key_env, None, &mut issues);
+                    }
+                    BotDriver::Webhook {
+                        auth_bearer_env,
+                        headers_env,
+                        ..
+                    } => {
+                        if let Some(v) = auth_bearer_env {
+                            check_header_var(v, Some("Bearer "), &mut issues);
+                        }
+                        for v in headers_env.values() {
+                            check_header_var(v, None, &mut issues);
+                        }
+                    }
+                    _ => {}
+                }
             }
             let key_ok = home.identity(&spec.actor).is_ok();
             if spec.enabled && !key_ok {
@@ -927,7 +1011,7 @@ pub async fn doctor_bots(
         "env_file": env_path,
         "events_push": push_support,
         "bots": bot_checks,
-        "service": service::service_info(home, service_opts),
+        "service": svc_info,
         "issues": issues,
     }))
 }
@@ -5893,6 +5977,60 @@ mod tests {
         tx.send_replace(true);
         daemon.await.unwrap().unwrap();
         wh_srv.abort();
+
+        // R6A-10: doctor_bots catches invalid HTTP header characters in bot.env secrets AND
+        // refuses secrets missing from bot.env when an OS service manifest is installed.
+        let mut hdr_cfg = BotConfigFile::default();
+        hdr_cfg.bots.insert(
+            "grok".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["live".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Openai {
+                    base_url: "https://api.x.ai/v1".into(),
+                    model: "grok-4.7".into(),
+                    api_key_env: Some("XAI_BAD_HEADER_KEY".into()),
+                    extra_headers_env: BTreeMap::new(),
+                    max_tokens: Some(64),
+                    temperature: None,
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Latest,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 10,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 3,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&hdr_cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+        home::save(
+            &relay.home.path("bot.env"),
+            "XAI_BAD_HEADER_KEY=한글비ASCII토큰\n".as_bytes(),
+            true,
+        )
+        .unwrap();
+        let hdr_doc = doctor_bots(&relay.home, None, &ServiceOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(hdr_doc["ok"], false);
+        assert!(
+            hdr_doc["issues"].as_array().unwrap().iter().any(|i| i
+                .as_str()
+                .is_some_and(|s| s.contains("invalid HTTP header"))),
+            "doctor_bots must flag invalid HTTP header characters in bot.env: {hdr_doc}"
+        );
+
         relay.shutdown().await;
     }
 }

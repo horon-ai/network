@@ -21,7 +21,36 @@ const MAX_LOCAL_JSON_BYTES: usize = 1024 * 1024;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_STATE_BYTES: usize = 64 * 1024;
 
-fn validate_relay_endpoint_url(raw: &str) -> Result<String> {
+pub(crate) fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let abs = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    bail!("path escapes root directory: {}", path.display());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let text = normalized.to_string_lossy();
+    ensure!(
+        !text.is_empty() && !text.chars().any(char::is_control),
+        "path contains control characters"
+    );
+    ensure!(
+        !normalized
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "path must not contain `..` segments"
+    );
+    Ok(normalized)
+}
+
+pub(crate) fn validate_relay_endpoint_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     ensure!(
         !trimmed.is_empty() && !trimmed.contains('\\') && !trimmed.chars().any(char::is_control),
@@ -741,8 +770,12 @@ impl Home {
             return Ok(v);
         }
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("--home")
+        cmd.env_remove("HORON_NETWORK_ACTOR")
+            .env_remove("HORON_NETWORK_URL")
+            .arg("--home")
             .arg(&self.0)
+            .arg("--as")
+            .arg("admin")
             .arg("serve")
             .stdin(Stdio::null())
             .stdout(Stdio::null())

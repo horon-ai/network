@@ -1589,5 +1589,96 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         "revoking an actor must close its authenticated /v1/ws socket with 4003"
     );
 
+    // R6B-1: Unauthenticated /v1/ws sending invalid nonce must NOT be promoted (closes with 4003),
+    // and an authenticated /v1/ws socket presenting a different actor must close with 4003.
+    let (mut bad_nonce_ws, _) = connect_async(format!("ws://{}/v1/ws", relay.addr))
+        .await
+        .unwrap();
+    let bad_nonce_plain = serde_json::to_vec(&Request {
+        actor: "admin".into(),
+        nonce: "not-a-valid-sha256-nonce".into(),
+        time: now(),
+        action: Action::Rooms,
+    })
+    .unwrap();
+    let (bad_nonce_pkt, _) = request(&rogue_id, &relay.relay_pub, &bad_nonce_plain).unwrap();
+    bad_nonce_ws
+        .send(Message::Binary(
+            serde_json::to_vec(&bad_nonce_pkt).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let bad_nonce_close = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = bad_nonce_ws.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        bad_nonce_close,
+        Some(4003),
+        "unauthenticated /v1/ws with invalid nonce must close with 4003 instead of promoting"
+    );
+
+    let bot2_id = Identity::generate();
+    admin
+        .call(Action::Register {
+            id: "bot2".into(),
+            fingerprint: bot2_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    let (mut switch_ws, _) = connect_async(format!("ws://{}/v1/ws", relay.addr))
+        .await
+        .unwrap();
+    let p1_plain = serde_json::to_vec(&Request {
+        actor: "admin".into(),
+        nonce: random_id(),
+        time: now(),
+        action: Action::Rooms,
+    })
+    .unwrap();
+    let (p1_pkt, _) = request(&relay.admin_id, &relay.relay_pub, &p1_plain).unwrap();
+    switch_ws
+        .send(Message::Binary(serde_json::to_vec(&p1_pkt).unwrap().into()))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), switch_ws.next())
+        .await
+        .unwrap();
+    let p2_plain = serde_json::to_vec(&Request {
+        actor: "bot2".into(),
+        nonce: random_id(),
+        time: now(),
+        action: Action::Rooms,
+    })
+    .unwrap();
+    let (p2_pkt, _) = request(&bot2_id, &relay.relay_pub, &p2_plain).unwrap();
+    switch_ws
+        .send(Message::Binary(serde_json::to_vec(&p2_pkt).unwrap().into()))
+        .await
+        .unwrap();
+    let switch_close = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = switch_ws.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        switch_close,
+        Some(4003),
+        "switching actors on an authenticated /v1/ws socket must close with 4003"
+    );
+
     relay.shutdown().await;
 }

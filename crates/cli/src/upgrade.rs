@@ -796,14 +796,19 @@ async fn apply_and_handover(
                 detail: Some("offline".to_owned()),
             },
         );
-        return Ok(json!({
+        let bot_service = restart_bot_service_after_upgrade(home, offline);
+        let mut resp = json!({
             "updated": true,
             "mode": "offline",
             "binary": staged["binary"],
             "sha256": staged["sha256"],
             "previous": staged["previous"],
             "manifest_verified": target.manifest_verified,
-        }));
+        });
+        if let (Some(obj), Some(bot_val)) = (resp.as_object_mut(), bot_service) {
+            obj.insert("bot_service".to_owned(), bot_val);
+        }
+        return Ok(resp);
     }
 
     let handover_result = live_cutover(
@@ -855,7 +860,8 @@ async fn apply_and_handover(
                     detail: Some(format!("{mode} (reported binary {reported_version})")),
                 },
             );
-            Ok(json!({
+            let bot_service = restart_bot_service_after_upgrade(home, false);
+            let mut resp = json!({
                 "updated": true,
                 "mode": mode,
                 "old_pid": old_pid,
@@ -866,7 +872,11 @@ async fn apply_and_handover(
                 "sha256": staged["sha256"],
                 "previous": staged["previous"],
                 "manifest_verified": target.manifest_verified,
-            }))
+            });
+            if let (Some(obj), Some(bot_val)) = (resp.as_object_mut(), bot_service) {
+                obj.insert("bot_service".to_owned(), bot_val);
+            }
+            Ok(resp)
         }
         Err(err) => {
             let reason = format!("{err:#}");
@@ -904,6 +914,49 @@ async fn apply_and_handover(
     }
 }
 
+fn restart_bot_service_after_upgrade(home: &Home, offline: bool) -> Option<Value> {
+    let opts = crate::service::ServiceOptions::default();
+    let info = crate::service::service_info(home, &opts);
+    let installed = info["installed"] == true;
+    let running = home.is_lock_held("bot-daemon.lock");
+    if !installed && !running {
+        return None;
+    }
+    if offline {
+        return Some(json!({
+            "restarted": false,
+            "installed": installed,
+            "running": running,
+            "warning": "offline mode: restart the bot daemon manually to load the updated binary",
+        }));
+    }
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    if installed && running {
+        return Some(
+            match crate::service::control_service(home, &opts, "restart") {
+                Ok(res) => json!({
+                    "restarted": true,
+                    "installed": true,
+                    "running": true,
+                    "control": res,
+                }),
+                Err(err) => json!({
+                    "restarted": false,
+                    "installed": true,
+                    "running": true,
+                    "warning": format!("bot service restart failed after binary update: {err:#}"),
+                }),
+            },
+        );
+    }
+    Some(json!({
+        "restarted": false,
+        "installed": installed,
+        "running": running,
+        "warning": "bot daemon is still running on the previous binary; restart it manually",
+    }))
+}
+
 fn spawn_replacement(
     home: &Home,
     binary: &Path,
@@ -912,8 +965,12 @@ fn spawn_replacement(
     drain_secs: u64,
 ) -> Result<(Child, Option<PathBuf>)> {
     let mut cmd = Command::new(binary);
-    cmd.arg("--home")
+    cmd.env_remove("HORON_NETWORK_ACTOR")
+        .env_remove("HORON_NETWORK_URL")
+        .arg("--home")
         .arg(&home.0)
+        .arg("--as")
+        .arg("admin")
         .arg("serve")
         .arg("--control-bind")
         .arg("127.0.0.1:0")

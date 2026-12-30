@@ -717,15 +717,24 @@ impl DurableObject for RelayObject {
         }
         match self.process_packet(&bytes) {
             Ok((reply, event, push_hint)) => {
+                let mut actor_mismatch = false;
                 if let Some(ref ev) = event {
-                    let _ = ws.serialize_attachment(RpcSocketAttachment::authenticated(
-                        ev.actor.clone(),
-                        now,
-                    ));
+                    if rpc_att.authenticated {
+                        if rpc_att.actor.as_deref() != Some(ev.actor.as_str()) {
+                            actor_mismatch = true;
+                        }
+                    } else {
+                        let _ = ws.serialize_attachment(RpcSocketAttachment::authenticated(
+                            ev.actor.clone(),
+                            now,
+                        ));
+                    }
                 }
                 self.notify_event_subscribers(&push_hint);
                 if ws.send_with_bytes(&reply).is_err() {
                     let _ = ws.close(Some(1011), Some("reply delivery failed"));
+                } else if actor_mismatch {
+                    let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("actor mismatch"));
                 } else if !rpc_att.authenticated && event.is_none() {
                     let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("unauthorized"));
                 }

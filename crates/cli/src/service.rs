@@ -153,7 +153,31 @@ fn validate_clean_path(path: &Path, label: &str) -> Result<PathBuf> {
         !text.is_empty() && !text.chars().any(char::is_control),
         "{label} path contains control characters"
     );
-    Ok(std::path::absolute(path)?)
+    home::normalize_absolute_path(path)
+        .with_context(|| format!("invalid {label} path: {}", path.display()))
+}
+
+pub(crate) fn validate_install_preflight(home: &Home, opts: &ServiceOptions) -> Result<()> {
+    let home_abs = validate_clean_path(&home.0, "home")?;
+    if let Some(cfg) = &opts.config_path {
+        let _ = validate_clean_path(cfg, "bots config")?;
+    }
+    let logs_dir = home_abs.join("logs");
+    if let Ok(meta) = fs::symlink_metadata(&logs_dir) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "logs directory must be a real directory, not a symlink: {}",
+            logs_dir.display()
+        );
+    }
+    ensure_non_symlink_target(&logs_dir.join("bot-service.stdout.log"))?;
+    ensure_non_symlink_target(&logs_dir.join("bot-service.stderr.log"))?;
+    let target = manifest_path(home, opts)?;
+    if let Some(parent) = target.parent() {
+        verify_non_symlink_parent_readonly(parent)?;
+    }
+    ensure_non_symlink_target(&target)?;
+    Ok(())
 }
 
 fn ensure_non_symlink_parent(dir: &Path) -> Result<()> {
@@ -483,6 +507,8 @@ pub fn render_launchd_plist(
     </dict>
     <key>ThrottleInterval</key>
     <integer>10</integer>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>StandardOutPath</key>
     <string>{stdout}</string>
     <key>StandardErrorPath</key>
@@ -526,8 +552,7 @@ pub fn render_systemd_unit(
     format!(
         r#"[Unit]
 Description=Horon Network Real-Time Bot Daemon ({hash})
-After=network-online.target
-Wants=network-online.target
+After=default.target
 
 [Service]
 Type=simple
@@ -563,20 +588,33 @@ pub fn render_windows_task_script(home: &Path, exe: &Path, config_path: Option<&
         args.push(win32_quote_arg(&cfg.to_string_lossy()));
     }
     let arg_list = args.join(" ");
+    let exe_str = exe.to_string_lossy().into_owned();
+    let exe_exec = if exe_str.contains(' ') {
+        format!("\"{exe_str}\"")
+    } else {
+        exe_str
+    };
     let body = format!(
-        "# Horon Network Bot Daemon - Windows Task Scheduler registration helper\r\n\
-# Run in PowerShell as the current user. Secrets stay in private bot.env, never in this script.\r\n\
+        "#Requires -RunAsAdministrator\r\n\
+# Horon Network Bot Daemon - Windows Task Scheduler registration helper\r\n\
+# Creating an AtLogOn scheduled task requires an elevated Administrator PowerShell.\r\n\
+# Pass -TargetUser 'DOMAIN\\user' when elevating under a separate admin account.\r\n\
+# Non-admin users can run `horon-network bot run` directly or add a user Startup shortcut.\r\n\
+# Secrets stay in private bot.env, never in this script.\r\n\
+param(\r\n\
+    [string]$TargetUser = $(if ($env:USERDOMAIN) {{ \"$env:USERDOMAIN\\$env:USERNAME\" }} else {{ $env:USERNAME }})\r\n\
+)\r\n\
 $ErrorActionPreference = 'Stop'\r\n\
 $TaskName = {task}\r\n\
 $Action = New-ScheduledTaskAction -Execute {exe} -Argument {args}\r\n\
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\r\n\
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser\r\n\
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\r\n\
 $Settings.ExecutionTimeLimit = 'PT0S'\r\n\
 Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null\r\n\
 Start-ScheduledTask -TaskName $TaskName\r\n\
-Write-Host \"Registered and started scheduled task: $TaskName\"\r\n",
+Write-Host \"Registered and started scheduled task: $TaskName for $TargetUser\"\r\n",
         task = powershell_single_quote(&task_name),
-        exe = powershell_single_quote(&exe.to_string_lossy()),
+        exe = powershell_single_quote(&exe_exec),
         args = powershell_single_quote(&arg_list),
     );
     format!("\u{feff}{body}")
@@ -631,15 +669,15 @@ fn launchctl_bootout_and_wait(service_ref: &str) -> Result<bool> {
     match code {
         Some(0) => {
             // `launchctl bootout` returns asynchronously before the running daemon finishes
-            // SIGTERM cleanup; wait briefly until launchd drops the job so immediate bootstrap
-            // does not race with exit 5/37.
-            for _ in 0..30 {
+            // SIGTERM cleanup; wait up to 15s until launchd drops the job and fail closed on
+            // timeout so callers never delete the manifest under a still-loaded LaunchAgent.
+            for _ in 0..150 {
                 if run_service_cmd("launchctl", &["print", service_ref]).is_err() {
-                    break;
+                    return Ok(true);
                 }
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            Ok(true)
+            bail!("timed out waiting for launchd service `{service_ref}` to unload")
         }
         // 3 (ESRCH / no such process) and 113 (Could not find specified service) mean already unloaded.
         Some(3 | 113) => Ok(false),
@@ -654,13 +692,15 @@ fn launchctl_bootout_and_wait(service_ref: &str) -> Result<bool> {
 pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     home.prepare()?;
     let home_abs = validate_clean_path(&home.0, "home")?;
-    let installed_bin = home_abs
-        .join("bin")
-        .join(format!("horon-network{}", std::env::consts::EXE_SUFFIX));
+    let bin_dir = home_abs.join("bin");
+    let bin_dir_safe =
+        fs::symlink_metadata(&bin_dir).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir());
+    let installed_bin = bin_dir.join(format!("horon-network{}", std::env::consts::EXE_SUFFIX));
     let exe_raw = match &opts.executable {
         Some(path) => path.clone(),
-        None if fs::symlink_metadata(&installed_bin)
-            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) =>
+        None if bin_dir_safe
+            && fs::symlink_metadata(&installed_bin)
+                .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) =>
         {
             installed_bin
         }
@@ -673,6 +713,8 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     };
     let logs_dir = home_abs.join("logs");
     Home::private_dir(&logs_dir)?;
+    ensure_non_symlink_target(&logs_dir.join("bot-service.stdout.log"))?;
+    ensure_non_symlink_target(&logs_dir.join("bot-service.stderr.log"))?;
 
     let target = manifest_path(home, opts)?;
     if let Some(parent) = target.parent() {
@@ -805,29 +847,62 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     ensure_non_symlink_target(&target)?;
     let existed = fs::symlink_metadata(&target).is_ok();
     let mut unloaded = false;
+    let mut notes = Vec::new();
     if !opts.no_load {
         match opts.platform {
-            ServicePlatform::MacOsLaunchAgent =>
-            {
+            ServicePlatform::MacOsLaunchAgent => {
                 #[cfg(target_os = "macos")]
-                if let Ok(domain) = macos_gui_domain() {
+                {
+                    let domain = macos_gui_domain()?;
                     let service_ref = format!("{domain}/{}", launchd_label(&home.0));
-                    if launchctl_bootout_and_wait(&service_ref).unwrap_or(false) {
-                        unloaded = true;
-                    }
+                    unloaded = launchctl_bootout_and_wait(&service_ref)?;
                 }
             }
             ServicePlatform::LinuxSystemdUser => {
                 #[cfg(target_os = "linux")]
                 {
                     let unit = systemd_unit_name(&home.0);
-                    if run_service_cmd("systemctl", &["--user", "disable", "--now", &unit]).is_ok()
-                    {
+                    let (code, stdout, stderr) = run_service_cmd_status(
+                        "systemctl",
+                        &["--user", "disable", "--now", &unit],
+                    )?;
+                    if code == Some(0) {
                         unloaded = true;
+                    } else {
+                        let detail = if stderr.is_empty() { stdout } else { stderr };
+                        let lower = detail.to_ascii_lowercase();
+                        let not_loaded = lower.contains("does not exist")
+                            || lower.contains("not found")
+                            || lower.contains("not loaded");
+                        if !not_loaded {
+                            // Try explicit stop before failing closed so we never delete the unit
+                            // file while systemd still has an active running instance.
+                            let _ = run_service_cmd_status("systemctl", &["--user", "stop", &unit]);
+                            let (active_code, active_out, _) = run_service_cmd_status(
+                                "systemctl",
+                                &["--user", "is-active", &unit],
+                            )?;
+                            ensure!(
+                                active_code != Some(0) && active_out != "active",
+                                "cannot unload active systemd unit `{unit}` ({detail}); keeping manifest at {}",
+                                target.display()
+                            );
+                        }
                     }
                 }
             }
-            ServicePlatform::WindowsTaskHelper => {}
+            ServicePlatform::WindowsTaskHelper => {
+                let task = windows_task_name(&home.0);
+                notes.push(format!(
+                    "Windows Scheduled Task `{task}` is not unregistered automatically; run in elevated PowerShell: Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false"
+                ));
+                if home.is_lock_held("bot-daemon.lock") {
+                    notes.push(
+                        "bot-daemon.lock is currently held; stop the running bot daemon before removing binaries"
+                            .to_owned(),
+                    );
+                }
+            }
         }
     }
     let removed = if existed {
@@ -849,19 +924,39 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
         "manifest": target,
         "removed": removed,
         "unloaded": unloaded,
+        "notes": notes,
     }))
 }
 
 /// Best-effort cleanup hook invoked by `horon-network uninstall`.
 pub fn uninstall_managed_if_present(home: &Home) -> Result<Value> {
     let opts = ServiceOptions::default();
-    let Ok(target) = manifest_path(home, &opts) else {
-        return Ok(json!({"present": false, "removed": false}));
-    };
-    if fs::symlink_metadata(&target).is_err() {
-        return Ok(json!({"present": false, "removed": false}));
+    let target_res = manifest_path(home, &opts);
+    let manifest_exists = target_res
+        .as_ref()
+        .is_ok_and(|p| fs::symlink_metadata(p).is_ok());
+    if manifest_exists {
+        return uninstall_service(home, &opts);
     }
-    uninstall_service(home, &opts)
+    // Even if the manifest file was manually deleted, warn or unload if a bot daemon is active.
+    let running = home.is_lock_held("bot-daemon.lock");
+    #[cfg(target_os = "macos")]
+    if running && let Ok(domain) = macos_gui_domain() {
+        let service_ref = format!("{domain}/{}", launchd_label(&home.0));
+        if launchctl_bootout_and_wait(&service_ref).unwrap_or(false) {
+            return Ok(json!({
+                "present": false,
+                "removed": false,
+                "unloaded": true,
+                "running_without_manifest": true,
+            }));
+        }
+    }
+    Ok(json!({
+        "present": false,
+        "removed": false,
+        "running_without_manifest": running,
+    }))
 }
 
 /// Controls an installed OS service (`start`, `stop`, or `restart`).
@@ -908,11 +1003,9 @@ pub fn control_service(home: &Home, opts: &ServiceOptions, action: &str) -> Resu
                         launchctl_bootout_and_wait(&service_ref)?;
                     }
                     "restart" => {
-                        if run_service_cmd("launchctl", &["kickstart", "-k", &service_ref]).is_err()
-                        {
-                            launchctl_bootout_and_wait(&service_ref)?;
-                            run_service_cmd("launchctl", &["bootstrap", &domain, &target_str])?;
-                        }
+                        // Always bootout + bootstrap so edits to the plist on disk are reloaded.
+                        launchctl_bootout_and_wait(&service_ref)?;
+                        run_service_cmd("launchctl", &["bootstrap", &domain, &target_str])?;
                     }
                     other => bail!("unsupported service action `{other}`"),
                 }
@@ -934,6 +1027,11 @@ pub fn control_service(home: &Home, opts: &ServiceOptions, action: &str) -> Resu
                     matches!(action, "start" | "stop" | "restart"),
                     "unsupported service action `{action}`"
                 );
+                if matches!(action, "start" | "restart") {
+                    // Reload unit files first so units written with `--no-load` / `--no-start`
+                    // or updated configs are visible to `systemd --user`.
+                    run_service_cmd("systemctl", &["--user", "daemon-reload"])?;
+                }
                 run_service_cmd("systemctl", &["--user", action, &unit])?;
                 Ok(json!({
                     "action": action,
@@ -1259,5 +1357,44 @@ mod tests {
             rendered.contains(&installed_bin.to_string_lossy().into_owned()),
             "service manifest should prefer <home>/bin/horon-network: {rendered}"
         );
+
+        // R6A-4, R6A-5, R6A-6, R6A-9: macOS Umask 0077, systemd user After=default.target (no
+        // system-only network-online.target), Windows elevation/TargetUser/quoted Execute,
+        // `..` path normalization, and refusal of symlinked service stdout log.
+        let plist = render_launchd_plist(
+            &home_with_bin.0,
+            &installed_bin,
+            None,
+            &home_with_bin.0.join("logs"),
+            &BTreeMap::new(),
+        );
+        assert!(plist.contains("<key>Umask</key>\n    <integer>63</integer>"));
+        assert!(unit.contains("After=default.target"));
+        assert!(!unit.contains("network-online.target"));
+        assert!(ps1.contains("#Requires -RunAsAdministrator"));
+        assert!(ps1.contains("$TargetUser"));
+        assert!(ps1.contains(r#"-Execute '"C:\Program Files\horon-network\horon-network.exe"'"#));
+
+        let dotdot_home = Home(tmp.path().join("sub").join("..").join("with-bin"));
+        let dotdot_out = install_service(&dotdot_home, &auto_opts).unwrap();
+        let dotdot_unit = fs::read_to_string(dotdot_out["manifest"].as_str().unwrap()).unwrap();
+        assert!(
+            !dotdot_unit.contains(".."),
+            "systemd unit must normalize `..` segments: {dotdot_unit}"
+        );
+
+        #[cfg(unix)]
+        {
+            let target_file = tmp.path().join("evil-target.log");
+            fs::write(&target_file, b"").unwrap();
+            let logs_dir = home_with_bin.0.join("logs");
+            fs::create_dir_all(&logs_dir).unwrap();
+            std::os::unix::fs::symlink(&target_file, logs_dir.join("bot-service.stdout.log"))
+                .unwrap();
+            assert!(
+                install_service(&home_with_bin, &auto_opts).is_err(),
+                "install_service must reject symlinked bot-service.stdout.log"
+            );
+        }
     }
 }

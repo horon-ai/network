@@ -427,13 +427,21 @@ async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCo
         let plain = Zeroizing::new(plain);
         let req: Request = serde_json::from_slice(&plain)?;
         let req_actor = req.actor.clone();
+        let req_now = now();
+        let pre_auth_valid = horon_network_core::valid_id(&req.actor).is_ok()
+            && req.nonce.len() == 64
+            && req
+                .nonce
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            && (req.time - req_now).abs() <= 90;
         let post_action = classify_post_action(&req);
         let result = {
             let mut store = state_bg
                 .store
                 .lock()
                 .map_err(|_| anyhow::anyhow!("store unavailable"))?;
-            let out = store.apply_with_public(&public, req, now());
+            let out = store.apply_with_public(&public, req, req_now);
             // Emit while holding `store` lock so event order matches SQLite commit order.
             if let Ok(ref v) = out
                 && v.get("error").is_none()
@@ -453,10 +461,16 @@ async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCo
             Err(e) => {
                 let retry = e.is::<horon_network_core::Deferred>();
                 let msg = e.to_string();
-                let auth_ok = !retry
+                let lower = msg.to_ascii_lowercase();
+                let auth_ok = pre_auth_valid
+                    && !retry
                     && !msg.eq_ignore_ascii_case("identity rejected")
                     && !msg.eq_ignore_ascii_case("replayed request")
-                    && !msg.eq_ignore_ascii_case("clock skew");
+                    && !msg.eq_ignore_ascii_case("clock skew")
+                    && !lower.contains("database")
+                    && !lower.contains("sqlite")
+                    && !lower.contains("locked")
+                    && !lower.contains("busy");
                 (
                     json!({"error": msg, "retryable": retry}),
                     auth_ok.then_some(req_actor),
@@ -1061,13 +1075,22 @@ async fn frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSemaphor
                         break;
                     }
                 };
+                let mut actor_mismatch = false;
                 if let Some(actor) = outcome.authenticated_actor {
-                    authenticated_actor = Some(actor);
-                    drop(unauth_slot.take());
-                    pings_since_rpc = 0;
-                    idle_sleep
-                        .as_mut()
-                        .reset(tokio::time::Instant::now() + WS_IDLE_TIMEOUT);
+                    if let Some(ref existing) = authenticated_actor {
+                        if existing != &actor {
+                            actor_mismatch = true;
+                        }
+                    } else {
+                        authenticated_actor = Some(actor);
+                        drop(unauth_slot.take());
+                    }
+                    if !actor_mismatch {
+                        pings_since_rpc = 0;
+                        idle_sleep
+                            .as_mut()
+                            .reset(tokio::time::Instant::now() + WS_IDLE_TIMEOUT);
+                    }
                 }
                 if !matches!(
                     timeout(
@@ -1077,6 +1100,14 @@ async fn frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSemaphor
                     .await,
                     Ok(Ok(()))
                 ) {
+                    break;
+                }
+                if actor_mismatch {
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        socket.send(close_frame(WS_CLOSE_UNAUTHORIZED, "actor mismatch")),
+                    )
+                    .await;
                     break;
                 }
                 if authenticated_actor.is_none() {
