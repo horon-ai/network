@@ -1923,13 +1923,101 @@ async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_an
     invoke_bot(&wh_spec, &wh_ev, &http, &ok_env, None)
         .await
         .unwrap();
-    let raw_reqs = hdr_reqs.lock().unwrap();
-    assert!(
-        raw_reqs.iter().any(|r| r
-            .to_ascii_lowercase()
-            .contains("x-horon-delivery: general:7:pickle:pickle:req:1-3-1700000300-0")),
-        "Webhook X-Horon-Delivery must include retry_epoch, got requests: {raw_reqs:?}"
-    );
-    drop(raw_reqs);
+    {
+        let raw_reqs = hdr_reqs.lock().unwrap();
+        assert!(
+            raw_reqs.iter().any(|r| r
+                .to_ascii_lowercase()
+                .contains("x-horon-delivery: general:7:pickle:pickle:req:1-3-1700000300-0")),
+            "Webhook X-Horon-Delivery must include retry_epoch, got requests: {raw_reqs:?}"
+        );
+    }
     hdr_srv.abort();
+
+    // R12B-5: Single >512 KiB Inbox JSONL record (32 messages × 4 KiB C0 escapes expanding ~786 KiB)
+    // must still deduplicate on restart when retry `event.history` is empty.
+    let huge_inbox_path = priv_inbox_dir.join("huge-dedup.jsonl");
+    let mut huge_spec = base_spec(
+        "muse",
+        BotDriver::Inbox {
+            path: huge_inbox_path.clone(),
+            wake_command: None,
+            wake_args: vec![],
+            wake_env: vec![],
+        },
+    );
+    huge_spec.reply_mode = Some(ReplyMode::Notify);
+    huge_spec.context_messages = 32;
+    let mut huge_ev = sample_event("muse", "muse", "huge context");
+    for i in 1..=32i64 {
+        huge_ev.history.push(ContextMessage {
+            seq: i,
+            actor: "alice".into(),
+            text: "\x01".repeat(4096),
+            parent: None,
+            time: Some(i),
+        });
+    }
+    invoke_bot(&huge_spec, &huge_ev, &http, &ok_env, None)
+        .await
+        .unwrap();
+    let written_len = std::fs::metadata(&huge_inbox_path).unwrap().len();
+    assert!(
+        written_len > 700 * 1024,
+        "test setup must exceed 512 KiB MIN_INBOX_DEDUP_WINDOW (got {written_len} bytes)"
+    );
+    // Restart empties in-memory context_cache -> retry has empty history & <1 KiB line.
+    let small_retry = sample_event("muse", "muse", "huge context");
+    invoke_bot(&huge_spec, &small_retry, &http, &ok_env, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&huge_inbox_path)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        ">512 KiB inbox line must align backwards to newline boundary and deduplicate on restart"
+    );
+
+    // R12B-9: Trailing slash/backslash on Inbox path must be rejected at config validation time.
+    for bad_inbox in [
+        format!("{}/trailing.jsonl/", priv_inbox_dir.display()),
+        format!("{}/trailing.jsonl\\", priv_inbox_dir.display()),
+    ] {
+        let mut bad_cfg = BotConfigFile::default();
+        bad_cfg.bots.insert(
+            "bad-inbox".into(),
+            base_spec(
+                "muse",
+                BotDriver::Inbox {
+                    path: PathBuf::from(bad_inbox),
+                    wake_command: None,
+                    wake_args: vec![],
+                    wake_env: vec![],
+                },
+            ),
+        );
+        assert!(
+            validate_bots_config(&bad_cfg).is_err(),
+            "trailing slash on inbox path must be rejected"
+        );
+    }
+
+    // R12B-2: Plugin loader must reject symlink configs on Unix.
+    #[cfg(unix)]
+    {
+        let real_plug = tmp.path().join("real-plugins.json");
+        std::fs::write(&real_plug, r#"{"plugins":{}}"#).unwrap();
+        let sym_plug = tmp.path().join("sym-plugins.json");
+        std::os::unix::fs::symlink(&real_plug, &sym_plug).unwrap();
+        let plug_err = horon_network_adapters::run(&sym_plug, "custom", "hello")
+            .await
+            .unwrap_err();
+        assert!(
+            format!("{plug_err:#}").contains("symlink")
+                || format!("{plug_err:#}").contains("regular"),
+            "plugin loader must reject symlink config, got: {plug_err:#}"
+        );
+    }
 }

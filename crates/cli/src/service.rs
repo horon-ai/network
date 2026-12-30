@@ -169,6 +169,15 @@ pub(crate) fn validate_install_preflight(home: &Home, opts: &ServiceOptions) -> 
             "logs directory must be a real directory, not a symlink: {}",
             logs_dir.display()
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                meta.permissions().mode() & 0o077 == 0,
+                "logs directory must be private (chmod 700): {}",
+                logs_dir.display()
+            );
+        }
     }
     ensure_non_symlink_target(&logs_dir.join("bot-service.stdout.log"))?;
     ensure_non_symlink_target(&logs_dir.join("bot-service.stderr.log"))?;
@@ -942,11 +951,19 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                 notes.push(format!(
                     "Windows Scheduled Task `{task}` is not unregistered automatically; run in elevated PowerShell: Stop-ScheduledTask -TaskName '{task}' -ErrorAction SilentlyContinue; Unregister-ScheduledTask -TaskName '{task}' -Confirm:$false"
                 ));
-                if home.is_lock_held("bot-daemon.lock") {
-                    notes.push(
-                        "bot-daemon.lock is currently held; stop the running bot daemon before removing binaries"
-                            .to_owned(),
-                    );
+                match home.lock_state("bot-daemon.lock") {
+                    Ok(true) => {
+                        notes.push(
+                            "bot-daemon.lock is currently held; stop the running bot daemon before removing binaries"
+                                .to_owned(),
+                        );
+                    }
+                    Ok(false) => {}
+                    Err(err) => {
+                        notes.push(format!(
+                            "cannot inspect bot-daemon.lock ({err:#}); verify the bot daemon is stopped before removing binaries"
+                        ));
+                    }
                 }
             }
         }
@@ -984,8 +1001,11 @@ pub fn uninstall_managed_if_present(home: &Home) -> Result<Value> {
     if manifest_exists {
         return uninstall_service(home, &opts);
     }
-    // Even if the manifest file was manually deleted, warn or unload if a bot daemon is active.
-    let running = home.is_lock_held("bot-daemon.lock");
+    // Even if the manifest file was manually deleted, warn or unload if a bot daemon is active;
+    // fail closed if `bot-daemon.lock` is a symlink or unreadable.
+    let running = home
+        .lock_state("bot-daemon.lock")
+        .context("cannot inspect bot-daemon.lock during uninstall")?;
     #[cfg(target_os = "macos")]
     if running && let Ok(domain) = macos_gui_domain() {
         let service_ref = format!("{domain}/{}", launchd_label(&home.0));

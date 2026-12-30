@@ -89,6 +89,18 @@ pub(crate) fn validate_relay_endpoint_url(raw: &str) -> Result<String> {
     Ok(parsed.as_str().trim_end_matches('/').to_owned())
 }
 
+pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    opts.open(path)
+}
+
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     for attempt in 0..3u8 {
         let meta = fs::symlink_metadata(path)
@@ -103,7 +115,8 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
             "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
             path.display()
         );
-        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let file = open_regular_nofollow(path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::MetadataExt;
@@ -167,7 +180,8 @@ fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         "secret file exceeds {MAX_SECRET_BYTES} bytes: {}",
         path.display()
     );
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let file =
+        open_regular_nofollow(path).with_context(|| format!("cannot open {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -422,9 +436,6 @@ impl Home {
             }
         }
     }
-    pub(crate) fn is_lock_held(&self, name: &str) -> bool {
-        self.lock_state(name).unwrap_or(false)
-    }
     pub(crate) fn exclusive(&self, name: &str) -> Result<File> {
         let path = self.path(name);
         let prior_meta = match fs::symlink_metadata(&path) {
@@ -627,10 +638,20 @@ impl Home {
             meta.len() <= MAX_STATE_BYTES as u64,
             "daemon state exceeds {MAX_STATE_BYTES} bytes"
         );
+        let file = open_regular_nofollow(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                "daemon state changed concurrently or resolved through symlink: {}",
+                path.display()
+            );
+        }
         let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_STATE_BYTES));
-        File::open(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?
-            .take(MAX_STATE_BYTES as u64 + 1)
+        file.take(MAX_STATE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .with_context(|| format!("cannot read {}", path.display()))?;
         ensure!(
@@ -647,9 +668,19 @@ impl Home {
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_BYTES as u64 {
             return;
         }
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = open_regular_nofollow(&path) else {
             return;
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(fmeta) = file.metadata() else {
+                return;
+            };
+            if !fmeta.is_file() || fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+                return;
+            }
+        }
         let mut bytes = Vec::new();
         if file
             .take(MAX_STATE_BYTES as u64 + 1)
@@ -839,11 +870,12 @@ impl Home {
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
                 Err(err) => return Err(err.into()),
             };
+            let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
             let file = OpenOptions::new()
                 .create(true)
                 .write(true)
                 .mode(0o600)
-                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
+                .custom_flags(flags)
                 .open(&path)?;
             let fmeta = file.metadata()?;
             ensure!(
@@ -854,6 +886,16 @@ impl Home {
             if let Some(ref meta) = prior {
                 ensure!(
                     fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                    "daemon log changed concurrently: {}",
+                    path.display()
+                );
+            } else {
+                let cur = fs::symlink_metadata(&path)?;
+                ensure!(
+                    !cur.file_type().is_symlink()
+                        && cur.is_file()
+                        && fmeta.ino() == cur.ino()
+                        && fmeta.dev() == cur.dev(),
                     "daemon log changed concurrently: {}",
                     path.display()
                 );
@@ -869,7 +911,13 @@ impl Home {
                 let reason = fs::symlink_metadata(&log_path)
                     .ok()
                     .filter(|m| !m.file_type().is_symlink() && m.is_file())
-                    .and_then(|_| File::open(&log_path).ok())
+                    .and_then(|meta| {
+                        use std::os::unix::fs::MetadataExt;
+                        let file = open_regular_nofollow(&log_path).ok()?;
+                        let fm = file.metadata().ok()?;
+                        (fm.is_file() && fm.ino() == meta.ino() && fm.dev() == meta.dev())
+                            .then_some(file)
+                    })
                     .map(|file| {
                         let mut buf = Vec::new();
                         let _ = file.take(4096).read_to_end(&mut buf);
@@ -899,7 +947,8 @@ impl Home {
         bail!("daemon failed its signed readiness check")
     }
     pub fn is_daemon_stopped(&self) -> bool {
-        !self.is_lock_held("daemon.lock") && !self.is_lock_held("daemon-handover.lock")
+        matches!(self.lock_state("daemon.lock"), Ok(false))
+            && matches!(self.lock_state("daemon-handover.lock"), Ok(false))
     }
     pub async fn stop_if_running(&self) -> Result<()> {
         if self.is_daemon_stopped() {

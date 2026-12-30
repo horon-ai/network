@@ -672,8 +672,10 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
 
     let proxy_url = format!("http://proxyuser:s%3Aecret@{}", proxy.addr);
     let proxied_env = ProxyEnv {
+        http_proxy: None,
         https_proxy: Some(proxy_url.clone()),
-        ..ProxyEnv::default()
+        all_proxy: None,
+        no_proxy: None,
     };
 
     // 1. HTTPS RPC routes through proxy and increments proxy hit counter.
@@ -750,7 +752,9 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
 
     let ws_http_proxy_env = ProxyEnv {
         http_proxy: Some(proxy_url.clone()),
-        ..ProxyEnv::default()
+        https_proxy: None,
+        all_proxy: None,
+        no_proxy: None,
     };
     let ws_client = Client::new_with_env(
         Endpoint {
@@ -782,9 +786,10 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
         format!("127.0.0.1:{}", tls.addr.port()),
     ] {
         let bypass_env = ProxyEnv {
+            http_proxy: None,
             https_proxy: Some(proxy_url.clone()),
+            all_proxy: None,
             no_proxy: Some(no_proxy_rule.clone()),
-            ..ProxyEnv::default()
         };
         let before = proxy.hits();
         for scheme in ["https", "wss"] {
@@ -835,8 +840,10 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
     )
     .await;
     let tls_proxy_env = ProxyEnv {
+        http_proxy: None,
+        https_proxy: None,
         all_proxy: Some(format!("https://127.0.0.1:{}", tls_proxy.addr.port())),
-        ..ProxyEnv::default()
+        no_proxy: None,
     };
     let wss_via_tls_proxy = Client::new_with_env(
         Endpoint {
@@ -1201,7 +1208,8 @@ async fn security_unsupported_proxy_scheme_fails_closed_without_direct_fallback(
     let proxy_env = ProxyEnv {
         http_proxy: Some(socks_url.clone()),
         https_proxy: Some(socks_url),
-        ..ProxyEnv::default()
+        all_proxy: None,
+        no_proxy: None,
     };
 
     let builder_err = net::http_client_builder_with(&CaEnv::default(), &proxy_env).unwrap_err();
@@ -1273,8 +1281,10 @@ async fn security_proxy_connect_407_and_502_fail_closed_without_leaking_secrets(
         let proxy =
             LocalProxy::start(ProxyBehavior::RejectRawResponse(raw_resp.into()), None).await;
         let proxy_env = ProxyEnv {
+            http_proxy: None,
             https_proxy: Some(format!("http://alice:{secret_pwd}@{}", proxy.addr)),
-            ..ProxyEnv::default()
+            all_proxy: None,
+            no_proxy: None,
         };
 
         // Check WSS CONNECT path.
@@ -1356,7 +1366,9 @@ async fn security_websocket_connect_rejects_crlf_host() {
         &CaEnv::default(),
         &ProxyEnv {
             http_proxy: Some("http://127.0.0.1:1".into()),
-            ..ProxyEnv::default()
+            https_proxy: None,
+            all_proxy: None,
+            no_proxy: None,
         },
         Duration::from_secs(2),
     )

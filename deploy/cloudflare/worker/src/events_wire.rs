@@ -415,7 +415,7 @@ pub fn handle_rpc_packet_with_push<D: SqlDb>(
     relay: &Identity,
     raw_packet: &[u8],
     now_secs: i64,
-) -> Result<(Vec<u8>, Option<AuditEvent>, RpcPushHint)> {
+) -> Result<(Vec<u8>, Option<AuditEvent>, RpcPushHint, bool)> {
     ensure!(raw_packet.len() <= MAX_PACKET, "request exceeds limit");
     let packet: Packet = serde_json::from_slice(raw_packet)?;
     let (public, plain, session) = accept(relay, packet)?;
@@ -428,16 +428,21 @@ pub fn handle_rpc_packet_with_push<D: SqlDb>(
         Ok(v) if v.get("error").is_none() => finalize_push_hint(hint_template, v),
         _ => RpcPushHint::None,
     };
+    let retryable = out
+        .result
+        .as_ref()
+        .err()
+        .is_some_and(|e| e.is::<Deferred>());
     let response = match out.result {
         Ok(v) if v.get("error").is_some() => json!({"error": v}),
         Ok(v) => json!({"result": v}),
         Err(e) => {
-            json!({"error": e.to_string(), "retryable": e.is::<Deferred>()})
+            json!({"error": e.to_string(), "retryable": retryable})
         }
     };
     let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
     let reply_bytes = session.reply(&encoded)?;
-    Ok((reply_bytes, out.audit_event, push_hint))
+    Ok((reply_bytes, out.audit_event, push_hint, retryable))
 }
 
 enum PendingPushTemplate {
@@ -1117,7 +1122,7 @@ mod tests {
                 max_retries: None,
             },
         );
-        let (_, _, hint1) = handle_rpc_packet_with_push(&store, &relay, &send1, now).unwrap();
+        let (_, _, hint1, _) = handle_rpc_packet_with_push(&store, &relay, &send1, now).unwrap();
         assert!(matches!(hint1, RpcPushHint::Message { seq: 1, .. }));
         let (send2, _) = signed_packet(
             &admin,
@@ -1143,7 +1148,7 @@ mod tests {
                 max_retries: None,
             },
         );
-        let (_, _, hint2) = handle_rpc_packet_with_push(&store, &relay, &send2, now).unwrap();
+        let (_, _, hint2, _) = handle_rpc_packet_with_push(&store, &relay, &send2, now).unwrap();
         assert_eq!(
             hint2,
             RpcPushHint::None,
@@ -1162,7 +1167,7 @@ mod tests {
                 e2ee: false,
             },
         );
-        let (_, _, dm_hint) = handle_rpc_packet_with_push(&store, &relay, &dm_pkt, now).unwrap();
+        let (_, _, dm_hint, _) = handle_rpc_packet_with_push(&store, &relay, &dm_pkt, now).unwrap();
         let dm_dirs = plan_event_directives(&db, &dm_hint, &sockets, now).unwrap();
         assert_eq!(dm_dirs.len(), 1);
         assert_eq!(
@@ -1206,7 +1211,7 @@ mod tests {
                 fingerprint: bot.public().fingerprint(),
             },
         );
-        let (_, _, rk_hint) =
+        let (_, _, rk_hint, _) =
             handle_rpc_packet_with_push(&store, &relay, &same_rekey, now).unwrap();
         let rk_dirs = plan_event_directives(&db, &rk_hint, &sockets, now).unwrap();
         assert_eq!(
@@ -1435,7 +1440,8 @@ mod tests {
                 max_retries: None,
             },
         );
-        let (_, _, send_hint) = handle_rpc_packet_with_push(&store, &relay, &msg_pkt, now).unwrap();
+        let (_, _, send_hint, _) =
+            handle_rpc_packet_with_push(&store, &relay, &msg_pkt, now).unwrap();
         assert!(matches!(send_hint, RpcPushHint::Message { .. }));
         let dirs = plan_event_directives(&CappedSqlDb(&db), &send_hint, &sockets, now).unwrap();
         assert_eq!(dirs.len(), 1);
@@ -1558,5 +1564,34 @@ mod tests {
             plan_sweep_alarm_update(None, now_ms, 181),
             SweepAlarmDecision::SetDelay(181)
         );
+
+        // R12A-3: Clock-skewed Deferred /v1/ws RPC returns retryable == true (for 1013 close),
+        // while invalid identity returns retryable == false (for 4003 close).
+        let (skew_rpc, _) = signed_packet(
+            &admin,
+            &relay.public(),
+            "admin",
+            &nonce(250),
+            now - 500,
+            Action::Rooms,
+        );
+        let (_, skew_ev, _, skew_retryable) =
+            handle_rpc_packet_with_push(&store, &relay, &skew_rpc, now).unwrap();
+        assert!(skew_ev.is_none());
+        assert!(skew_retryable);
+
+        let rogue = Identity::generate();
+        let (bad_rpc, _) = signed_packet(
+            &rogue,
+            &relay.public(),
+            "admin",
+            &nonce(251),
+            now,
+            Action::Rooms,
+        );
+        let (_, bad_ev, _, bad_retryable) =
+            handle_rpc_packet_with_push(&store, &relay, &bad_rpc, now).unwrap();
+        assert!(bad_ev.is_none());
+        assert!(!bad_retryable);
     }
 }

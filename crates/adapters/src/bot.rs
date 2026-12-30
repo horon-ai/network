@@ -360,6 +360,18 @@ impl std::fmt::Debug for SecretEnv {
     }
 }
 
+fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    opts.open(path)
+}
+
 impl SecretEnv {
     /// Constructs a `SecretEnv` directly from key/value pairs (useful for tests or callers).
     #[must_use]
@@ -405,7 +417,8 @@ impl SecretEnv {
             meta.len() <= MAX_ENV_FILE_BYTES,
             "bot env file exceeds {MAX_ENV_FILE_BYTES} bytes"
         );
-        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        let file = open_regular_nofollow(path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -543,7 +556,8 @@ pub fn load_bots_config(path: &Path) -> Result<BotConfigFile> {
         meta.len() <= MAX_BOTS_CONFIG_BYTES,
         "bot config exceeds {MAX_BOTS_CONFIG_BYTES} bytes"
     );
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let file =
+        open_regular_nofollow(path).with_context(|| format!("cannot open {}", path.display()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1669,9 +1683,8 @@ fn open_verified_private_file(path: &Path, append: bool, create_new: bool) -> Re
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options
-            .mode(0o600)
-            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        options.mode(0o600).custom_flags(flags);
     }
     let file = options
         .open(path)
@@ -1778,9 +1791,34 @@ fn tail_contains_delivery_id(
     if file_len == 0 {
         return Ok(false);
     }
-    let read_len = window.min(file_len);
-    let start = file_len.saturating_sub(read_len);
-    file.seek(SeekFrom::Start(start))?;
+    let initial_start = file_len.saturating_sub(window.min(file_len));
+    // If `initial_start` lands in the middle of a large JSONL record (e.g. up to 32 history
+    // messages with JSON escaping exceeding 512 KiB), align backwards up to 2 MiB to the previous
+    // newline boundary so the straddling record is parsed intact instead of being sliced in half.
+    const ALIGN_CHUNK: u64 = 64 * 1024;
+    const MAX_BACKWARD_LINE_ALIGN: u64 = 2 * 1024 * 1024;
+    let mut aligned_start = initial_start;
+    if initial_start > 0 {
+        let floor = initial_start.saturating_sub(MAX_BACKWARD_LINE_ALIGN);
+        let mut pos = initial_start;
+        aligned_start = floor;
+        while pos > floor {
+            let chunk_start = pos.saturating_sub(ALIGN_CHUNK).max(floor);
+            let chunk_len = pos - chunk_start;
+            file.seek(SeekFrom::Start(chunk_start))?;
+            let mut buf = Vec::with_capacity(chunk_len as usize);
+            std::io::Read::by_ref(file)
+                .take(chunk_len)
+                .read_to_end(&mut buf)?;
+            if let Some(nl) = buf.iter().rposition(|&b| b == b'\n') {
+                aligned_start = chunk_start + (nl as u64) + 1;
+                break;
+            }
+            pos = chunk_start;
+        }
+    }
+    let read_len = file_len.saturating_sub(aligned_start);
+    file.seek(SeekFrom::Start(aligned_start))?;
     let mut tail_bytes = Vec::new();
     std::io::Read::by_ref(file)
         .take(read_len)
@@ -2438,10 +2476,12 @@ fn is_windows_reserved_device_name(component: &str) -> bool {
 }
 
 fn validate_inbox_path(path: &Path, bot_name: &str) -> Result<()> {
+    let raw = path.to_string_lossy();
     ensure!(
         path.is_absolute()
             && path.file_name().is_some()
-            && !path.to_string_lossy().chars().any(char::is_control),
+            && !raw.ends_with(['/', '\\'])
+            && !raw.chars().any(char::is_control),
         "bot `{bot_name}` inbox path must be an absolute file path without control characters"
     );
     for comp in path.components() {

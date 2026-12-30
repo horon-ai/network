@@ -137,6 +137,12 @@ impl ProxyEnv {
     }
 }
 
+impl Drop for ProxyEnv {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
+    }
+}
+
 /// Underlying transport stream for a WebSocket connection.
 pub enum TunnelStream {
     /// Plain TCP connection (either direct or through an `http://` proxy).

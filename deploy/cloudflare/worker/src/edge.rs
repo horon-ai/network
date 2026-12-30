@@ -267,7 +267,7 @@ impl RelayObject {
     fn process_packet(
         &self,
         raw_packet: &[u8],
-    ) -> AnyResult<(Vec<u8>, Option<AuditEvent>, RpcPushHint)> {
+    ) -> AnyResult<(Vec<u8>, Option<AuditEvent>, RpcPushHint, bool)> {
         let secrets = self.ensure_ready()?;
         let db = DoSqlDb::new(&self.state);
         let store = CloudflareStore::initialized(&db, *secrets.store_key);
@@ -435,7 +435,7 @@ impl DurableObject for RelayObject {
                     return with_security_headers(Response::error("payload too large", 413)?);
                 }
                 match self.process_packet(&bytes) {
-                    Ok((reply, event, push_hint)) => {
+                    Ok((reply, event, push_hint, _retryable)) => {
                         self.notify_event_subscribers(&push_hint);
                         emit_audit_event(&self.env, event).await;
                         with_security_headers(Response::from_bytes(reply)?)
@@ -740,7 +740,7 @@ impl DurableObject for RelayObject {
             return Ok(());
         }
         match self.process_packet(&bytes) {
-            Ok((reply, event, push_hint)) => {
+            Ok((reply, event, push_hint, retryable)) => {
                 let mut actor_mismatch = false;
                 let mut schedule_rpc_idle_alarm = false;
                 if let Some(ref ev) = event {
@@ -788,7 +788,12 @@ impl DurableObject for RelayObject {
                 } else if actor_mismatch {
                     let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("actor mismatch"));
                 } else if !rpc_att.authenticated && event.is_none() {
-                    let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("unauthorized"));
+                    let (code, reason) = if retryable {
+                        (WS_CLOSE_TRY_AGAIN_LATER, "try again later")
+                    } else {
+                        (WS_CLOSE_UNAUTHORIZED, "unauthorized")
+                    };
+                    let _ = ws.close(Some(code), Some(reason));
                 }
                 // Notify/revoke subscribers AFTER delivering this RPC's own reply so self-Rekey
                 // or self-Revoke does not close the caller's socket before sending the response.

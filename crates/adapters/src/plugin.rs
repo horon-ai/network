@@ -62,11 +62,31 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
         !meta.file_type().is_symlink() && meta.is_file(),
         "plugin config must be a regular non-symlink file"
     );
-    let mut json = Vec::new();
-    tokio::fs::File::open(path)
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    let file = opts
+        .open(path)
         .await
-        .context("cannot open the plugin config")?
-        .take(MAX_CONFIG_BYTES + 1)
+        .context("cannot open the plugin config")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file
+            .metadata()
+            .await
+            .context("cannot inspect opened plugin config")?;
+        ensure!(
+            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+            "plugin config changed concurrently or resolved through symlink"
+        );
+    }
+    let mut json = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
         .read_to_end(&mut json)
         .await
         .context("cannot read the plugin config")?;

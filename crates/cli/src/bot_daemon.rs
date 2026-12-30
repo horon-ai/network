@@ -38,7 +38,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::{
@@ -685,7 +685,7 @@ pub fn read_logs(home: &Home, limit: usize) -> Result<Vec<Value>> {
         "bot daemon log must be a regular non-symlink file: {}",
         path.display()
     );
-    let mut file = File::open(&path)?;
+    let mut file = home::open_regular_nofollow(&path)?;
     let fmeta = file.metadata()?;
     #[cfg(unix)]
     {
@@ -723,7 +723,9 @@ pub fn read_logs(home: &Home, limit: usize) -> Result<Vec<Value>> {
 
 /// Reports live bot daemon lock state, last persisted `bot-status.json`, and OS service status.
 pub fn read_status(home: &Home, service_opts: &ServiceOptions) -> Result<Value> {
-    let lock_held = home.is_lock_held("bot-daemon.lock");
+    let lock_held = home
+        .lock_state("bot-daemon.lock")
+        .context("cannot inspect bot-daemon.lock")?;
     let status_path = home.path("bot-status.json");
     let mut status_val = match fs::symlink_metadata(&status_path) {
         Ok(_) => Some(home::read::<BotDaemonStatus>(&status_path)?),
@@ -1006,9 +1008,17 @@ pub async fn doctor_bots(
         }
     }
 
+    let lock_held = match home.lock_state("bot-daemon.lock") {
+        Ok(held) => held,
+        Err(err) => {
+            issues.push(format!("bot-daemon.lock is invalid or unreadable: {err:#}"));
+            false
+        }
+    };
+
     Ok(json!({
         "ok": issues.is_empty(),
-        "running": home.is_lock_held("bot-daemon.lock"),
+        "running": lock_held,
         "config": cfg_path,
         "env_file": env_path,
         "events_push": push_support,
@@ -4032,6 +4042,13 @@ async fn sync_bot_room(
                     None => Some(wait),
                 };
                 handled_in_slice += 1;
+                if !shared.persist_state_and_status() {
+                    return RoomSyncStatus {
+                        more_pending: false,
+                        retry_after: Some(Duration::from_secs(5)),
+                        unseeded: false,
+                    };
+                }
             }
             EventAction::Hold { retry_after } => {
                 let merged = match (deferred_retry_after, retry_after) {
@@ -4188,6 +4205,28 @@ async fn sync_bot_room(
                 {
                     Ok(task) => {
                         required_turn = parse_single_required_task_for_actor(&task, &ctx.actor);
+                        if required_turn.is_none()
+                            && let Some(wait) =
+                                required_task_claimed_wait(&task, &ctx.actor, ctx.relay_now())
+                        {
+                            pending_required
+                                .claimed_waits
+                                .entry(seq)
+                                .and_modify(|cur| *cur = (*cur).min(wait))
+                                .or_insert(wait);
+                            if spec.effective_reply_mode() == ReplyMode::Reply
+                                && !ctx.suppressed_required_turns.contains_key(&(
+                                    bot_name.to_owned(),
+                                    room.to_owned(),
+                                    seq,
+                                ))
+                            {
+                                deferred_retry_after = match deferred_retry_after {
+                                    Some(cur) => Some(cur.min(wait)),
+                                    None => Some(wait),
+                                };
+                            }
+                        }
                     }
                     Err(err) if is_auth_rejection(&err) => {
                         if dirty_cursor {
@@ -4371,6 +4410,31 @@ async fn sync_bot_room(
                             Ok(task) => {
                                 required_turn =
                                     parse_single_required_task_for_actor(&task, &ctx.actor);
+                                if required_turn.is_none()
+                                    && let Some(wait) = required_task_claimed_wait(
+                                        &task,
+                                        &ctx.actor,
+                                        ctx.relay_now(),
+                                    )
+                                {
+                                    pending_required
+                                        .claimed_waits
+                                        .entry(seq)
+                                        .and_modify(|cur| *cur = (*cur).min(wait))
+                                        .or_insert(wait);
+                                    if spec.effective_reply_mode() == ReplyMode::Reply
+                                        && !ctx.suppressed_required_turns.contains_key(&(
+                                            bot_name.to_owned(),
+                                            room.to_owned(),
+                                            seq,
+                                        ))
+                                    {
+                                        deferred_retry_after = match deferred_retry_after {
+                                            Some(cur) => Some(cur.min(wait)),
+                                            None => Some(wait),
+                                        };
+                                    }
+                                }
                                 required_turn.is_some()
                             }
                             Err(err) if is_auth_rejection(&err) => {
@@ -4429,6 +4493,28 @@ async fn sync_bot_room(
                 {
                     Ok(task) => {
                         required_turn = parse_single_required_task_for_actor(&task, &ctx.actor);
+                        if required_turn.is_none()
+                            && let Some(wait) =
+                                required_task_claimed_wait(&task, &ctx.actor, ctx.relay_now())
+                        {
+                            pending_required
+                                .claimed_waits
+                                .entry(seq)
+                                .and_modify(|cur| *cur = (*cur).min(wait))
+                                .or_insert(wait);
+                            if spec.effective_reply_mode() == ReplyMode::Reply
+                                && !ctx.suppressed_required_turns.contains_key(&(
+                                    bot_name.to_owned(),
+                                    room.to_owned(),
+                                    seq,
+                                ))
+                            {
+                                deferred_retry_after = match deferred_retry_after {
+                                    Some(cur) => Some(cur.min(wait)),
+                                    None => Some(wait),
+                                };
+                            }
+                        }
                     }
                     Err(err) if is_auth_rejection(&err) => {
                         if dirty_cursor {
@@ -4623,8 +4709,9 @@ async fn sync_bot_room(
                                                 SuppressionReason::Standard,
                                             ),
                                         );
-                                    } else if let Some(claimed) =
-                                        parse_claimed_required_task_for_actor(&task, &ctx.actor)
+                                    } else if attempts_override.is_some()
+                                        && let Some(claimed) =
+                                            parse_claimed_required_task_for_actor(&task, &ctx.actor)
                                     {
                                         ctx.record_suppressed_required_turn(
                                             bot_name,
@@ -5095,6 +5182,37 @@ async fn process_bot_event(
                     );
                     return ProcessResult::hold(Some(Duration::from_secs(2)));
                 }
+                if err.downcast_ref::<Rejected>().is_some_and(|r| {
+                    normalize_rejected_message(&r.0)
+                        .eq_ignore_ascii_case("already claimed this parent")
+                }) {
+                    match required_turn_retry_available(shared, ctx, &event.room, event.seq, false)
+                        .await
+                    {
+                        RequiredRetryState::ClaimedLeasePending(wait) => {
+                            shared.logger.log(
+                                "info",
+                                "claim_lease_pending_retry",
+                                Some(bot_name),
+                                Some(&spec.actor),
+                                Some(&event.room),
+                                Some(event.seq),
+                                Some("claimed_lease_pending"),
+                                Some(started.elapsed().as_millis() as u64),
+                                Some(&err_str),
+                            );
+                            return if ctx.auth_revoked {
+                                ProcessResult::hold(None)
+                            } else {
+                                ProcessResult::advance_and_retry_after(wait)
+                            };
+                        }
+                        RequiredRetryState::RetrySoon(delay) => {
+                            return ProcessResult::hold((!ctx.auth_revoked).then_some(delay));
+                        }
+                        RequiredRetryState::Exhausted => {}
+                    }
+                }
                 // Terminal relay policy denial (already claimed, stopped thread, budget/depth/policy,
                 // expired message): NOT an adapter failure and must never pause the bot.
                 if let Ok(mut st) = shared.state.lock() {
@@ -5480,7 +5598,14 @@ async fn process_bot_event(
                     Instant::now() + Duration::from_secs(spec.cooldown_secs),
                 );
             }
-            ProcessResult::advance()
+            if is_required_turn {
+                let wait = Duration::from_secs(121)
+                    .saturating_sub(claim_started.elapsed())
+                    .max(Duration::from_secs(5));
+                ProcessResult::advance_and_retry_after(wait)
+            } else {
+                ProcessResult::advance()
+            }
         }
         Some(BotOutcome::Ignore) => {
             let _ = finish_permit_with_retry(client, permit, false, shutdown_rx).await;
@@ -6145,7 +6270,7 @@ mod tests {
         Home::private_dir(&log_dir).unwrap();
         let log_path = log_dir.join("bot-daemon.jsonl");
         let pad = "x".repeat(500);
-        let mut f = File::create(&log_path).unwrap();
+        let mut f = std::fs::File::create(&log_path).unwrap();
         for idx in 0..4600usize {
             writeln!(f, "{{\"idx\":{idx},\"pad\":\"{pad}\"}}").unwrap();
         }
@@ -9503,6 +9628,274 @@ mod tests {
             attempts, 1,
             "polling_only rate-limit backoff must wait 10s instead of clamping to 250ms poll_interval (saw {attempts} Rooms attempts in 1.2s)"
         );
+
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn round12_already_claimed_lease_async_202_timer_and_fail_closed_locks() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+        let (_s_tx, mut s_rx) = watch::channel(false);
+
+        admin
+            .call(Action::Create {
+                room: "r12".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "r12".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join { room: "r12".into() })
+            .await
+            .unwrap();
+
+        // --- R12A-1: `already claimed this parent` on an active required turn must return
+        // `AdvanceAndRetryAfter(wait)` WITHOUT suppressing or marking processed.
+        let seq_preclaimed = admin
+            .call(Action::Send {
+                room: "r12".into(),
+                text: "preclaimed required turn".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: Some(vec!["bot".into()]),
+                no_require: false,
+                deadline: Some(300),
+                max_retries: Some(2),
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        let _held_lease = bot_client
+            .call(Action::Claim {
+                room: "r12".into(),
+                parent: seq_preclaimed,
+                kind: "reply".into(),
+            })
+            .await
+            .unwrap();
+
+        let (wh_202_url, wh_202_srv) =
+            spawn_webhook_responder(202, r#"{"accepted":true}"#.to_owned()).await;
+        let spec = BotSpec {
+            enabled: true,
+            actor: "bot".into(),
+            rooms: vec!["r12".into()],
+            exclude_rooms: vec![],
+            driver: BotDriver::Webhook {
+                url: wh_202_url,
+                auth_bearer_env: None,
+                hmac_secret_env: None,
+                headers_env: BTreeMap::new(),
+            },
+            reply_mode: Some(ReplyMode::Reply),
+            trigger: TriggerMode::Human,
+            start_mode: StartMode::Beginning,
+            system_prompt: None,
+            context_messages: 4,
+            timeout_secs: 5,
+            max_retries: 0,
+            retry_backoff_secs: 1,
+            cooldown_secs: 0,
+            max_consecutive_failures: 5,
+        };
+        let shared = test_shared_runtime(&relay.home);
+        let mut ctx = ActorContext::new(
+            "bot".into(),
+            Some(relay.home.local_client("bot").unwrap()),
+            vec![("b12".into(), spec.clone())],
+            None,
+            true,
+        );
+        ctx.refresh_relay_clock().await;
+        ctx.refresh_agents(true).await;
+        ctx.refresh_rooms(&shared).await.unwrap();
+
+        let direct_ev = BotEvent {
+            bot_name: "b12".into(),
+            bot_actor: "bot".into(),
+            room: "r12".into(),
+            seq: seq_preclaimed,
+            thread: seq_preclaimed,
+            parent: None,
+            sender: "admin".into(),
+            text: "preclaimed required turn".into(),
+            time: Some(now()),
+            e2ee: false,
+            permit: None,
+            retry_epoch: None,
+            system_prompt: None,
+            history: Vec::new(),
+        };
+        let preclaimed_res = Box::pin(process_bot_event(
+            &shared, &mut ctx, "b12", &spec, &direct_ev, &mut s_rx,
+        ))
+        .await;
+        match preclaimed_res.action {
+            EventAction::AdvanceAndRetryAfter(wait) => {
+                assert!(
+                    wait >= Duration::from_secs(5) && wait <= Duration::from_secs(125),
+                    "unexpected claimed lease wait: {wait:?}"
+                );
+            }
+            _ => panic!(
+                "expected AdvanceAndRetryAfter when Claim hits already-claimed required lease"
+            ),
+        }
+        assert!(
+            matches!(preclaimed_res.suppression, RequiredTurnSuppression::None),
+            "already-claimed required turn must NOT suppress future retry after lease expiry"
+        );
+        let was_processed = shared
+            .state
+            .lock()
+            .unwrap()
+            .bots
+            .get("b12")
+            .is_some_and(|b| b.has_processed(&format!("r12:{seq_preclaimed}")));
+        assert!(
+            !was_processed,
+            "already-claimed required turn must NOT be recorded as processed"
+        );
+
+        // --- R12A-2: Reply-mode async `202` (`BotOutcome::Notified`) on a required turn must
+        // immediately arm a ~121s lease-expiry retry timer on `sync_single_room` return.
+        admin
+            .call(Action::Create {
+                room: "r12async".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "r12async".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join {
+                room: "r12async".into(),
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Send {
+                room: "r12async".into(),
+                text: "async 202 required".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: Some(vec!["bot".into()]),
+                no_require: false,
+                deadline: Some(300),
+                max_retries: Some(2),
+            })
+            .await
+            .unwrap();
+        let mut async_spec = spec.clone();
+        async_spec.rooms = vec!["r12async".into()];
+        let async_shared = test_shared_runtime(&relay.home);
+        let mut async_ctx = ActorContext::new(
+            "bot".into(),
+            Some(relay.home.local_client("bot").unwrap()),
+            vec![("async12".into(), async_spec)],
+            None,
+            true,
+        );
+        async_ctx.refresh_relay_clock().await;
+        async_ctx.refresh_agents(true).await;
+        async_ctx.refresh_rooms(&async_shared).await.unwrap();
+        let async_st =
+            sync_single_room(&async_shared, &mut async_ctx, "r12async", &mut s_rx, true).await;
+        assert!(
+            async_st
+                .retry_after
+                .is_some_and(|d| d >= Duration::from_secs(5) && d <= Duration::from_secs(125)),
+            "async 202 handoff on required turn must immediately arm lease-expiry timer, got {:?}",
+            async_st.retry_after
+        );
+        wh_202_srv.abort();
+
+        // --- R12B-1 & R12B-8: Fail-closed lock checks on symlink lock files & logs/ 0700 preflight.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lock_dir = tempfile::tempdir().unwrap();
+            let lock_home = Home(lock_dir.path().join("h"));
+            lock_home.prepare().unwrap();
+            let decoy = lock_dir.path().join("decoy");
+            std::fs::write(&decoy, "").unwrap();
+            std::os::unix::fs::symlink(&decoy, lock_home.path("daemon.lock")).unwrap();
+            assert!(
+                !lock_home.is_daemon_stopped(),
+                "symlink daemon.lock must fail closed (is_daemon_stopped == false)"
+            );
+            std::os::unix::fs::symlink(&decoy, lock_home.path("bot-daemon.lock")).unwrap();
+            assert!(
+                read_status(&lock_home, &ServiceOptions::default()).is_err(),
+                "read_status must reject symlink bot-daemon.lock"
+            );
+            assert!(
+                crate::service::uninstall_managed_if_present(&lock_home).is_err(),
+                "uninstall_managed_if_present must fail closed on symlink bot-daemon.lock"
+            );
+            let doc = doctor_bots(&lock_home, None, &ServiceOptions::default())
+                .await
+                .unwrap();
+            assert_eq!(doc["ok"], false);
+            assert!(
+                doc["issues"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|i| i.as_str().unwrap_or("").contains("bot-daemon.lock")),
+                "doctor must report symlink bot-daemon.lock issue: {doc}"
+            );
+
+            // R12B-8: `logs/` with 0755 permissions must be rejected by preflight before setup.
+            let logs_dir = lock_home.path("logs");
+            std::fs::create_dir_all(&logs_dir).unwrap();
+            std::fs::set_permissions(&logs_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let pf_err =
+                crate::service::validate_install_preflight(&lock_home, &ServiceOptions::default())
+                    .unwrap_err();
+            assert!(
+                format!("{pf_err:#}").contains("chmod 700"),
+                "preflight must reject group/world-readable logs/ dir, got: {pf_err:#}"
+            );
+        }
 
         relay.shutdown().await;
     }

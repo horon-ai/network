@@ -38,6 +38,15 @@ fn parse_loopback_control_addr(raw: &str) -> Result<SocketAddr> {
 }
 
 fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> Result<Vec<u8>> {
+    read_bounded_regular_file_checked(path, max_bytes, label, false)
+}
+
+fn read_bounded_regular_file_checked(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+    require_private: bool,
+) -> Result<Vec<u8>> {
     let meta =
         fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
     ensure!(
@@ -45,14 +54,42 @@ fn read_bounded_regular_file(path: &Path, max_bytes: usize, label: &str) -> Resu
         "{label} must be a regular non-symlink file: {}",
         path.display()
     );
+    #[cfg(unix)]
+    if require_private {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "{label} {} must be owner-only (chmod 600)",
+            path.display()
+        );
+    }
+    #[cfg(not(unix))]
+    let _ = require_private;
     ensure!(
         meta.len() <= max_bytes as u64,
         "{label} exceeds {max_bytes} bytes"
     );
+    let file = home::open_regular_nofollow(path)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fmeta = file.metadata()?;
+        ensure!(
+            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+            "{label} changed concurrently or resolved through symlink: {}",
+            path.display()
+        );
+        if require_private {
+            ensure!(
+                fmeta.permissions().mode() & 0o077 == 0,
+                "{label} {} must be owner-only (chmod 600)",
+                path.display()
+            );
+        }
+    }
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(max_bytes));
-    File::open(path)
-        .with_context(|| format!("cannot read {}", path.display()))?
-        .take(max_bytes as u64 + 1)
+    file.take(max_bytes as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("cannot read {}", path.display()))?;
     ensure!(
@@ -69,9 +106,19 @@ fn read_bounded_log_prefix(path: &Path, max_bytes: usize) -> String {
     if meta.file_type().is_symlink() || !meta.is_file() {
         return String::new();
     }
-    let Ok(file) = File::open(path) else {
+    let Ok(file) = home::open_regular_nofollow(path) else {
         return String::new();
     };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fmeta) = file.metadata() else {
+            return String::new();
+        };
+        if !fmeta.is_file() || fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+            return String::new();
+        }
+    }
     let mut bytes = Vec::new();
     let _ = file.take(max_bytes as u64).read_to_end(&mut bytes);
     String::from_utf8_lossy(&bytes).chars().take(1024).collect()
@@ -342,10 +389,11 @@ pub fn sign_manifest_file(
         );
     }
     let manifest: ReleaseManifest = home::read(manifest_path)?;
-    let key_bytes = Zeroizing::new(read_bounded_regular_file(
+    let key_bytes = Zeroizing::new(read_bounded_regular_file_checked(
         key_path,
         64 * 1024,
         "release signing key",
+        true,
     )?);
     let signer: Identity =
         serde_json::from_slice(&key_bytes).context("invalid release signing identity key JSON")?;
@@ -1070,12 +1118,22 @@ async fn apply_and_handover(
 
 fn restart_bot_service_after_upgrade(home: &Home, offline: bool) -> Option<Value> {
     let opts = crate::service::ServiceOptions::default();
-    let running = home.is_lock_held("bot-daemon.lock");
-    if !running {
-        return None;
-    }
     let info = crate::service::service_info(home, &opts);
     let installed = info["installed"] == true;
+    match home.lock_state("bot-daemon.lock") {
+        Ok(false) => return None,
+        Ok(true) => {}
+        Err(err) => {
+            return Some(json!({
+                "restarted": false,
+                "installed": installed,
+                "running": Value::Null,
+                "warning": format!(
+                    "cannot inspect bot-daemon.lock ({err:#}); verify and restart the bot daemon manually"
+                ),
+            }));
+        }
+    }
     if offline {
         return Some(json!({
             "restarted": false,

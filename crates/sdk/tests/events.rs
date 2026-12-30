@@ -857,8 +857,10 @@ async fn events_works_through_custom_ca_and_http_connect_proxy_and_rejects_untru
         relay: relay.relay_pub.clone(),
     };
     let proxy_env = ProxyEnv {
+        http_proxy: None,
         https_proxy: Some(format!("http://{proxy_addr}")),
-        ..Default::default()
+        all_proxy: None,
+        no_proxy: None,
     };
 
     // Without trusting the custom CA, connection must fail closed.

@@ -38,8 +38,9 @@ impl Agent {
         );
         #[cfg(windows)]
         {
-            // Stay safely below Windows CreateProcessW's 32,767 UTF-16 character limit.
-            message.encode_utf16().count() <= 28_000
+            // Stay safely below Windows CreateProcessW's 32,767 UTF-16 character limit after
+            // Win32 CommandLineToArgvW quoting and backslash/quote escaping expansion.
+            win32_quoted_arg_utf16_len(&message) <= 28_000
         }
         #[cfg(not(windows))]
         {
@@ -131,6 +132,46 @@ impl Agent {
     }
 }
 
+/// Computes the exact UTF-16 code unit length of `arg` after Win32 `CommandLineToArgvW`
+/// quoting and `\"` / trailing-backslash escaping (matching Rust `std::process::Command`).
+#[cfg(any(windows, test))]
+#[must_use]
+fn win32_quoted_arg_utf16_len(arg: &str) -> usize {
+    let needs_quotes = arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+    let mut len = if needs_quotes { 2 } else { 0 };
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+                len += 1;
+            }
+            '"' => {
+                // Every immediately preceding backslash is doubled, plus one backslash before `"`.
+                len += backslashes + 2;
+                backslashes = 0;
+            }
+            _ => {
+                backslashes = 0;
+                len += ch.len_utf16();
+            }
+        }
+    }
+    if needs_quotes {
+        // Trailing backslashes immediately before the closing `"` are doubled.
+        len += backslashes;
+    }
+    len
+}
+
+#[cfg(unix)]
+const PROXY_CASE_PAIRS: &[(&str, &str)] = &[
+    ("HTTP_PROXY", "http_proxy"),
+    ("HTTPS_PROXY", "https_proxy"),
+    ("ALL_PROXY", "all_proxy"),
+    ("NO_PROXY", "no_proxy"),
+];
+
 fn is_blocked_env(name: &str) -> bool {
     [
         "HORON_NETWORK_",
@@ -161,6 +202,23 @@ fn command_with_env(
     }
     for (name, value) in extra_env {
         if !is_blocked_env(name) {
+            #[cfg(unix)]
+            for &(upper, lower) in PROXY_CASE_PAIRS {
+                let counterpart = if name == upper {
+                    Some(lower)
+                } else if name == lower {
+                    Some(upper)
+                } else {
+                    None
+                };
+                if let Some(other) = counterpart
+                    && std::env::var(other)
+                        .ok()
+                        .is_some_and(|v| v.trim().is_empty())
+                {
+                    command.env_remove(other);
+                }
+            }
             command.env(name, value.as_str());
         }
     }
@@ -359,5 +417,16 @@ mod tests {
         for allowed in ["PATH", "HOME", "HORON_HOME", "HORON_AGENT_MEMORY_BACKEND"] {
             assert!(!is_blocked_env(allowed), "should keep {allowed}");
         }
+    }
+
+    #[test]
+    fn win32_quoted_arg_utf16_len_accounts_for_quote_and_backslash_expansion() {
+        assert_eq!(win32_quoted_arg_utf16_len(""), 2);
+        assert_eq!(win32_quoted_arg_utf16_len("hello"), 5);
+        // `a\"b\` -> `"a\\\"b\\"` = 10 UTF-16 code units.
+        assert_eq!(win32_quoted_arg_utf16_len(r#"a\"b\"#), 10);
+        let heavy_quotes = "\"".repeat(18_000);
+        assert_eq!(win32_quoted_arg_utf16_len(&heavy_quotes), 36_002);
+        assert!(win32_quoted_arg_utf16_len(&heavy_quotes) > 28_000);
     }
 }
