@@ -1444,20 +1444,27 @@ impl ContextTx<'_> {
             Vec::new()
         };
 
-        let orig_deadline_secs: Option<i64> = if stored_task.is_some() {
-            self.db
-                .prepare_cached(
-                    "SELECT detail FROM policy_audit \
-                     WHERE room=?1 AND scope='message' AND target_seq=?2 AND change='require' \
-                     ORDER BY seq ASC LIMIT 1",
-                )?
-                .query_row(params![room, seq], |r| r.get::<_, String>(0))
-                .optional()?
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|v| v.get("deadline_secs").and_then(Value::as_i64))
-        } else {
-            None
-        };
+        let (orig_deadline_secs, orig_max_retries): (Option<i64>, Option<i64>) =
+            if stored_task.is_some() {
+                self.db
+                    .prepare_cached(
+                        "SELECT detail FROM policy_audit \
+                         WHERE room=?1 AND scope='message' AND target_seq=?2 AND change='require' \
+                         ORDER BY seq ASC LIMIT 1",
+                    )?
+                    .query_row(params![room, seq], |r| r.get::<_, String>(0))
+                    .optional()?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .map(|v| {
+                        (
+                            v.get("deadline_secs").and_then(Value::as_i64),
+                            v.get("max_retries").and_then(Value::as_i64),
+                        )
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
 
         let deadline_matches = |d: i64, created_at: i64, deadline: i64| -> bool {
             if let Some(orig) = orig_deadline_secs {
@@ -1479,7 +1486,9 @@ impl ContextTx<'_> {
                     && opts
                         .deadline
                         .is_none_or(|d| deadline_matches(d, *created_at, *deadline))
-                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                    && opts
+                        .max_retries
+                        .is_none_or(|r| r == orig_max_retries.unwrap_or(*max_retries)),
                 "message ID reused with different content"
             );
         } else if let Some(req_actors) = parsed_require {
@@ -1492,7 +1501,9 @@ impl ContextTx<'_> {
                     && opts
                         .deadline
                         .is_none_or(|d| deadline_matches(d, *created_at, *deadline))
-                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                    && opts
+                        .max_retries
+                        .is_none_or(|r| r == orig_max_retries.unwrap_or(*max_retries)),
                 "message ID reused with different content"
             );
         } else if opts.no_require {
@@ -1511,7 +1522,9 @@ impl ContextTx<'_> {
                     && opts
                         .deadline
                         .is_none_or(|d| deadline_matches(d, *created_at, *deadline))
-                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                    && opts
+                        .max_retries
+                        .is_none_or(|r| r == orig_max_retries.unwrap_or(*max_retries)),
                 "message ID reused with different content"
             );
             if mode == "explicit" {

@@ -4928,3 +4928,368 @@ fn duplicate_send_accepts_identical_clamped_retry_after_approve_tightens_ttl() {
         );
     }
 }
+
+#[test]
+fn pre_round2_v4_upgrade_backfills_permits_required_for_active_and_completed_turns() {
+    for user_version in [4i64, 3i64] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(format!("pre-r2-v{user_version}.db"));
+        let store_key = [19; 32];
+
+        let (req_active_seq, p0, p1, req_done_seq) = {
+            let mut db = Store::init(&path, store_key, &key("admin")).unwrap();
+            call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+            for i in 0..5 {
+                let id = format!("bot{i}");
+                call(
+                    &mut db,
+                    "admin",
+                    100,
+                    json!({"op":"register","id":id,"fingerprint":key(&id),"capability":"chat"}),
+                )
+                .unwrap();
+                call(
+                    &mut db,
+                    "admin",
+                    100,
+                    json!({"op":"invite","room":"r","peer":id}),
+                )
+                .unwrap();
+                call(&mut db, &id, 100, json!({"op":"join","room":"r"})).unwrap();
+            }
+
+            // Parent A: 2 active claimed required permits (max_retries=2 -> 4 total required slots -> circuit threshold max(2, 4+1) = 5).
+            let active = call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"send","room":"r","text":"active required parent","id":"r4-1-active","require":["bot0","bot1"],"max_retries":2,"deadline":300}),
+            )
+            .unwrap();
+            let active_seq = active["seq"].as_i64().unwrap();
+            let p0 = call(&mut db, "bot0", 101, claim(active_seq)).unwrap()["permit"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let p1 = call(&mut db, "bot1", 101, claim(active_seq)).unwrap()["permit"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            // Parent B: 4 completed required permits on another parent.
+            let done = call(
+                &mut db,
+                "admin",
+                102,
+                json!({"op":"send","room":"r","text":"completed required parent","id":"r4-1-done","require":["bot0","bot1","bot2","bot3"],"deadline":300}),
+            )
+            .unwrap();
+            let done_seq = done["seq"].as_i64().unwrap();
+            let replies = [
+                "amber ledger verified cleanly",
+                "beryl routing synced properly",
+                "cobalt snapshot digest passed",
+                "dune replication lag normal",
+            ];
+            for (i, text) in replies.into_iter().enumerate() {
+                let who = format!("bot{i}");
+                let p = call(&mut db, &who, 104, claim(done_seq)).unwrap()["permit"]
+                    .as_str()
+                    .unwrap()
+                    .to_owned();
+                call(
+                    &mut db,
+                    &who,
+                    104,
+                    json!({"op":"send","room":"r","parent":done_seq,"permit":p,"text":text,"id":format!("r4-1-ans-{i}")}),
+                )
+                .unwrap();
+            }
+
+            (active_seq, p0, p1, done_seq)
+        };
+
+        // Downgrade ONLY `permits` to pre-Round-2 v4 schema (has `attempt`, lacks `required`), preserving rows + required tables.
+        {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute_batch(&format!(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TABLE permits_old(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt));
+                 INSERT INTO permits_old(id,actor,root,parent,kind,stamp,status,attempt)
+                   SELECT id,actor,root,parent,kind,stamp,status,attempt FROM permits;
+                 DROP TABLE permits;
+                 ALTER TABLE permits_old RENAME TO permits;
+                 CREATE INDEX spending ON permits(root,actor,stamp);
+                 CREATE INDEX open_permits ON permits(actor,status) WHERE status = 'open';
+                 CREATE UNIQUE INDEX permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';
+                 PRAGMA user_version = {user_version};
+                 PRAGMA foreign_keys = ON;"
+            ))
+            .unwrap();
+        }
+
+        let mut loaded = Store::load(&path, store_key).unwrap();
+
+        // 1. Finish(p0, failed=true) transitions bot0's required_turns from 'claimed' to 'pending'.
+        call(
+            &mut loaded,
+            "bot0",
+            110,
+            json!({"op":"finish","permit":p0,"failed":true}),
+        )
+        .unwrap();
+        let st1 = call(
+            &mut loaded,
+            "admin",
+            110,
+            json!({"op":"required_status","room":"r","message":req_active_seq}),
+        )
+        .unwrap();
+        let turns1 = st1["turns"].as_array().unwrap();
+        let bot0_t1 = turns1.iter().find(|t| t["actor"] == "bot0").unwrap();
+        let bot1_t1 = turns1.iter().find(|t| t["actor"] == "bot1").unwrap();
+        assert_eq!(
+            bot0_t1["status"], "pending",
+            "v={user_version}: bot0 must transition to pending: {st1}"
+        );
+        assert_eq!(
+            bot0_t1["last_error"], "attempt failed; retry available",
+            "v={user_version}: bot0 must transition via required finish, not permit-revoked fallback: {st1}"
+        );
+        assert_eq!(
+            bot1_t1["status"], "claimed",
+            "v={user_version}: bot1 still claimed: {st1}"
+        );
+
+        // 2. Finish(p1, failed=true) does NOT trip thread circuit (required=1 threshold = max(2, 4+1) = 5).
+        let f1 = call(
+            &mut loaded,
+            "bot1",
+            111,
+            json!({"op":"finish","permit":p1,"failed":true}),
+        )
+        .unwrap();
+        assert_eq!(f1["ok"], true, "v={user_version}: finish p1 returned: {f1}");
+        let st2 = call(
+            &mut loaded,
+            "admin",
+            111,
+            json!({"op":"required_status","room":"r","message":req_active_seq}),
+        )
+        .unwrap();
+        let turns2 = st2["turns"].as_array().unwrap();
+        for actor in ["bot0", "bot1"] {
+            let turn = turns2.iter().find(|t| t["actor"] == actor).unwrap();
+            assert_eq!(
+                turn["status"], "pending",
+                "v={user_version}: {actor} must be pending: {st2}"
+            );
+            assert_eq!(
+                turn["last_error"], "attempt failed; retry available",
+                "v={user_version}: {actor} last_error mismatch: {st2}"
+            );
+        }
+        assert_eq!(st2["pending"], json!(["bot0", "bot1"]));
+        let room_st = call(&mut loaded, "admin", 111, json!({"op":"status","room":"r"})).unwrap();
+        let active_row = room_st
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["root"] == req_active_seq)
+            .unwrap();
+        assert!(
+            active_row["alert"].is_null(),
+            "v={user_version}: active required thread tripped circuit: {active_row}"
+        );
+        let p0_retry = call(&mut loaded, "bot0", 113, claim(req_active_seq)).unwrap();
+        assert!(
+            p0_retry["permit"].is_string(),
+            "v={user_version}: bot0 should be able to re-claim after failure: {p0_retry}"
+        );
+
+        // 3. Non-required claim on parent with 4 completed required permits does NOT trip fan-out limit.
+        let opt_claim = call(&mut loaded, "bot4", 112, claim(req_done_seq)).unwrap();
+        assert!(
+            opt_claim["permit"].is_string(),
+            "v={user_version}: optional claim on completed required parent failed: {opt_claim}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_send_verifies_original_max_retries_after_retry_required_bump() {
+    let (_dir, mut db) = room(1);
+
+    // Explicit `require`: send with max_retries=1, fail, RetryRequired bumps 1 -> 2.
+    let send_explicit = json!({
+        "op": "send",
+        "room": "r",
+        "text": "explicit retry dup check",
+        "id": "dup-mr",
+        "require": ["bot0"],
+        "deadline": 300,
+        "max_retries": 1
+    });
+    let first = call(&mut db, "admin", 100, send_explicit.clone()).unwrap();
+    let seq = first["seq"].as_i64().unwrap();
+    assert_eq!(first["required"]["max_retries"], 1);
+
+    let p0 = call(&mut db, "bot0", 101, claim(seq)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        102,
+        json!({"op":"finish","permit":p0["permit"],"failed":true}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        105,
+        json!({"op":"retry_required","room":"r","seq":seq,"actor":"bot0"}),
+    )
+    .unwrap();
+
+    // Identical retry with original max_retries=1 succeeds as duplicate with live max_retries=2.
+    let dup = call(&mut db, "admin", 106, send_explicit).unwrap();
+    assert_eq!(dup["duplicate"], true);
+    assert_eq!(dup["seq"], seq);
+    assert_eq!(dup["required"]["max_retries"], 2);
+    assert_eq!(dup["required"]["actors"], json!(["bot0"]));
+
+    // Retrying with mutated max_retries=2 must be rejected.
+    let bad = call(
+        &mut db,
+        "admin",
+        107,
+        json!({
+            "op": "send",
+            "room": "r",
+            "text": "explicit retry dup check",
+            "id": "dup-mr",
+            "require": ["bot0"],
+            "deadline": 300,
+            "max_retries": 2
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        bad.to_string()
+            .contains("message ID reused with different content"),
+        "expected reuse rejection for max_retries=2, got: {bad}"
+    );
+
+    // `require_all` branch: same lifecycle.
+    let send_all = json!({
+        "op": "send",
+        "room": "r",
+        "text": "require_all retry dup check",
+        "id": "dup-mr-all",
+        "require_all": true,
+        "deadline": 300,
+        "max_retries": 1
+    });
+    let first_all = call(&mut db, "admin", 120, send_all.clone()).unwrap();
+    let seq_all = first_all["seq"].as_i64().unwrap();
+    let p_all = call(&mut db, "bot0", 121, claim(seq_all)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        122,
+        json!({"op":"finish","permit":p_all["permit"],"failed":true}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        125,
+        json!({"op":"retry_required","room":"r","seq":seq_all,"actor":"bot0"}),
+    )
+    .unwrap();
+
+    let dup_all = call(&mut db, "admin", 126, send_all).unwrap();
+    assert_eq!(dup_all["duplicate"], true);
+    assert_eq!(dup_all["seq"], seq_all);
+    assert_eq!(dup_all["required"]["max_retries"], 2);
+    let bad_all = call(
+        &mut db,
+        "admin",
+        127,
+        json!({
+            "op": "send",
+            "room": "r",
+            "text": "require_all retry dup check",
+            "id": "dup-mr-all",
+            "require_all": true,
+            "deadline": 300,
+            "max_retries": 2
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        bad_all
+            .to_string()
+            .contains("message ID reused with different content"),
+        "expected reuse rejection for require_all max_retries=2, got: {bad_all}"
+    );
+
+    // `inherits_room_require` branch: room default require + explicit max_retries=1 override.
+    call(
+        &mut db,
+        "admin",
+        140,
+        json!({"op":"set_policy","room":"r","require":["bot0"],"deadline":300,"max_retries":2}),
+    )
+    .unwrap();
+    let send_inh = json!({
+        "op": "send",
+        "room": "r",
+        "text": "inherited retry dup check",
+        "id": "dup-mr-inh",
+        "deadline": 300,
+        "max_retries": 1
+    });
+    let first_inh = call(&mut db, "admin", 141, send_inh.clone()).unwrap();
+    let seq_inh = first_inh["seq"].as_i64().unwrap();
+    assert_eq!(first_inh["required"]["max_retries"], 1);
+    let p_inh = call(&mut db, "bot0", 142, claim(seq_inh)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        143,
+        json!({"op":"finish","permit":p_inh["permit"],"failed":true}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        145,
+        json!({"op":"retry_required","room":"r","seq":seq_inh,"actor":"bot0"}),
+    )
+    .unwrap();
+
+    let dup_inh = call(&mut db, "admin", 146, send_inh).unwrap();
+    assert_eq!(dup_inh["duplicate"], true);
+    assert_eq!(dup_inh["seq"], seq_inh);
+    assert_eq!(dup_inh["required"]["max_retries"], 2);
+    let bad_inh = call(
+        &mut db,
+        "admin",
+        147,
+        json!({
+            "op": "send",
+            "room": "r",
+            "text": "inherited retry dup check",
+            "id": "dup-mr-inh",
+            "deadline": 300,
+            "max_retries": 2
+        }),
+    )
+    .unwrap_err();
+    assert!(
+        bad_inh
+            .to_string()
+            .contains("message ID reused with different content"),
+        "expected reuse rejection for inherited max_retries=2, got: {bad_inh}"
+    );
+}

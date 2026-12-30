@@ -65,12 +65,34 @@ CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 
 CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';
 ";
 
+const BACKFILL_PERMITS_REQUIRED_SQL: &str = "
+UPDATE permits SET required = 1
+WHERE kind = 'reply' AND (
+  id IN (SELECT last_permit FROM required_turns WHERE last_permit IS NOT NULL)
+  OR EXISTS (
+    SELECT 1
+    FROM required_turns rt
+    JOIN required_tasks tk ON tk.target_seq = rt.target_seq
+    WHERE rt.target_seq = permits.parent
+      AND rt.actor = permits.actor
+      AND (
+        permits.attempt > 1
+        OR (rt.last_permit IS NOT NULL AND permits.stamp >= tk.created_at)
+        OR (
+          rt.last_permit IS NOT NULL
+          AND (SELECT count(*) FROM permits p2 WHERE p2.parent = permits.parent AND p2.actor = permits.actor AND p2.kind = 'reply') <= rt.attempts
+        )
+      )
+  )
+)
+";
+
 fn add_column_if_missing(
     tx: &rusqlite::Transaction<'_>,
     table: &str,
     column: &str,
     definition: &str,
-) -> Result<()> {
+) -> Result<bool> {
     let exists: bool = tx
         .prepare(&format!(
             "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
@@ -81,6 +103,19 @@ fn add_column_if_missing(
             &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
             [],
         )?;
+        return Ok(true);
+    }
+    Ok(false)
+}
+
+fn backfill_permits_required(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let tables: i64 = tx.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('required_tasks', 'required_turns')",
+        [],
+        |r| r.get(0),
+    )?;
+    if tables == 2 {
+        tx.execute(BACKFILL_PERMITS_REQUIRED_SQL, [])?;
     }
     Ok(())
 }
@@ -154,12 +189,14 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
             return Ok(());
         }
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        add_column_if_missing(
+        if add_column_if_missing(
             &tx,
             "permits",
             "required",
             "INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
-        )?;
+        )? {
+            backfill_permits_required(&tx)?;
+        }
         tx.commit()?;
         return Ok(());
     }
@@ -190,12 +227,14 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
         if !has_attempt {
             tx.execute_batch(MIGRATION_V4_REBUILD_PERMITS)?;
         } else {
-            add_column_if_missing(
+            if add_column_if_missing(
                 &tx,
                 "permits",
                 "required",
                 "INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
-            )?;
+            )? {
+                backfill_permits_required(&tx)?;
+            }
             tx.execute_batch(
                 "CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';",
             )?;

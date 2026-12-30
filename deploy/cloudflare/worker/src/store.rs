@@ -235,6 +235,43 @@ pub struct ApplyOutput {
     pub audit_event: Option<AuditEvent>,
 }
 
+const BACKFILL_PERMITS_REQUIRED_SQL: &str = "
+UPDATE permits SET required = 1
+WHERE kind = 'reply' AND (
+  id IN (SELECT last_permit FROM required_turns WHERE last_permit IS NOT NULL)
+  OR EXISTS (
+    SELECT 1
+    FROM required_turns rt
+    JOIN required_tasks tk ON tk.target_seq = rt.target_seq
+    WHERE rt.target_seq = permits.parent
+      AND rt.actor = permits.actor
+      AND (
+        permits.attempt > 1
+        OR (rt.last_permit IS NOT NULL AND permits.stamp >= tk.created_at)
+        OR (
+          rt.last_permit IS NOT NULL
+          AND (SELECT count(*) FROM permits p2 WHERE p2.parent = permits.parent AND p2.actor = permits.actor AND p2.kind = 'reply') <= rt.attempts
+        )
+      )
+  )
+)
+";
+
+fn backfill_permits_required<D: SqlDb>(db: &D) -> Result<()> {
+    let tables = db
+        .exec(
+            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('required_tasks', 'required_turns')",
+            &[],
+        )?
+        .single()?
+        .col(0)?
+        .as_i64()?;
+    if tables == 2 {
+        db.exec(BACKFILL_PERMITS_REQUIRED_SQL, &[])?;
+    }
+    Ok(())
+}
+
 pub struct CloudflareStore<'a, D: SqlDb> {
     db: &'a D,
     key: Zeroizing<[u8; 32]>,
@@ -283,6 +320,7 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
                         "ALTER TABLE permits ADD COLUMN required INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
                         &[],
                     )?;
+                    backfill_permits_required(db)?;
                 }
             }
             Ok(())
@@ -2526,22 +2564,29 @@ impl<D: SqlDb> ContextOp<'_, D> {
             Vec::new()
         };
 
-        let orig_deadline_secs: Option<i64> = if stored_task.is_some() {
-            self.db
-                .exec(
-                    "SELECT detail FROM policy_audit \
-                     WHERE room=?1 AND scope='message' AND target_seq=?2 AND change='require' \
-                     ORDER BY seq ASC LIMIT 1",
-                    &[SqlVal::from(room), SqlVal::from(seq)],
-                )?
-                .optional()
-                .map(|r| r.col(0)?.as_str().map(str::to_owned))
-                .transpose()?
-                .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
-                .and_then(|v| v.get("deadline_secs").and_then(Value::as_i64))
-        } else {
-            None
-        };
+        let (orig_deadline_secs, orig_max_retries): (Option<i64>, Option<i64>) =
+            if stored_task.is_some() {
+                self.db
+                    .exec(
+                        "SELECT detail FROM policy_audit \
+                         WHERE room=?1 AND scope='message' AND target_seq=?2 AND change='require' \
+                         ORDER BY seq ASC LIMIT 1",
+                        &[SqlVal::from(room), SqlVal::from(seq)],
+                    )?
+                    .optional()
+                    .map(|r| r.col(0)?.as_str().map(str::to_owned))
+                    .transpose()?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .map(|v| {
+                        (
+                            v.get("deadline_secs").and_then(Value::as_i64),
+                            v.get("max_retries").and_then(Value::as_i64),
+                        )
+                    })
+                    .unwrap_or((None, None))
+            } else {
+                (None, None)
+            };
 
         let deadline_matches = |d: i64, created_at: i64, deadline: i64| -> bool {
             if let Some(orig) = orig_deadline_secs {
@@ -2563,7 +2608,9 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     && opts
                         .deadline
                         .is_none_or(|d| deadline_matches(d, *created_at, *deadline))
-                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                    && opts
+                        .max_retries
+                        .is_none_or(|r| r == orig_max_retries.unwrap_or(*max_retries)),
                 "message ID reused with different content"
             );
         } else if let Some(req_actors) = parsed_require {
@@ -2576,7 +2623,9 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     && opts
                         .deadline
                         .is_none_or(|d| deadline_matches(d, *created_at, *deadline))
-                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                    && opts
+                        .max_retries
+                        .is_none_or(|r| r == orig_max_retries.unwrap_or(*max_retries)),
                 "message ID reused with different content"
             );
         } else if opts.no_require {
@@ -2595,7 +2644,9 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     && opts
                         .deadline
                         .is_none_or(|d| deadline_matches(d, *created_at, *deadline))
-                    && opts.max_retries.is_none_or(|r| r == *max_retries),
+                    && opts
+                        .max_retries
+                        .is_none_or(|r| r == orig_max_retries.unwrap_or(*max_retries)),
                 "message ID reused with different content"
             );
             if mode == "explicit" {
@@ -9561,5 +9612,503 @@ mod tests {
                 "deadline={bad_deadline} got: {m2_bad}"
             );
         }
+    }
+
+    #[test]
+    fn round4_bug_r4_1_pre_round2_v4_backfill_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bots: Vec<Identity> = (0..5).map(|_| Identity::generate()).collect();
+        let ts = 1_760_200_000i64;
+
+        let (req_active_seq, p0, p1, req_done_seq) = {
+            let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+            for (i, bot) in bots.iter().enumerate() {
+                sealed_json(
+                    &store,
+                    &relay,
+                    &admin,
+                    "admin",
+                    json!({"op":"register","id":format!("bot{i}"),"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                    ts,
+                );
+            }
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"create","room":"r"}),
+                ts,
+            );
+            for (i, bot) in bots.iter().enumerate() {
+                let id = format!("bot{i}");
+                sealed_json(
+                    &store,
+                    &relay,
+                    &admin,
+                    "admin",
+                    json!({"op":"invite","room":"r","peer":id}),
+                    ts,
+                );
+                sealed_json(
+                    &store,
+                    &relay,
+                    bot,
+                    &id,
+                    json!({"op":"join","room":"r"}),
+                    ts,
+                );
+            }
+
+            // Parent A: 2 active claimed required permits (max_retries=2 -> 4 slots -> circuit threshold 5).
+            let (active_res, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"send","room":"r","text":"worker active required","id":"r4-1-w-active","require":["bot0","bot1"],"max_retries":2,"deadline":300}),
+                ts,
+            );
+            let active_seq = active_res["result"]["seq"].as_i64().unwrap();
+            let (p0_res, _) = sealed_json(
+                &store,
+                &relay,
+                &bots[0],
+                "bot0",
+                json!({"op":"claim","room":"r","parent":active_seq,"kind":"reply"}),
+                ts + 1,
+            );
+            let p0 = p0_res["result"]["permit"].as_str().unwrap().to_owned();
+            let (p1_res, _) = sealed_json(
+                &store,
+                &relay,
+                &bots[1],
+                "bot1",
+                json!({"op":"claim","room":"r","parent":active_seq,"kind":"reply"}),
+                ts + 1,
+            );
+            let p1 = p1_res["result"]["permit"].as_str().unwrap().to_owned();
+
+            // Parent B: 4 completed required permits on another parent.
+            let (done_res, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"send","room":"r","text":"worker completed required","id":"r4-1-w-done","require":["bot0","bot1","bot2","bot3"],"deadline":300}),
+                ts + 2,
+            );
+            let done_seq = done_res["result"]["seq"].as_i64().unwrap();
+            let replies = [
+                "amber worker ledger verified cleanly",
+                "beryl worker routing synced properly",
+                "cobalt worker snapshot digest passed",
+                "dune worker replication lag normal",
+            ];
+            for (i, text) in replies.into_iter().enumerate() {
+                let who = format!("bot{i}");
+                let (p_res, _) = sealed_json(
+                    &store,
+                    &relay,
+                    &bots[i],
+                    &who,
+                    json!({"op":"claim","room":"r","parent":done_seq,"kind":"reply"}),
+                    ts + 4,
+                );
+                assert!(
+                    p_res["result"]["permit"].is_string(),
+                    "bot{i} claim failed: {p_res}"
+                );
+                let (s_res, _) = sealed_json(
+                    &store,
+                    &relay,
+                    &bots[i],
+                    &who,
+                    json!({"op":"send","room":"r","parent":done_seq,"permit":p_res["result"]["permit"],"text":text,"id":format!("r4-1-w-ans-{i}")}),
+                    ts + 4,
+                );
+                assert!(
+                    s_res["result"]["seq"].is_i64(),
+                    "bot{i} send failed: {s_res}"
+                );
+            }
+            (active_seq, p0, p1, done_seq)
+        };
+
+        // Downgrade ONLY `permits` to pre-Round-2 v4 schema (`attempt` without `required`).
+        for stmt in [
+            "PRAGMA foreign_keys = OFF",
+            "CREATE TABLE permits_old(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt))",
+            "INSERT INTO permits_old(id,actor,root,parent,kind,stamp,status,attempt) SELECT id,actor,root,parent,kind,stamp,status,attempt FROM permits",
+            "DROP TABLE permits",
+            "ALTER TABLE permits_old RENAME TO permits",
+            "CREATE INDEX spending ON permits(root,actor,stamp)",
+            "CREATE INDEX open_permits ON permits(actor,status) WHERE status = 'open'",
+            "CREATE UNIQUE INDEX permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open'",
+            "PRAGMA user_version = 4",
+            "PRAGMA foreign_keys = ON",
+        ] {
+            db.exec(stmt, &[]).unwrap();
+        }
+
+        // Reopen via CloudflareStore::init — must add `required` AND backfill existing required permits.
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+
+        // 1. Finish(p0, failed=true) transitions bot0's required_turns from 'claimed' to 'pending'.
+        let (f0, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"finish","permit":p0,"failed":true}),
+            ts + 10,
+        );
+        assert_eq!(f0["result"]["ok"], true, "finish p0 failed: {f0}");
+        let (st1, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":req_active_seq}),
+            ts + 10,
+        );
+        let turns1 = st1["result"]["turns"].as_array().unwrap();
+        let bot0_t1 = turns1.iter().find(|t| t["actor"] == "bot0").unwrap();
+        let bot1_t1 = turns1.iter().find(|t| t["actor"] == "bot1").unwrap();
+        assert_eq!(
+            bot0_t1["status"], "pending",
+            "bot0 must transition to pending: {st1}"
+        );
+        assert_eq!(
+            bot0_t1["last_error"], "attempt failed; retry available",
+            "bot0 must transition via required finish, not permit-revoked fallback: {st1}"
+        );
+        assert_eq!(
+            bot1_t1["status"], "claimed",
+            "bot1 must still be claimed: {st1}"
+        );
+
+        // 2. Finish(p1, failed=true) does NOT trip thread circuit (required=1 threshold = max(2, 4+1) = 5).
+        let (f1, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"finish","permit":p1,"failed":true}),
+            ts + 11,
+        );
+        assert_eq!(f1["result"]["ok"], true, "finish p1 tripped circuit: {f1}");
+        let (st2, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":req_active_seq}),
+            ts + 11,
+        );
+        let turns2 = st2["result"]["turns"].as_array().unwrap();
+        for actor in ["bot0", "bot1"] {
+            let turn = turns2.iter().find(|t| t["actor"] == actor).unwrap();
+            assert_eq!(turn["status"], "pending", "{actor} must be pending: {st2}");
+            assert_eq!(
+                turn["last_error"], "attempt failed; retry available",
+                "{actor} last_error mismatch: {st2}"
+            );
+        }
+        assert_eq!(st2["result"]["pending"], json!(["bot0", "bot1"]));
+        let (room_st, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"status","room":"r"}),
+            ts + 11,
+        );
+        let active_row = room_st["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["root"] == req_active_seq)
+            .unwrap();
+        assert!(
+            active_row["alert"].is_null(),
+            "active required thread tripped circuit: {active_row}"
+        );
+        let (p0_retry, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"r","parent":req_active_seq,"kind":"reply"}),
+            ts + 13,
+        );
+        assert!(
+            p0_retry["result"]["permit"].is_string(),
+            "bot0 re-claim failed: {p0_retry}"
+        );
+
+        // 3. Non-required claim on parent with 4 completed required permits does NOT trip fan-out limit.
+        let (opt_claim, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[4],
+            "bot4",
+            json!({"op":"claim","room":"r","parent":req_done_seq,"kind":"reply"}),
+            ts + 12,
+        );
+        assert!(
+            opt_claim["result"]["permit"].is_string(),
+            "optional claim on completed required parent failed: {opt_claim}"
+        );
+    }
+
+    #[test]
+    fn round4_bug_r4_2_duplicate_send_max_retries_after_retry_required_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let bot0 = Identity::generate();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+        let ts = 1_760_300_000i64;
+
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"register","id":"bot0","fingerprint":bot0.public().fingerprint(),"capability":"chat"}),
+            ts,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            ts,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"invite","room":"r","peer":"bot0"}),
+            ts,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"join","room":"r"}),
+            ts,
+        );
+
+        // Explicit `require` branch.
+        let send_explicit = json!({
+            "op": "send",
+            "room": "r",
+            "text": "worker explicit retry dup",
+            "id": "dup-mr",
+            "require": ["bot0"],
+            "deadline": 300,
+            "max_retries": 1
+        });
+        let (first, _) = sealed_json(&store, &relay, &admin, "admin", send_explicit.clone(), ts);
+        let seq = first["result"]["seq"].as_i64().unwrap();
+        assert_eq!(first["result"]["required"]["max_retries"], 1);
+        let (p0, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+            ts + 1,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"finish","permit":p0["result"]["permit"],"failed":true}),
+            ts + 2,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"retry_required","room":"r","seq":seq,"actor":"bot0"}),
+            ts + 5,
+        );
+
+        let (dup, _) = sealed_json(&store, &relay, &admin, "admin", send_explicit, ts + 6);
+        assert_eq!(dup["result"]["duplicate"], true, "{dup}");
+        assert_eq!(dup["result"]["seq"], seq);
+        assert_eq!(dup["result"]["required"]["max_retries"], 2);
+        let (bad, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({
+                "op": "send",
+                "room": "r",
+                "text": "worker explicit retry dup",
+                "id": "dup-mr",
+                "require": ["bot0"],
+                "deadline": 300,
+                "max_retries": 2
+            }),
+            ts + 7,
+        );
+        assert!(
+            bad["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("message ID reused with different content"),
+            "expected reuse rejection for max_retries=2, got: {bad}"
+        );
+
+        // `require_all` branch.
+        let send_all = json!({
+            "op": "send",
+            "room": "r",
+            "text": "worker require_all retry dup",
+            "id": "dup-mr-all",
+            "require_all": true,
+            "deadline": 300,
+            "max_retries": 1
+        });
+        let (first_all, _) =
+            sealed_json(&store, &relay, &admin, "admin", send_all.clone(), ts + 20);
+        let seq_all = first_all["result"]["seq"].as_i64().unwrap();
+        let (p_all, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq_all,"kind":"reply"}),
+            ts + 21,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"finish","permit":p_all["result"]["permit"],"failed":true}),
+            ts + 22,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"retry_required","room":"r","seq":seq_all,"actor":"bot0"}),
+            ts + 25,
+        );
+        let (dup_all, _) = sealed_json(&store, &relay, &admin, "admin", send_all, ts + 26);
+        assert_eq!(dup_all["result"]["duplicate"], true, "{dup_all}");
+        assert_eq!(dup_all["result"]["seq"], seq_all);
+        assert_eq!(dup_all["result"]["required"]["max_retries"], 2);
+        let (bad_all, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({
+                "op": "send",
+                "room": "r",
+                "text": "worker require_all retry dup",
+                "id": "dup-mr-all",
+                "require_all": true,
+                "deadline": 300,
+                "max_retries": 2
+            }),
+            ts + 27,
+        );
+        assert!(
+            bad_all["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("message ID reused with different content"),
+            "expected reuse rejection for require_all max_retries=2, got: {bad_all}"
+        );
+
+        // `inherits_room_require` branch.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"r","require":["bot0"],"deadline":300,"max_retries":2}),
+            ts + 40,
+        );
+        let send_inh = json!({
+            "op": "send",
+            "room": "r",
+            "text": "worker inherited retry dup",
+            "id": "dup-mr-inh",
+            "deadline": 300,
+            "max_retries": 1
+        });
+        let (first_inh, _) =
+            sealed_json(&store, &relay, &admin, "admin", send_inh.clone(), ts + 41);
+        let seq_inh = first_inh["result"]["seq"].as_i64().unwrap();
+        let (p_inh, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq_inh,"kind":"reply"}),
+            ts + 42,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"finish","permit":p_inh["result"]["permit"],"failed":true}),
+            ts + 43,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"retry_required","room":"r","seq":seq_inh,"actor":"bot0"}),
+            ts + 45,
+        );
+        let (dup_inh, _) = sealed_json(&store, &relay, &admin, "admin", send_inh, ts + 46);
+        assert_eq!(dup_inh["result"]["duplicate"], true, "{dup_inh}");
+        assert_eq!(dup_inh["result"]["seq"], seq_inh);
+        assert_eq!(dup_inh["result"]["required"]["max_retries"], 2);
+        let (bad_inh, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({
+                "op": "send",
+                "room": "r",
+                "text": "worker inherited retry dup",
+                "id": "dup-mr-inh",
+                "deadline": 300,
+                "max_retries": 2
+            }),
+            ts + 47,
+        );
+        assert!(
+            bad_inh["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("message ID reused with different content"),
+            "expected reuse rejection for inherited max_retries=2, got: {bad_inh}"
+        );
     }
 }
