@@ -25,7 +25,8 @@
     "crons": ["0 */6 * * *"]
   },
   "vars": {
-    "HORON_RELAY_OBJECT_NAME": "primary"
+    "HORON_RELAY_OBJECT_NAME": "primary",
+    "HORON_BACKUP_RETENTION": "30"
   }
   // Optional Cloudflare bindings (uncomment after provisioning resources in your account):
   //

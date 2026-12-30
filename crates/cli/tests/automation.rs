@@ -670,12 +670,36 @@ fn cli_e2ee_room_create_sync_keys_and_history_work_end_to_end() {
     assert_eq!(keys["e2ee"], true);
     assert_eq!(keys["epoch"], 1);
 
-    // Confirm raw relay database on disk never stores the E2EE plaintext.
+    // Offline outbox queueing and flush transparently encrypt E2EE messages upon reconnect.
+    let offline_secret = "OFFLINE-OUTBOX-E2EE-SECRET-4419";
+    n.ok(&["shutdown"]);
+    let queued = n.ok(&[
+        "send",
+        "vault",
+        offline_secret,
+        "--id",
+        "cli-e2ee-offline-1",
+    ]);
+    assert!(queued["queued"].is_string());
+    n.ok(&["start"]);
+    assert_eq!(n.ok(&["doctor"])["outbox_pending"], 1);
+    let flushed = n.ok(&["flush"]);
+    assert_eq!(flushed["sent"], 1);
+    assert_eq!(n.ok(&["doctor"])["outbox_pending"], 0);
+
+    let omp_after_flush = n.ok(&["--as", "omp", "history", "vault", "--after", "1"]);
+    assert_eq!(omp_after_flush[0]["e2ee"], true);
+    assert_eq!(omp_after_flush[0]["decrypted"], true);
+    assert_eq!(omp_after_flush[0]["untrusted"]["text"], offline_secret);
+
+    // Confirm raw relay database on disk never stores any E2EE plaintext.
     let raw_db = fs::read(n.home.join("network.db")).unwrap();
-    assert!(
-        !raw_db.windows(secret.len()).any(|w| w == secret.as_bytes()),
-        "raw network.db must not contain E2EE plaintext"
-    );
+    for text in [secret, offline_secret] {
+        assert!(
+            !raw_db.windows(text.len()).any(|w| w == text.as_bytes()),
+            "raw network.db must not contain E2EE plaintext {text}"
+        );
+    }
 }
 
 #[cfg(unix)]
