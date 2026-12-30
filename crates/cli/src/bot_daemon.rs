@@ -24,8 +24,8 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use horon_network_adapters::bot::{
     BotConfigFile, BotEvent, BotOutcome, BotSpec, ContextMessage, PermanentInputError, ReplyMode,
-    SecretEnv, StartMode, TriggerMode, invoke_bot, load_bots_config, preset_bot, required_env_vars,
-    validate_bots_config, validate_invocation, validate_room_name,
+    SecretEnv, StartMode, TriggerMode, invoke_bot, load_bots_config, preset_bot_in_home,
+    required_env_vars, validate_bots_config, validate_invocation, validate_room_name,
 };
 use horon_network_core::valid_id;
 use horon_network_sdk::{
@@ -53,6 +53,8 @@ const BOT_STATE_VERSION: u32 = 1;
 const MAX_LEDGER_ENTRIES: usize = 1024;
 /// Stay strictly below `home::MAX_LOCAL_JSON_BYTES` (1 MiB) so `bot-state.json` never fails reload.
 const MAX_STATE_JSON_BYTES: usize = 480 * 1024;
+/// Stay strictly below `home::MAX_LOCAL_JSON_BYTES` (1 MiB) so `bot-status.json` never breaks `bot status`.
+const MAX_STATUS_JSON_BYTES: usize = 512 * 1024;
 const MAX_STATUS_CURSORS_PER_BOT: usize = 256;
 const MAX_REPLY_TEXT_BYTES: usize = 8192;
 const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
@@ -542,7 +544,27 @@ fn save_status(home: &Home, status: &BotDaemonStatus) -> Result<()> {
             live.cursors.pop_first();
         }
     }
-    let bytes = serde_json::to_vec(&bounded)?;
+    let mut bytes = serde_json::to_vec(&bounded)?;
+    // Enforce a total serialized byte budget strictly below `home::MAX_LOCAL_JSON_BYTES` (1 MiB)
+    // even when many bots track up to 256 long DM room names simultaneously.
+    while bytes.len() > MAX_STATUS_JSON_BYTES {
+        let Some(widest_bot) = bounded
+            .bots
+            .iter()
+            .filter(|(_, live)| !live.cursors.is_empty())
+            .max_by_key(|(_, live)| live.cursors.len())
+            .map(|(name, _)| name.clone())
+        else {
+            break;
+        };
+        if let Some(live) = bounded.bots.get_mut(&widest_bot) {
+            let drop_n = (live.cursors.len() / 2).max(1);
+            for _ in 0..drop_n {
+                live.cursors.pop_first();
+            }
+        }
+        bytes = serde_json::to_vec(&bounded)?;
+    }
     home::save(&home.path("bot-status.json"), &bytes, true)
 }
 
@@ -587,10 +609,8 @@ pub fn init_bot_config(
     force: bool,
 ) -> Result<Value> {
     home.prepare()?;
-    let (bot_name, mut spec) = preset_bot(preset, actor, rooms)?;
-    if let horon_network_adapters::bot::BotDriver::Inbox { ref mut path, .. } = spec.driver {
-        *path = home.path("inbox").join(format!("{bot_name}.jsonl"));
-    }
+    let inbox_dir = home.path("inbox");
+    let (bot_name, spec) = preset_bot_in_home(preset, actor, rooms, Some(&inbox_dir))?;
     let cfg_path = config_path_for(home, config_override);
     let mut cfg = match fs::symlink_metadata(&cfg_path) {
         Ok(_) => load_bots_config(&cfg_path)?,
@@ -621,8 +641,14 @@ pub fn init_bot_config(
 }
 
 /// Renders a bot preset JSON snippet and required `bot.env` variables without writing files.
-pub fn render_template(preset: &str, actor: &str, rooms: Vec<String>) -> Result<Value> {
-    let (bot_name, spec) = preset_bot(preset, actor, rooms)?;
+pub fn render_template(
+    home: &Home,
+    preset: &str,
+    actor: &str,
+    rooms: Vec<String>,
+) -> Result<Value> {
+    let inbox_dir = home.path("inbox");
+    let (bot_name, spec) = preset_bot_in_home(preset, actor, rooms, Some(&inbox_dir))?;
     let req_vars = required_env_vars(&spec);
     let mut cfg = BotConfigFile::default();
     cfg.bots.insert(bot_name.clone(), spec);
@@ -762,6 +788,19 @@ pub async fn doctor_bots(
             SecretEnv::default()
         }
     };
+    if let Err(err) = load_state(home) {
+        issues.push(format!("bot-state.json error: {err:#}"));
+    }
+    let status_path = home.path("bot-status.json");
+    match fs::symlink_metadata(&status_path) {
+        Ok(_) => {
+            if let Err(err) = home::read::<BotDaemonStatus>(&status_path) {
+                issues.push(format!("bot-status.json error: {err:#}"));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => issues.push(format!("bot-status.json error: {err}")),
+    }
     let (ca_env, proxy_env, url_override) = merged_network_env(&secret_env);
     let endpoint = match home.resolved_endpoint(url_override.as_deref()) {
         Ok(ep) => Some(ep),
@@ -1094,8 +1133,11 @@ pub async fn run_daemon_with_shutdown(
     let logger = DaemonLogger::new(home)?;
 
     let mut state = load_state(home)?;
-    // Prune dead bots removed/renamed from bots.json so bot-state.json stays bounded across years.
-    state.bots.retain(|name, _| cfg.bots.contains_key(name));
+    // Prune dead bots removed/renamed from the default `bots.json` so `bot-state.json` stays
+    // bounded across years, while preserving default cursors when running an ad-hoc `--config`.
+    if opts.config_path.is_none() {
+        state.bots.retain(|name, _| cfg.bots.contains_key(name));
+    }
     // On fresh daemon startup, reset transient pause state so restarting after fixing a broken
     // adapter or rekeying an actor immediately resumes catching up from frozen cursors.
     for (name, spec) in &cfg.bots {
@@ -1125,7 +1167,13 @@ pub async fn run_daemon_with_shutdown(
             .push((name, spec));
     }
 
-    type ActorGroup = (String, Option<Client>, Vec<(String, BotSpec)>, bool);
+    type ActorGroup = (
+        String,
+        Option<Client>,
+        Vec<(String, BotSpec)>,
+        bool,
+        Option<i64>,
+    );
     let mut actor_clients: Vec<ActorGroup> = Vec::new();
     let multi_actor_live = !opts.once && by_actor.len() > 1;
     for (actor, bots) in by_actor {
@@ -1156,7 +1204,7 @@ pub async fn run_daemon_with_shutdown(
                     None,
                     Some(&reason),
                 );
-                actor_clients.push((actor, None, bots, true));
+                actor_clients.push((actor, None, bots, true, None));
                 continue;
             }
             Err(err) => return Err(err),
@@ -1167,7 +1215,8 @@ pub async fn run_daemon_with_shutdown(
                     st["human"] == false,
                     "bot actor `{actor}` is a human account; bots must use a dedicated non-human agent key"
                 );
-                actor_clients.push((actor, Some(client), bots, false));
+                let relay_time = st["time"].as_i64();
+                actor_clients.push((actor, Some(client), bots, false, relay_time));
             }
             Err(err) if multi_actor_live && is_auth_rejection(&err) => {
                 let reason = format!("relay rejected actor `{actor}` at startup: {err:#}");
@@ -1189,7 +1238,7 @@ pub async fn run_daemon_with_shutdown(
                     None,
                     Some(&reason),
                 );
-                actor_clients.push((actor, Some(client), bots, true));
+                actor_clients.push((actor, Some(client), bots, true, None));
             }
             Err(err) => {
                 return Err(err).with_context(|| {
@@ -1302,7 +1351,7 @@ pub async fn run_daemon_with_shutdown(
     );
 
     let mut handles = Vec::with_capacity(actor_clients.len());
-    for (actor, client, bots, initially_paused) in actor_clients {
+    for (actor, client, bots, initially_paused, initial_relay_time) in actor_clients {
         let shared_bg = Arc::clone(&shared);
         let shutdown_bg = shutdown_rx.clone();
         let once = opts.once;
@@ -1313,6 +1362,7 @@ pub async fn run_daemon_with_shutdown(
                 client,
                 bots,
                 initially_paused,
+                initial_relay_time,
                 shutdown_bg,
                 once,
             )
@@ -1396,6 +1446,9 @@ struct ActorContext {
     bot_cooldown_until: HashMap<String, Instant>,
     /// Round-robin rotation offset for fair multi-room syncing.
     room_rr_offset: usize,
+    /// Last observed relay server timestamp paired with monotonic `Instant` so cutoff timestamps
+    /// stay aligned with relay `row["time"]` even under ±90s clock skew or backward NTP jumps.
+    relay_clock: Option<(i64, Instant)>,
     /// Set to `true` whenever an RPC encounters `is_auth_rejection` mid-sync.
     auth_revoked: bool,
 }
@@ -1413,7 +1466,11 @@ fn cap_timestamp_map(map: &mut HashMap<String, i64>, limit: usize) {
 }
 
 impl ActorContext {
-    fn new(client: Option<Client>, bots: Vec<(String, BotSpec)>) -> Self {
+    fn new(
+        client: Option<Client>,
+        bots: Vec<(String, BotSpec)>,
+        initial_relay_time: Option<i64>,
+    ) -> Self {
         Self {
             client,
             bots,
@@ -1426,7 +1483,28 @@ impl ActorContext {
             context_cache: HashMap::new(),
             bot_cooldown_until: HashMap::new(),
             room_rr_offset: 0,
+            relay_clock: initial_relay_time.map(|ts| (ts, Instant::now())),
             auth_revoked: false,
+        }
+    }
+
+    fn update_relay_clock(&mut self, relay_time: i64) {
+        self.relay_clock = Some((relay_time, Instant::now()));
+    }
+
+    fn relay_now(&self) -> i64 {
+        match self.relay_clock {
+            Some((ts, synced_at)) => ts.saturating_add(synced_at.elapsed().as_secs() as i64),
+            None => now(),
+        }
+    }
+
+    async fn refresh_relay_clock(&mut self) {
+        if let Ok(client) = self.client_ref()
+            && let Ok(st) = client.call(Action::Status { room: None }).await
+            && let Some(ts) = st["time"].as_i64()
+        {
+            self.update_relay_clock(ts);
         }
     }
 
@@ -1448,7 +1526,7 @@ impl ActorContext {
                 }
             }
         }
-        let ts_now = now();
+        let ts_now = self.relay_now();
         let mut promoted_rooms = Vec::new();
         for (room, role) in &next {
             match self.room_roles.get(room) {
@@ -1644,25 +1722,27 @@ fn bot_watches_room(spec: &BotSpec, room: &str) -> bool {
     spec.rooms.is_empty() || spec.rooms.iter().any(|r| r == room)
 }
 
-async fn verify_non_human_actor(client: &Client, actor: &str) -> Result<()> {
+async fn verify_non_human_actor(client: &Client, actor: &str) -> Result<Option<i64>> {
     let st = client.call(Action::Status { room: None }).await?;
     ensure!(
         st["human"] == false,
         "bot actor `{actor}` is a human account; bots must use a dedicated non-human agent key"
     );
-    Ok(())
+    Ok(st["time"].as_i64())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_actor_supervisor(
     shared: Arc<SharedRuntime>,
     actor: String,
     client: Option<Client>,
     bots: Vec<(String, BotSpec)>,
     initially_paused: bool,
+    initial_relay_time: Option<i64>,
     mut shutdown_rx: watch::Receiver<bool>,
     once: bool,
 ) {
-    let mut ctx = ActorContext::new(client, bots);
+    let mut ctx = ActorContext::new(client, bots, initial_relay_time);
     let mut non_human_verified = !initially_paused;
     if non_human_verified {
         ctx.refresh_agents(true).await;
@@ -1741,7 +1821,10 @@ async fn run_actor_supervisor(
                         }
                     };
                     match verify_non_human_actor(&fresh_client, &actor).await {
-                        Ok(()) => {
+                        Ok(relay_time) => {
+                            if let Some(ts) = relay_time {
+                                ctx.update_relay_clock(ts);
+                            }
                             ctx.client = Some(fresh_client);
                             non_human_verified = true;
                             ctx.auth_revoked = false;
@@ -1756,7 +1839,11 @@ async fn run_actor_supervisor(
                     }
                 }
                 shared.set_actor_stream_mode(&actor, "poll_fallback");
+                if shared.state_persist_failed.load(Ordering::SeqCst) {
+                    shared.persist_state_and_status();
+                }
                 if last_reconcile.elapsed() >= shared.reconcile_interval {
+                    ctx.refresh_relay_clock().await;
                     ctx.refresh_agents(false).await;
                     last_reconcile = Instant::now();
                 }
@@ -1764,7 +1851,8 @@ async fn run_actor_supervisor(
                     Ok(()) => {
                         clear_actor_auth_pause(&shared, &ctx.bots);
                         shared.set_actor_stream_mode(&actor, "poll_fallback");
-                        sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
+                        let sync_res =
+                            sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
                         if ctx.auth_revoked {
                             non_human_verified = false;
                             ctx.auth_revoked = false;
@@ -1772,7 +1860,9 @@ async fn run_actor_supervisor(
                             wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
                             continue;
                         }
-                        ctx.initial_rooms_seeded = true;
+                        if sync_res.all_cursors_seeded {
+                            ctx.initial_rooms_seeded = true;
+                        }
                     }
                     Err(err) if is_auth_rejection(&err) => {
                         non_human_verified = false;
@@ -1861,7 +1951,10 @@ async fn run_actor_supervisor(
                 };
                 if !non_human_verified {
                     match verify_non_human_actor(&fresh_client, &actor).await {
-                        Ok(()) => {
+                        Ok(relay_time) => {
+                            if let Some(ts) = relay_time {
+                                ctx.update_relay_clock(ts);
+                            }
                             non_human_verified = true;
                         }
                         Err(err) => {
@@ -1886,6 +1979,9 @@ async fn run_actor_supervisor(
                     }
                 }
                 ctx.client = Some(fresh_client);
+                if ctx.relay_clock.is_none() {
+                    ctx.refresh_relay_clock().await;
+                }
                 ctx.auth_revoked = false;
                 clear_actor_auth_pause(&shared, &ctx.bots);
                 shared.set_actor_stream_mode(&actor, "push");
@@ -1984,9 +2080,22 @@ async fn run_actor_supervisor(
                 ctx.update_rooms_from_value(&initial_rooms, &shared);
                 ctx.refresh_agents(false).await;
                 // Catch up any messages that arrived while offline or reconnecting.
-                let mut held_retry_at =
-                    sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
-                ctx.initial_rooms_seeded = true;
+                let init_sync = sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
+                let mut held_retry_at = init_sync.retry_after;
+                if !init_sync.more_pending.is_empty()
+                    && let Ok(mut guard) = wake_state.lock()
+                {
+                    for r in init_sync.more_pending {
+                        if guard.rooms.len() >= 256 {
+                            guard.resync = true;
+                            break;
+                        }
+                        guard.rooms.insert(r);
+                    }
+                }
+                if init_sync.all_cursors_seeded {
+                    ctx.initial_rooms_seeded = true;
+                }
                 if ctx.auth_revoked {
                     non_human_verified = false;
                     ctx.auth_revoked = false;
@@ -2097,19 +2206,34 @@ async fn run_actor_supervisor(
                     if retry_due {
                         held_retry_at = None;
                     }
+                    if (reconcile_due || retry_due)
+                        && shared.state_persist_failed.load(Ordering::SeqCst)
+                        && !shared.persist_state_and_status()
+                    {
+                        held_retry_at = merge_retry_instant(
+                            held_retry_at,
+                            Some(Instant::now() + Duration::from_secs(5)),
+                        );
+                    }
 
                     if reconcile_due || pending_resync || needs_resync || retry_due {
                         if reconcile_due {
                             last_reconcile = Instant::now();
+                            ctx.refresh_relay_clock().await;
                             ctx.refresh_agents(false).await;
                         }
-                        match ctx.refresh_rooms(&shared).await {
+                        let reenqueue_rooms = match ctx.refresh_rooms(&shared).await {
                             Ok(()) => {
                                 needs_resync = false;
-                                let next_retry =
+                                let sync_res =
                                     sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false)
                                         .await;
-                                held_retry_at = merge_retry_instant(held_retry_at, next_retry);
+                                held_retry_at =
+                                    merge_retry_instant(held_retry_at, sync_res.retry_after);
+                                if sync_res.all_cursors_seeded {
+                                    ctx.initial_rooms_seeded = true;
+                                }
+                                sync_res.more_pending
                             }
                             Err(err) if is_auth_rejection(&err) => {
                                 non_human_verified = false;
@@ -2128,10 +2252,23 @@ async fn run_actor_supervisor(
                                 // Retain resync retry while syncing ALL known rooms so 257th+
                                 // rooms in a burst are never dropped during transient Rooms errors.
                                 needs_resync = true;
-                                let next_retry =
+                                let sync_res =
                                     sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false)
                                         .await;
-                                held_retry_at = merge_retry_instant(held_retry_at, next_retry);
+                                held_retry_at =
+                                    merge_retry_instant(held_retry_at, sync_res.retry_after);
+                                sync_res.more_pending
+                            }
+                        };
+                        if !reenqueue_rooms.is_empty()
+                            && let Ok(mut guard) = wake_state.lock()
+                        {
+                            for r in reenqueue_rooms {
+                                if guard.rooms.len() >= 256 {
+                                    guard.resync = true;
+                                    break;
+                                }
+                                guard.rooms.insert(r);
                             }
                         }
                     } else if !pending_rooms.is_empty() {
@@ -2333,6 +2470,14 @@ fn merge_retry_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant
 struct RoomSyncStatus {
     more_pending: bool,
     retry_after: Option<Duration>,
+    unseeded: bool,
+}
+
+#[derive(Default)]
+struct SyncAllResult {
+    retry_after: Option<Instant>,
+    more_pending: Vec<String>,
+    all_cursors_seeded: bool,
 }
 
 async fn wait_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, dur: Duration) {
@@ -2354,6 +2499,11 @@ fn pause_actor_bots(
     if let Ok(mut st) = shared.state.lock() {
         for (name, _) in bots {
             let entry = st.bots.entry(name.clone()).or_default();
+            // Do not overwrite an already-tripped adapter failure circuit breaker with an auth
+            // pause; otherwise recovering auth would silently unpause a broken adapter.
+            if auth_paused && entry.paused && !entry.auth_paused {
+                continue;
+            }
             entry.paused = true;
             if auth_paused {
                 entry.auth_paused = true;
@@ -2386,18 +2536,24 @@ fn clear_actor_auth_pause(shared: &SharedRuntime, bots: &[(String, BotSpec)]) {
     }
 }
 
-/// Syncs all joined rooms fairly using round-robin room slices so a burst in one room cannot
-/// starve urgent messages in sibling rooms. Returns the earliest retry deadline if any room held.
+/// Syncs all joined rooms fairly using round-robin room slices. When `drain_fully` is `false`
+/// (live daemon), runs a single round-robin pass and returns `more_pending` rooms to the caller
+/// so incoming push wakes, `RoomsChanged`, E2EE key refreshes, and `Unauthorized` signals are
+/// never starved by a busy sibling room.
 async fn sync_all_rooms(
     shared: &SharedRuntime,
     ctx: &mut ActorContext,
     shutdown_rx: &mut watch::Receiver<bool>,
     drain_fully: bool,
-) -> Option<Instant> {
+) -> SyncAllResult {
     let mut rooms: Vec<String> = ctx.room_roles.keys().cloned().collect();
     rooms.sort();
     if rooms.is_empty() {
-        return None;
+        return SyncAllResult {
+            retry_after: None,
+            more_pending: Vec::new(),
+            all_cursors_seeded: true,
+        };
     }
     let rot = ctx.room_rr_offset % rooms.len();
     rooms.rotate_left(rot);
@@ -2405,23 +2561,39 @@ async fn sync_all_rooms(
 
     let mut pending = rooms;
     let mut earliest_retry: Option<Instant> = None;
+    let mut any_unseeded = false;
     while !pending.is_empty() && !*shutdown_rx.borrow() && !ctx.auth_revoked {
         let mut next_round = Vec::new();
         for room in pending {
             if *shutdown_rx.borrow() || ctx.auth_revoked {
+                any_unseeded = true;
                 break;
             }
             let st = sync_single_room(shared, ctx, &room, shutdown_rx, drain_fully).await;
             if st.more_pending {
                 next_round.push(room);
             }
+            if st.unseeded {
+                any_unseeded = true;
+            }
             if let Some(dur) = st.retry_after {
                 earliest_retry = merge_retry_instant(earliest_retry, Some(Instant::now() + dur));
             }
         }
+        if !drain_fully {
+            return SyncAllResult {
+                retry_after: earliest_retry,
+                more_pending: next_round,
+                all_cursors_seeded: !any_unseeded && !*shutdown_rx.borrow() && !ctx.auth_revoked,
+            };
+        }
         pending = next_round;
     }
-    earliest_retry
+    SyncAllResult {
+        retry_after: earliest_retry,
+        more_pending: Vec::new(),
+        all_cursors_seeded: !any_unseeded && !*shutdown_rx.borrow() && !ctx.auth_revoked,
+    }
 }
 
 /// Scans `room` history to compute the initial `StartMode::Latest` cursor.
@@ -2598,6 +2770,7 @@ async fn sync_single_room(
         )
         .await;
         agg.more_pending |= st.more_pending;
+        agg.unseeded |= st.unseeded;
         agg.retry_after = match (agg.retry_after, st.retry_after) {
             (Some(a), Some(b)) => Some(a.min(b)),
             (Some(a), None) => Some(a),
@@ -2629,7 +2802,11 @@ async fn sync_bot_room(
             let init_cursor = match spec.start_mode {
                 StartMode::Latest => {
                     let cutoff_time = if ctx.initial_rooms_seeded {
-                        let joined = ctx.room_joined_at.get(room).copied().unwrap_or_else(now);
+                        let joined = ctx
+                            .room_joined_at
+                            .get(room)
+                            .copied()
+                            .unwrap_or_else(|| ctx.relay_now());
                         let left = ctx.left_rooms_at.get(room).copied().unwrap_or(0);
                         Some(joined.saturating_sub(2).max(left))
                     } else {
@@ -2646,12 +2823,19 @@ async fn sync_bot_room(
                     .await
                     {
                         Some(tail) => tail,
-                        None => return RoomSyncStatus::default(),
+                        None => {
+                            let retry_after = (!*shutdown_rx.borrow() && !ctx.auth_revoked)
+                                .then_some(Duration::from_secs(5));
+                            return RoomSyncStatus {
+                                more_pending: false,
+                                retry_after,
+                                unseeded: true,
+                            };
+                        }
                     }
                 }
                 StartMode::Beginning => 0,
             };
-            ctx.left_rooms_at.remove(room);
             if let Ok(mut st) = shared.state.lock() {
                 st.bots
                     .entry(bot_name.to_owned())
@@ -2663,6 +2847,7 @@ async fn sync_bot_room(
                 return RoomSyncStatus {
                     more_pending: false,
                     retry_after: Some(Duration::from_secs(5)),
+                    unseeded: false,
                 };
             }
             init_cursor
@@ -2709,6 +2894,7 @@ async fn sync_bot_room(
                 return RoomSyncStatus {
                     more_pending: false,
                     retry_after: Some(Duration::from_secs(5)),
+                    unseeded: false,
                 };
             }
         };
@@ -2789,6 +2975,7 @@ async fn sync_bot_room(
                 return RoomSyncStatus {
                     more_pending: false,
                     retry_after: Some(Duration::from_secs(5)),
+                    unseeded: false,
                 };
             }
             let text = msg["untrusted"]["text"].as_str().unwrap_or("").to_owned();
@@ -2859,6 +3046,7 @@ async fn sync_bot_room(
                         return RoomSyncStatus {
                             more_pending: false,
                             retry_after: Some(Duration::from_secs(5)),
+                            unseeded: false,
                         };
                     }
                 },
@@ -2878,6 +3066,7 @@ async fn sync_bot_room(
                     return RoomSyncStatus {
                         more_pending: false,
                         retry_after: Some(Duration::from_secs(5)),
+                        unseeded: false,
                     };
                 }
                 dirty_cursor = false;
@@ -2890,6 +3079,7 @@ async fn sync_bot_room(
                 return RoomSyncStatus {
                     more_pending: false,
                     retry_after: Some(Duration::from_secs(5)),
+                    unseeded: false,
                 };
             }
 
@@ -2901,6 +3091,7 @@ async fn sync_bot_room(
                 return RoomSyncStatus {
                     more_pending: false,
                     retry_after: Some(rem),
+                    unseeded: false,
                 };
             }
 
@@ -2910,6 +3101,7 @@ async fn sync_bot_room(
                 return RoomSyncStatus {
                     more_pending: true,
                     retry_after: None,
+                    unseeded: false,
                 };
             }
 
@@ -2954,21 +3146,33 @@ async fn sync_bot_room(
             let handled = process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
             match handled {
                 EventAction::Advance => {
-                    advance_cursor(shared, bot_name, room, seq);
+                    let persisted = advance_cursor(shared, bot_name, room, seq);
                     cursor = seq;
                     handled_in_slice += 1;
+                    if !persisted {
+                        return RoomSyncStatus {
+                            more_pending: false,
+                            retry_after: Some(Duration::from_secs(5)),
+                            unseeded: false,
+                        };
+                    }
                 }
                 EventAction::Hold { retry_after } => {
                     return RoomSyncStatus {
                         more_pending: false,
                         retry_after,
+                        unseeded: false,
                     };
                 }
             }
         }
 
-        if dirty_cursor {
-            shared.persist_state_and_status();
+        if dirty_cursor && !shared.persist_state_and_status() {
+            return RoomSyncStatus {
+                more_pending: false,
+                retry_after: Some(Duration::from_secs(5)),
+                unseeded: false,
+            };
         }
         if !full_page {
             return RoomSyncStatus::default();
@@ -2988,6 +3192,7 @@ async fn sync_bot_room(
             return RoomSyncStatus {
                 more_pending: false,
                 retry_after: Some(Duration::from_secs(5)),
+                unseeded: false,
             };
         }
     }
@@ -3012,9 +3217,9 @@ fn advance_cursor_mem(shared: &SharedRuntime, bot_name: &str, room: &str, seq: i
     }
 }
 
-fn advance_cursor(shared: &SharedRuntime, bot_name: &str, room: &str, seq: i64) {
+fn advance_cursor(shared: &SharedRuntime, bot_name: &str, room: &str, seq: i64) -> bool {
     advance_cursor_mem(shared, bot_name, room, seq);
-    shared.persist_state_and_status();
+    shared.persist_state_and_status()
 }
 
 fn record_adapter_failure(
@@ -3183,18 +3388,66 @@ async fn process_bot_event(
         };
     }
 
-    // Reply mode: acquire ONE relay Claim permit, retrying the relay's 2-second per-thread
-    // cooldown cleanly before classifying terminal policy denials (`Rejected`).
+    // Reply mode: verify current E2EE epoch key BEFORE acquiring a non-refundable Claim permit
+    // (if the room epoch rotated before the owner ran `sync-keys`, hold without burning `Claim`).
     let Ok(client) = ctx.client_ref() else {
         return EventAction::Hold {
             retry_after: Some(Duration::from_secs(5)),
         };
     };
+    if event.e2ee {
+        match client.has_current_e2ee_key(&event.room).await {
+            Ok(true) => {}
+            Ok(false) => {
+                shared.logger.log(
+                    "warn",
+                    "e2ee_key_missing_pre_claim",
+                    Some(bot_name),
+                    Some(&spec.actor),
+                    Some(&event.room),
+                    Some(event.seq),
+                    Some("deferred"),
+                    Some(started.elapsed().as_millis() as u64),
+                    Some("current E2EE room epoch key unavailable; holding before Claim"),
+                );
+                return EventAction::Hold {
+                    retry_after: Some(Duration::from_secs(5)),
+                };
+            }
+            Err(err) if is_auth_rejection(&err) => {
+                let err_str = format!("{err:#}");
+                ctx.auth_revoked = true;
+                pause_actor_bots(shared, &ctx.bots, &err_str, true);
+                return EventAction::Hold { retry_after: None };
+            }
+            Err(err) => {
+                shared.logger.log(
+                    "warn",
+                    "e2ee_key_check_failed",
+                    Some(bot_name),
+                    Some(&spec.actor),
+                    Some(&event.room),
+                    Some(event.seq),
+                    Some("retry_later"),
+                    Some(started.elapsed().as_millis() as u64),
+                    Some(&format!("{err:#}")),
+                );
+                return EventAction::Hold {
+                    retry_after: Some(Duration::from_secs(5)),
+                };
+            }
+        }
+    }
+
+    // Acquire ONE relay Claim permit, retrying the relay's 2-second per-thread cooldown cleanly
+    // before classifying terminal policy denials (`Rejected`).
     let mut permit_opt = None;
+    let mut claim_started = Instant::now();
     for claim_try in 0..3u8 {
         if *shutdown_rx.borrow() {
             return EventAction::Hold { retry_after: None };
         }
+        claim_started = Instant::now();
         match client
             .call(Action::Claim {
                 room: event.room.clone(),
@@ -3315,7 +3568,8 @@ async fn process_bot_event(
     let mut claimed_event = event.clone();
     claimed_event.permit = Some(permit.clone());
 
-    let claim_started = Instant::now();
+    // Reserve at least 10 seconds inside the 120s relay permit TTL for Action::Send retries.
+    let adapter_budget = SINGLE_CLAIM_BUDGET.saturating_sub(Duration::from_secs(10));
     let mut last_err = String::new();
     let mut outcome_opt = None;
     let mut shutdown_aborted = false;
@@ -3326,7 +3580,7 @@ async fn process_bot_event(
             last_err = "daemon shutting down".to_owned();
             break;
         }
-        let Some(remaining) = SINGLE_CLAIM_BUDGET.checked_sub(claim_started.elapsed()) else {
+        let Some(remaining) = adapter_budget.checked_sub(claim_started.elapsed()) else {
             last_err = "single claim lease budget exhausted".to_owned();
             break;
         };
@@ -3362,7 +3616,7 @@ async fn process_bot_event(
                             .saturating_mul(1u64 << attempt.min(5))
                             .min(30),
                     );
-                    let remaining_after = SINGLE_CLAIM_BUDGET
+                    let remaining_after = adapter_budget
                         .saturating_sub(claim_started.elapsed())
                         .saturating_sub(Duration::from_secs(2));
                     if remaining_after < Duration::from_secs(1) {
@@ -3413,7 +3667,8 @@ async fn process_bot_event(
             let client_id =
                 deterministic_reply_client_id(bot_name, &spec.actor, &event.room, event.seq);
             let mut send_res = None;
-            for send_try in 0..4u8 {
+            let mut send_try: u32 = 0;
+            loop {
                 if *shutdown_rx.borrow() {
                     break;
                 }
@@ -3450,10 +3705,14 @@ async fn process_bot_event(
                         break;
                     }
                     Err(err) => {
+                        // Retry across the entire remaining single-claim permit lease (capped at
+                        // 5s backoff) because `permits` enforces UNIQUE(actor, parent, kind) so
+                        // releasing the permit early would prevent re-claiming this parent.
                         let remaining = SINGLE_CLAIM_BUDGET.saturating_sub(claim_started.elapsed());
-                        if send_try < 3 && remaining > Duration::from_secs(2) {
-                            let delay = Duration::from_secs(1u64 << send_try)
+                        if remaining > Duration::from_secs(2) {
+                            let delay = Duration::from_secs((1u64 << send_try.min(3)).min(5))
                                 .min(remaining.saturating_sub(Duration::from_secs(1)));
+                            send_try = send_try.saturating_add(1);
                             wait_or_shutdown(shutdown_rx, delay).await;
                             continue;
                         }
@@ -3546,9 +3805,7 @@ async fn process_bot_event(
                     .await;
                     if let Ok(mut st) = shared.state.lock() {
                         let entry = st.bots.entry(bot_name.to_owned()).or_default();
-                        if !missing_e2ee_key {
-                            entry.record_exhausted(ledger_key);
-                        }
+                        entry.record_exhausted(ledger_key);
                         entry.last_error = Some(sanitize_detail(&detail));
                     }
                     shared.logger.log(
@@ -3566,13 +3823,7 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&detail),
                     );
-                    if missing_e2ee_key {
-                        EventAction::Hold {
-                            retry_after: Some(Duration::from_secs(5)),
-                        }
-                    } else {
-                        EventAction::Advance
-                    }
+                    EventAction::Advance
                 }
             }
         }
@@ -3598,6 +3849,12 @@ async fn process_bot_event(
                 Some(started.elapsed().as_millis() as u64),
                 None,
             );
+            if spec.cooldown_secs > 0 {
+                ctx.bot_cooldown_until.insert(
+                    bot_name.to_owned(),
+                    Instant::now() + Duration::from_secs(spec.cooldown_secs),
+                );
+            }
             EventAction::Advance
         }
         Some(BotOutcome::Ignore) => {
@@ -5357,6 +5614,281 @@ mod tests {
         let rt = st.bots.get("bot").unwrap();
         assert!(!rt.paused);
         assert_eq!(rt.consecutive_failures, 0);
+
+        tx.send_replace(true);
+        daemon.await.unwrap().unwrap();
+        wh_srv.abort();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn round5_e2ee_preclaim_hold_config_preserve_status_cap_doctor_state_and_template() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+
+        // R5B-4: render_template uses `<home>/inbox/muse.jsonl` instead of `$HOME`.
+        let tpl = render_template(&relay.home, "muse", "muse", vec![]).unwrap();
+        let expected_inbox = relay.home.path("inbox").join("muse.jsonl");
+        assert_eq!(
+            tpl["bots_json"]["bots"]["muse"]["driver"]["path"].as_str(),
+            expected_inbox.to_str()
+        );
+
+        // R5A-10: save_status caps total JSON strictly below 512 KiB even with 40 bots x 256 rooms.
+        let mut huge_status = BotDaemonStatus {
+            running: true,
+            pid: 1,
+            started_at: 1,
+            updated_at: 1,
+            mode: "push".into(),
+            relay_url: "http://127.0.0.1:8787".into(),
+            bots: BTreeMap::new(),
+        };
+        for b in 0..40 {
+            let mut cursors = BTreeMap::new();
+            for r in 0..256 {
+                cursors.insert(format!("dm:bot-{b:02}-{}:peer-{r:03}", "x".repeat(90)), r);
+            }
+            huge_status.bots.insert(
+                format!("bot-{b:02}"),
+                BotLiveStatus {
+                    actor: "bot".into(),
+                    enabled: true,
+                    driver: "webhook".into(),
+                    reply_mode: ReplyMode::Reply,
+                    stream_mode: "push".into(),
+                    paused: false,
+                    pause_reason: None,
+                    consecutive_failures: 0,
+                    last_error: None,
+                    messages_handled: 0,
+                    replies_sent: 0,
+                    cursors,
+                },
+            );
+        }
+        save_status(&relay.home, &huge_status).unwrap();
+        let status_len = std::fs::metadata(relay.home.path("bot-status.json"))
+            .unwrap()
+            .len();
+        assert!(
+            status_len <= MAX_STATUS_JSON_BYTES as u64,
+            "bot-status.json exceeded cap: {status_len}"
+        );
+        assert!(home::read::<BotDaemonStatus>(&relay.home.path("bot-status.json")).is_ok());
+
+        // R5A-10: doctor_bots reports corrupt bot-state.json instead of returning ok: true.
+        home::save(&relay.home.path("bot-state.json"), b"{corrupt", true).unwrap();
+        let doc = doctor_bots(&relay.home, None, &ServiceOptions::default())
+            .await
+            .unwrap();
+        assert_eq!(doc["ok"], false);
+        assert!(
+            doc["issues"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|i| i.as_str().is_some_and(|s| s.contains("bot-state.json"))),
+            "doctor_bots must surface corrupt bot-state.json: {doc}"
+        );
+        let _ = std::fs::remove_file(relay.home.path("bot-state.json"));
+
+        // R5A-8: `--config adhoc.json --once` must NOT wipe default bots' cursors in bot-state.json.
+        let mut preserved_state = BotDaemonState::default();
+        let mut default_rt = BotRuntimeState::default();
+        default_rt.cursors.insert("live".into(), 42);
+        preserved_state
+            .bots
+            .insert("default-bot".into(), default_rt);
+        home::save(
+            &relay.home.path("bot-state.json"),
+            &serde_json::to_vec(&preserved_state).unwrap(),
+            true,
+        )
+        .unwrap();
+        let adhoc_cfg_path = relay.home.path("adhoc.json");
+        home::save(
+            &adhoc_cfg_path,
+            &serde_json::to_vec(&BotConfigFile::default()).unwrap(),
+            true,
+        )
+        .unwrap();
+        let (_tx0, rx0) = watch::channel(false);
+        run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: Some(adhoc_cfg_path),
+                once: true,
+            },
+            rx0,
+        )
+        .await
+        .unwrap();
+        let after_adhoc = load_state(&relay.home).unwrap();
+        assert_eq!(
+            after_adhoc
+                .bots
+                .get("default-bot")
+                .and_then(|b| b.cursors.get("live"))
+                .copied(),
+            Some(42),
+            "ad-hoc --config run must preserve default bots.json cursors"
+        );
+        let _ = std::fs::remove_file(relay.home.path("bot-state.json"));
+
+        // R5A-1: E2EE room where epoch rotates BEFORE sync-keys must hold BEFORE Claim (zero
+        // burned permit), and immediately claim & reply once the owner runs sync_room_keys!
+        admin
+            .call(Action::Create {
+                room: "e2ee-rot".into(),
+                e2ee: true,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "e2ee-rot".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+        bot_client
+            .call(Action::Join {
+                room: "e2ee-rot".into(),
+            })
+            .await
+            .unwrap();
+        // Invite & join a temporary peer so removing it bumps epoch 1 -> 2 without syncing keys yet.
+        let temp_id = Identity::generate();
+        home::save(
+            &relay.home.identity_path("temp-peer").unwrap(),
+            &serde_json::to_vec(&temp_id).unwrap(),
+            true,
+        )
+        .unwrap();
+        admin
+            .call(Action::Register {
+                id: "temp-peer".into(),
+                fingerprint: temp_id.public().fingerprint(),
+                human: false,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "e2ee-rot".into(),
+                peer: "temp-peer".into(),
+            })
+            .await
+            .unwrap();
+        relay
+            .home
+            .local_client("temp-peer")
+            .unwrap()
+            .call(Action::Join {
+                room: "e2ee-rot".into(),
+            })
+            .await
+            .unwrap();
+        admin.sync_room_keys("e2ee-rot").await.unwrap();
+        // Message in epoch 1 (bot CAN decrypt it).
+        admin
+            .call(Action::Send {
+                room: "e2ee-rot".into(),
+                text: "reply after key sync".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap();
+        // Remove temp-peer -> room epoch advances to 2, while bot ONLY has epoch 1 key!
+        admin
+            .call(Action::Role {
+                room: "e2ee-rot".into(),
+                peer: "temp-peer".into(),
+                role: "remove".into(),
+            })
+            .await
+            .unwrap();
+
+        let (wh_url, wh_srv) = spawn_webhook_responder(
+            200,
+            json!({"reply": "recovered after epoch 2 sync"}).to_string(),
+        )
+        .await;
+        let mut cfg = BotConfigFile::default();
+        cfg.bots.insert(
+            "bot".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["e2ee-rot".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Webhook {
+                    url: wh_url,
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 10,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 3,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let home_bg = relay.home.clone();
+        let daemon = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
+        });
+
+        // Give daemon time to hit pre-claim E2EE key hold (must NOT burn Claim permit!).
+        tokio::time::sleep(Duration::from_millis(450)).await;
+        // Now owner publishes epoch 2 key -> triggers PublishKey push -> daemon claims & replies!
+        admin.sync_room_keys("e2ee-rot").await.unwrap();
+
+        let mut replied = false;
+        for _ in 0..80 {
+            let hist = admin
+                .call(Action::History {
+                    room: "e2ee-rot".into(),
+                    after: 0,
+                    thread: None,
+                })
+                .await
+                .unwrap();
+            if hist.as_array().unwrap().iter().any(|m| {
+                m["actor"] == "bot" && m["untrusted"]["text"] == "recovered after epoch 2 sync"
+            }) {
+                replied = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            replied,
+            "daemon must hold before Claim while epoch 2 key is missing, then reply once synced"
+        );
 
         tx.send_replace(true);
         daemon.await.unwrap().unwrap();

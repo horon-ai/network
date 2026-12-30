@@ -602,10 +602,12 @@ async fn execute(
             // or starting the local relay.
             let preset_name = bot_preset.as_deref().unwrap_or("omp");
             if bot_daemon {
-                let _ = horon_network_adapters::bot::preset_bot(
+                let inbox_dir = home.path("inbox");
+                let _ = horon_network_adapters::bot::preset_bot_in_home(
                     preset_name,
                     default_preset_actor(preset_name),
                     Vec::new(),
+                    Some(&inbox_dir),
                 )?;
                 let bots_path = home.path("bots.json");
                 match std::fs::symlink_metadata(&bots_path) {
@@ -1076,7 +1078,7 @@ async fn execute(
                     let resolved_actor = bot_actor
                         .as_deref()
                         .unwrap_or_else(|| default_preset_actor(&preset));
-                    bot_daemon::render_template(&preset, resolved_actor, rooms)
+                    bot_daemon::render_template(home, &preset, resolved_actor, rooms)
                 }
                 Run { config, once } => {
                     bot_daemon::run_daemon(

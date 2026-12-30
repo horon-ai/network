@@ -183,8 +183,8 @@ async fn run_omo(workdir: &Path, message: &str) -> Result<String> {
 
     let mut delete = opencode_command("opencode");
     delete.args(["session", "delete", &session]);
-    // Cleanup failure must not discard a reply that was already paid for.
-    let _ = execute(delete, b"").await;
+    // Cleanup failure or hang must not discard a reply that was already paid for.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), execute(delete, b"")).await;
     reply
 }
 

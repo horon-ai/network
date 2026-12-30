@@ -802,7 +802,7 @@ async fn unsafe_configs_redirects_non_loopback_http_and_secret_leaks_are_rejecte
         .await
         .unwrap_err()
     );
-    assert!(err.contains("empty reply"), "{err}");
+    assert!(err.contains("missing assistant content"), "{err}");
     assert!(!err.contains(secret), "secret leaked into error: {err}");
     empty_srv.await.unwrap();
 
@@ -1527,4 +1527,219 @@ async fn round4_input_validation_inbox_hardening_and_url_authority() {
         )
         .is_ok()
     );
+}
+
+#[tokio::test]
+async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_and_blocks() {
+    use horon_network_adapters::bot::preset_bot_in_home;
+
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+    let ok_env = SecretEnv::from_pairs([("TOK", "valid-token")]);
+
+    // R5B-1: Webhook 202 {"accepted":true,"reply":""} -> Notified; 200 {"reply":"  ","text":"ok"} -> Reply("ok").
+    let (u202, _, s202) =
+        spawn_http_mock(202, "", r#"{"accepted":true,"reply":""}"#.to_owned()).await;
+    let wh202 = base_spec(
+        "p",
+        BotDriver::Webhook {
+            url: u202,
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        },
+    );
+    assert_eq!(
+        invoke_bot(&wh202, &sample_event("p", "p", "hi"), &http, &ok_env, None)
+            .await
+            .unwrap(),
+        BotOutcome::Notified
+    );
+    s202.await.unwrap();
+
+    let (u200, _, s200) = spawn_http_mock(
+        200,
+        "",
+        r#"{"reply":"   ","text":"fallback ok"}"#.to_owned(),
+    )
+    .await;
+    let wh200 = base_spec(
+        "p",
+        BotDriver::Webhook {
+            url: u200,
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        },
+    );
+    assert_eq!(
+        invoke_bot(&wh200, &sample_event("p", "p", "hi"), &http, &ok_env, None)
+            .await
+            .unwrap(),
+        BotOutcome::Reply("fallback ok".into())
+    );
+    s200.await.unwrap();
+
+    // R5B-5 & R5B-7: Trailing slashes on full OpenAI/Anthropic endpoints are stripped; OpenAI empty
+    // content falls back to `output_text`; Anthropic interleaved thinking+text separates with "\n\n".
+    let (oa_url, oa_rx, oa_srv) = spawn_http_mock(
+        200,
+        "",
+        json!({"choices":[{"message":{"content":"  "}}],"output_text":"from output_text"})
+            .to_string(),
+    )
+    .await;
+    let oa_spec = base_spec(
+        "grok",
+        BotDriver::Openai {
+            base_url: format!("{oa_url}/v1/chat/completions/"),
+            model: "grok-4.7".into(),
+            api_key_env: Some("TOK".into()),
+            extra_headers_env: BTreeMap::new(),
+            max_tokens: Some(64),
+            temperature: None,
+        },
+    );
+    assert_eq!(
+        invoke_bot(
+            &oa_spec,
+            &sample_event("grok", "grok", "hi"),
+            &http,
+            &ok_env,
+            None
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Reply("from output_text".into())
+    );
+    oa_srv.await.unwrap();
+    let oa_req_line = oa_rx.lock().unwrap()[0].lines().next().unwrap().to_owned();
+    assert!(
+        oa_req_line.starts_with("POST /v1/chat/completions HTTP/"),
+        "expected trailing slash stripped: {oa_req_line}"
+    );
+
+    let (an_url, an_rx, an_srv) = spawn_http_mock(
+        200,
+        "",
+        json!({
+            "content": [
+                {"type": "text", "text": "Step 1."},
+                {"type": "thinking", "thinking": "private reasoning"},
+                {"type": "text", "text": "Step 2."}
+            ]
+        })
+        .to_string(),
+    )
+    .await;
+    let an_spec = base_spec(
+        "duet",
+        BotDriver::Anthropic {
+            base_url: format!("{an_url}/v1/messages/"),
+            model: "claude-sonnet-4-5".into(),
+            api_key_env: "TOK".into(),
+            max_tokens: 64,
+            anthropic_version: "2023-06-01".into(),
+        },
+    );
+    assert_eq!(
+        invoke_bot(
+            &an_spec,
+            &sample_event("duet", "duet", "hi"),
+            &http,
+            &ok_env,
+            None
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Reply("Step 1.\n\nStep 2.".into())
+    );
+    an_srv.await.unwrap();
+    let an_req_line = an_rx.lock().unwrap()[0].lines().next().unwrap().to_owned();
+    assert!(
+        an_req_line.starts_with("POST /v1/messages HTTP/"),
+        "expected trailing slash stripped: {an_req_line}"
+    );
+
+    // R5A-3, R5A-4 & R5B-3: Inbox recovers trailing partial JSON line, deduplicates large-context
+    // lines even after restart clears history, and deduplicates across rotated `.1` sibling file.
+    let tmp = tempfile::tempdir().unwrap();
+    let inbox_path = tmp.path().join("muse.jsonl");
+    std::fs::write(&inbox_path, "{\"protocol\":1,\"partial\":true").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&inbox_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut inbox_spec = base_spec(
+        "muse",
+        BotDriver::Inbox {
+            path: inbox_path.clone(),
+            wake_command: None,
+            wake_args: vec![],
+            wake_env: vec![],
+        },
+    );
+    inbox_spec.reply_mode = Some(ReplyMode::Notify);
+    let mut big_ev = sample_event("muse", "muse", "big context");
+    for i in 1..=12 {
+        big_ev.history.push(ContextMessage {
+            seq: i,
+            actor: "alice".into(),
+            text: "x".repeat(7500),
+            parent: None,
+            time: Some(i),
+        });
+    }
+    invoke_bot(&inbox_spec, &big_ev, &http, &ok_env, None)
+        .await
+        .unwrap();
+    let after_recover = std::fs::read_to_string(&inbox_path).unwrap();
+    let parsed_lines: Vec<Value> = after_recover
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).expect("partial tail must be truncated cleanly"))
+        .collect();
+    assert_eq!(parsed_lines.len(), 1);
+
+    // Simulate crash+restart emptying in-memory context_cache: retried event has empty history!
+    let small_retry = sample_event("muse", "muse", "big context");
+    invoke_bot(&inbox_spec, &small_retry, &http, &ok_env, None)
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&inbox_path)
+            .unwrap()
+            .lines()
+            .count(),
+        1,
+        "large inbox line must deduplicate even when retry has empty history"
+    );
+
+    // Simulate rotation by sibling bot into `muse.jsonl.1`, then retry `small_retry`.
+    let rotated = tmp.path().join("muse.jsonl.1");
+    std::fs::rename(&inbox_path, &rotated).unwrap();
+    std::fs::write(&inbox_path, "").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&inbox_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    invoke_bot(&inbox_spec, &small_retry, &http, &ok_env, None)
+        .await
+        .unwrap();
+    assert!(
+        std::fs::read_to_string(&inbox_path).unwrap().is_empty(),
+        "delivery_id present in rotated .1 sibling must not be duplicated into fresh inbox"
+    );
+
+    // R5B-4: preset_bot_in_home places muse inbox directly inside explicit inbox_dir.
+    let custom_inbox_dir = tmp.path().join("custom-home-inbox");
+    let (_, muse_spec) =
+        preset_bot_in_home("muse", "muse", vec![], Some(&custom_inbox_dir)).unwrap();
+    match muse_spec.driver {
+        BotDriver::Inbox { path, .. } => assert_eq!(path, custom_inbox_dir.join("muse.jsonl")),
+        other => panic!("expected inbox driver, got {other:?}"),
+    }
 }

@@ -196,7 +196,7 @@ pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         let mut pending = f;
         for attempt in 0..4u8 {
             match pending.persist(path) {
-                Ok(_) => return Ok(()),
+                Ok(_) => break,
                 Err(err)
                     if attempt < 3 && err.error.kind() == std::io::ErrorKind::PermissionDenied =>
                 {
@@ -208,6 +208,13 @@ pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
         }
     } else {
         f.persist_noclobber(path)?;
+    }
+    #[cfg(unix)]
+    if let Ok(parent_dir) = File::open(dir)
+        && let Err(err) = parent_dir.sync_all()
+        && err.kind() != std::io::ErrorKind::InvalidInput
+    {
+        return Err(err.into());
     }
     Ok(())
 }

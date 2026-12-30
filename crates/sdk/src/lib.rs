@@ -490,6 +490,22 @@ impl Client {
         }))
     }
 
+    /// Synchronizes room keys and reports whether this client can encrypt messages for `room`'s
+    /// current epoch (`true` for non-E2EE rooms or when the current epoch key is available).
+    pub async fn has_current_e2ee_key(&self, room: &str) -> Result<bool> {
+        let synced = self.sync_room_keys(room).await?;
+        if synced["e2ee"].as_bool() != Some(true) {
+            return Ok(true);
+        }
+        let ep = synced["epoch"].as_i64().unwrap_or(1);
+        let cache = self.e2ee.lock().await;
+        Ok(cache
+            .keys
+            .get(room)
+            .and_then(|epochs| epochs.get(&ep))
+            .is_some())
+    }
+
     pub async fn call(&self, action: Action) -> Result<Value> {
         match action {
             Action::Create { ref room, e2ee } => {

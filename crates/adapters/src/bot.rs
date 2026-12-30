@@ -46,6 +46,7 @@ pub const BOTS_CONFIG_VERSION: u32 = 1;
 const MAX_BOTS_CONFIG_BYTES: u64 = 256 * 1024;
 const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
 const MAX_INBOX_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MIN_INBOX_DEDUP_WINDOW: u64 = 512 * 1024;
 const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_CONTEXT_MESSAGES: usize = 32;
 const MAX_TIMEOUT_SECS: u64 = 3600;
@@ -851,16 +852,36 @@ fn default_plugin_path(name: &str) -> PathBuf {
     }
 }
 
-fn default_inbox_path(filename: &str) -> PathBuf {
-    if let Some(home) = std::env::home_dir() {
-        return home.join(".horon-network").join("inbox").join(filename);
+fn resolve_inbox_path(filename: &str, inbox_dir: Option<&Path>) -> Result<PathBuf> {
+    if let Some(dir) = inbox_dir {
+        return Ok(dir.join(filename));
     }
-    let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
-    base.join("horon-network-inbox").join(filename)
+    let home = std::env::home_dir().ok_or_else(|| {
+        anyhow!("cannot resolve default inbox path without a home directory; pass --home or set an explicit inbox path")
+    })?;
+    ensure!(
+        home.is_absolute()
+            && !home
+                .components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+        "HOME must be an absolute path without `..` segments when deriving default inbox path"
+    );
+    Ok(home.join(".horon-network").join("inbox").join(filename))
 }
 
 /// Builds a ready-to-customize `(bot_name, BotSpec)` preset for the named bot or driver.
 pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(String, BotSpec)> {
+    preset_bot_in_home(preset, actor, rooms, None)
+}
+
+/// Builds a ready-to-customize `(bot_name, BotSpec)` preset, placing `inbox` presets inside
+/// `inbox_dir` when provided (preventing reliance on `$HOME`).
+pub fn preset_bot_in_home(
+    preset: &str,
+    actor: &str,
+    rooms: Vec<String>,
+    inbox_dir: Option<&Path>,
+) -> Result<(String, BotSpec)> {
     validate_identifier(actor, "bot actor")?;
     let base =
         |driver: BotDriver, reply_mode: Option<ReplyMode>, system_prompt: Option<&str>| BotSpec {
@@ -908,7 +929,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "muse" => base(
             BotDriver::Inbox {
-                path: default_inbox_path("muse.jsonl"),
+                path: resolve_inbox_path("muse.jsonl", inbox_dir)?,
                 wake_command: None,
                 wake_args: Vec::new(),
                 wake_env: Vec::new(),
@@ -992,7 +1013,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "inbox" => base(
             BotDriver::Inbox {
-                path: default_inbox_path("inbox.jsonl"),
+                path: resolve_inbox_path("inbox.jsonl", inbox_dir)?,
                 wake_command: None,
                 wake_args: Vec::new(),
                 wake_env: Vec::new(),
@@ -1311,14 +1332,10 @@ async fn invoke_inner(
             let bytes = read_bounded_http_response(resp, "anthropic").await?;
             let parsed: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| anyhow!("anthropic endpoint returned non-JSON body"))?;
-            let text = parsed["content"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter(|block| block["type"] == "text")
-                .filter_map(|block| block["text"].as_str())
-                .collect::<Vec<_>>()
-                .join("");
+            let text = join_text_blocks(
+                parsed["content"].as_array().into_iter().flatten(),
+                |block| block["type"] == "text",
+            );
             ensure!(!text.trim().is_empty(), "anthropic response had no text");
             Ok(if reply_mode == ReplyMode::Notify {
                 BotOutcome::Notified
@@ -1397,6 +1414,9 @@ async fn invoke_inner(
             if status.as_u16() == 204 {
                 return Ok(BotOutcome::Ignore);
             }
+            fn non_empty_str(v: &Value) -> Option<&str> {
+                v.as_str().filter(|s| !s.trim().is_empty())
+            }
             if status.as_u16() == 202 {
                 if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                     return Ok(BotOutcome::Notified);
@@ -1406,7 +1426,9 @@ async fn invoke_inner(
                 if parsed["ignore"] == true {
                     return Ok(BotOutcome::Ignore);
                 }
-                if let Some(text) = parsed["reply"].as_str().or_else(|| parsed["text"].as_str()) {
+                if let Some(text) =
+                    non_empty_str(&parsed["reply"]).or_else(|| non_empty_str(&parsed["text"]))
+                {
                     return Ok(BotOutcome::Reply(text.to_owned()));
                 }
                 if parsed["accepted"] == true {
@@ -1422,7 +1444,9 @@ async fn invoke_inner(
             if parsed["ignore"] == true {
                 return Ok(BotOutcome::Ignore);
             }
-            if let Some(text) = parsed["reply"].as_str().or_else(|| parsed["text"].as_str()) {
+            if let Some(text) =
+                non_empty_str(&parsed["reply"]).or_else(|| non_empty_str(&parsed["text"]))
+            {
                 return Ok(BotOutcome::Reply(text.to_owned()));
             }
             bail!("webhook response missing `reply` string or `ignore: true`")
@@ -1642,6 +1666,86 @@ fn acquire_bounded_lock(
     }
 }
 
+fn truncate_trailing_partial_line(file: &mut File, file_len: u64) -> Result<u64> {
+    if file_len == 0 {
+        return Ok(0);
+    }
+    file.seek(SeekFrom::Start(file_len - 1))?;
+    let mut last = [0u8; 1];
+    file.read_exact(&mut last)?;
+    if last[0] == b'\n' {
+        return Ok(file_len);
+    }
+    // Recover from a previous crash/ENOSPC partial write by trimming back to the last complete
+    // newline boundary so the next event never concatenates onto corrupt trailing JSON bytes.
+    let scan_window = file_len.min(MIN_INBOX_DEDUP_WINDOW);
+    let start = file_len.saturating_sub(scan_window);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail = Vec::new();
+    std::io::Read::by_ref(file)
+        .take(scan_window)
+        .read_to_end(&mut tail)?;
+    let clean_len = match tail.iter().rposition(|&b| b == b'\n') {
+        Some(pos) => start + (pos as u64) + 1,
+        None => start,
+    };
+    file.set_len(clean_len)?;
+    file.sync_data()?;
+    Ok(clean_len)
+}
+
+fn tail_contains_delivery_id(
+    file: &mut File,
+    file_len: u64,
+    window: u64,
+    delivery_id: &str,
+) -> Result<bool> {
+    if file_len == 0 {
+        return Ok(false);
+    }
+    let read_len = window.min(file_len);
+    let start = file_len.saturating_sub(read_len);
+    file.seek(SeekFrom::Start(start))?;
+    let mut tail_bytes = Vec::new();
+    std::io::Read::by_ref(file)
+        .take(read_len)
+        .read_to_end(&mut tail_bytes)?;
+    let tail_str = String::from_utf8_lossy(&tail_bytes);
+    Ok(tail_str.lines().any(|existing| {
+        serde_json::from_str::<Value>(existing)
+            .ok()
+            .and_then(|v| v["delivery_id"].as_str().map(str::to_owned))
+            .is_some_and(|id| id == delivery_id)
+    }))
+}
+
+fn write_line_atomic_rollback(file: &mut File, base_len: u64, line: &str) -> Result<()> {
+    file.seek(SeekFrom::End(0))?;
+    if let Err(err) = file
+        .write_all(line.as_bytes())
+        .and_then(|()| file.sync_data())
+    {
+        let _ = file.set_len(base_len);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+fn sync_parent_dir_if_unix(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && let Ok(dir) = File::open(parent)
+        && let Err(err) = dir.sync_all()
+        && err.kind() != std::io::ErrorKind::InvalidInput
+    {
+        return Err(err.into());
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 fn append_inbox_event(
     path: &Path,
     event: &BotEvent,
@@ -1690,34 +1794,48 @@ fn append_inbox_event(
     }))?;
     line.push('\n');
 
-    // Dynamic deduplication window >= line.len() + 64 KiB ensures even large events (~256 KiB)
-    // are completely covered so retrying a failing wake_command never appends duplicate lines.
-    let file_len = file.metadata()?.len();
-    if file_len > 0 {
-        let dedup_window = (line.len() as u64).saturating_add(64 * 1024).min(file_len);
-        let start = file_len.saturating_sub(dedup_window);
-        file.seek(SeekFrom::Start(start))?;
-        let mut tail_bytes = Vec::new();
-        std::io::Read::by_ref(&mut file)
-            .take(dedup_window)
-            .read_to_end(&mut tail_bytes)?;
-        let tail_str = String::from_utf8_lossy(&tail_bytes);
-        let already_written = tail_str.lines().any(|existing| {
-            serde_json::from_str::<Value>(existing)
-                .ok()
-                .and_then(|v| v["delivery_id"].as_str().map(str::to_owned))
-                .is_some_and(|id| id == delivery_id)
-        });
-        if already_written {
-            return Ok(line);
+    let mut file_len = file.metadata()?.len();
+    file_len = truncate_trailing_partial_line(&mut file, file_len)?;
+
+    // Fixed minimum dedup window (>= 512 KiB) covers maximum context-bearing JSONL lines even
+    // after a restart clears in-memory context_cache and shrinks the retried `line.len()`.
+    let dedup_window = (line.len() as u64)
+        .saturating_add(64 * 1024)
+        .max(MIN_INBOX_DEDUP_WINDOW);
+    if tail_contains_delivery_id(&mut file, file_len, dedup_window, &delivery_id)? {
+        return Ok(line);
+    }
+
+    let mut rotated_os = path.as_os_str().to_os_string();
+    rotated_os.push(".1");
+    let rotated = PathBuf::from(rotated_os);
+
+    // If a sibling bot rotated `path` -> `path.1` while our `wake_command` retry was backing off,
+    // also scan the tail of `path.1` so we never duplicate an already-written event.
+    if file_len < dedup_window
+        && let Ok(rot_meta) = fs::symlink_metadata(&rotated)
+        && !rot_meta.file_type().is_symlink()
+        && rot_meta.is_file()
+    {
+        #[cfg(unix)]
+        let rot_private = {
+            use std::os::unix::fs::PermissionsExt;
+            rot_meta.permissions().mode() & 0o077 == 0
+        };
+        #[cfg(not(unix))]
+        let rot_private = true;
+        if rot_private && let Ok(mut rot_file) = File::open(&rotated) {
+            let rot_len = rot_file.metadata().map(|m| m.len()).unwrap_or(0);
+            if tail_contains_delivery_id(&mut rot_file, rot_len, dedup_window, &delivery_id)
+                .unwrap_or(false)
+            {
+                return Ok(line);
+            }
         }
     }
 
     // Rotate oversized inbox log before appending a new record (never rotate through a symlink).
     if file_len >= MAX_INBOX_FILE_BYTES {
-        let mut rotated_os = path.as_os_str().to_os_string();
-        rotated_os.push(".1");
-        let rotated = PathBuf::from(rotated_os);
         let rotated_ok = match fs::symlink_metadata(&rotated) {
             Ok(rm) => !rm.file_type().is_symlink() && rm.is_file(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
@@ -1728,7 +1846,9 @@ fn append_inbox_event(
             "refusing to rotate inbox into non-regular path {}",
             rotated.display()
         );
-        // Release `file` handle before rename so Windows can rename while `_sidecar_lock` stays held.
+        // On Unix keep `file` locked across rename so external readers locking `path` stay
+        // serialized; on Windows close `file` before rename while `_sidecar_lock` stays held.
+        #[cfg(not(unix))]
         drop(file);
         fs::rename(path, &rotated).with_context(|| {
             format!(
@@ -1737,15 +1857,19 @@ fn append_inbox_event(
                 rotated.display()
             )
         })?;
-        let mut fresh = open_verified_private_file(path, true, true)?;
-        fresh.write_all(line.as_bytes())?;
-        fresh.sync_data()?;
+        #[cfg(unix)]
+        drop(file);
+
+        let mut fresh = open_verified_private_file(path, true, false)?;
+        acquire_bounded_lock(&fresh, path, cancel, deadline)?;
+        let fresh_len = fresh.metadata()?.len();
+        let fresh_len = truncate_trailing_partial_line(&mut fresh, fresh_len)?;
+        write_line_atomic_rollback(&mut fresh, fresh_len, &line)?;
+        sync_parent_dir_if_unix(path)?;
         return Ok(line);
     }
 
-    file.seek(SeekFrom::End(0))?;
-    file.write_all(line.as_bytes())?;
-    file.sync_data()?;
+    write_line_atomic_rollback(&mut file, file_len, &line)?;
     Ok(line)
 }
 
@@ -1790,8 +1914,12 @@ fn format_bounded_text_prompt(event: &BotEvent, check_argv_limit: bool) -> Resul
 
 fn build_openai_chat_url(base_url: &str) -> Result<String> {
     let mut url = reqwest::Url::parse(base_url).map_err(|_| anyhow!("invalid openai base_url"))?;
-    let trimmed = url.path().trim_end_matches('/');
-    if !trimmed.ends_with("/chat/completions") {
+    let trimmed = url.path().trim_end_matches('/').to_owned();
+    if trimmed.ends_with("/chat/completions") {
+        if trimmed != url.path() {
+            url.set_path(&trimmed);
+        }
+    } else {
         let next = format!("{trimmed}/chat/completions");
         url.set_path(&next);
     }
@@ -1801,16 +1929,17 @@ fn build_openai_chat_url(base_url: &str) -> Result<String> {
 fn build_anthropic_messages_url(base_url: &str) -> Result<String> {
     let mut url =
         reqwest::Url::parse(base_url).map_err(|_| anyhow!("invalid anthropic base_url"))?;
-    let trimmed = url.path().trim_end_matches('/');
-    let next = if trimmed.ends_with("/v1/messages") {
-        None
+    let trimmed = url.path().trim_end_matches('/').to_owned();
+    if trimmed.ends_with("/v1/messages") {
+        if trimmed != url.path() {
+            url.set_path(&trimmed);
+        }
     } else if trimmed.ends_with("/v1") {
-        Some(format!("{trimmed}/messages"))
+        let next = format!("{trimmed}/messages");
+        url.set_path(&next);
     } else {
-        Some(format!("{trimmed}/v1/messages"))
-    };
-    if let Some(path) = next {
-        url.set_path(&path);
+        let next = format!("{trimmed}/v1/messages");
+        url.set_path(&next);
     }
     Ok(url.to_string())
 }
@@ -1992,21 +2121,52 @@ async fn read_bounded_http_response(mut resp: reqwest::Response, label: &str) ->
     Ok(buf)
 }
 
+fn join_text_blocks<'a>(
+    blocks: impl IntoIterator<Item = &'a Value>,
+    is_text: impl Fn(&Value) -> bool,
+) -> String {
+    let mut out = String::new();
+    let mut saw_non_text_since_last = false;
+    for block in blocks {
+        if is_text(block) {
+            if let Some(text) = block["text"].as_str() {
+                if !out.is_empty()
+                    && !text.is_empty()
+                    && saw_non_text_since_last
+                    && !out.ends_with(char::is_whitespace)
+                    && !text.starts_with(char::is_whitespace)
+                {
+                    out.push_str("\n\n");
+                }
+                out.push_str(text);
+                saw_non_text_since_last = false;
+            }
+        } else if !out.is_empty() {
+            saw_non_text_since_last = true;
+        }
+    }
+    out
+}
+
 fn extract_openai_text(parsed: &Value) -> Option<String> {
-    if let Some(content) = parsed["choices"][0]["message"]["content"].as_str() {
+    if let Some(content) = parsed["choices"][0]["message"]["content"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
         return Some(content.to_owned());
     }
     if let Some(parts) = parsed["choices"][0]["message"]["content"].as_array() {
-        let joined: String = parts
-            .iter()
-            .filter(|p| matches!(p["type"].as_str(), Some("text" | "output_text")))
-            .filter_map(|p| p["text"].as_str())
-            .collect();
-        if !joined.is_empty() {
+        let joined = join_text_blocks(parts, |p| {
+            matches!(p["type"].as_str(), Some("text" | "output_text"))
+        });
+        if !joined.trim().is_empty() {
             return Some(joined);
         }
     }
-    if let Some(output_text) = parsed["output_text"].as_str() {
+    if let Some(output_text) = parsed["output_text"]
+        .as_str()
+        .filter(|s| !s.trim().is_empty())
+    {
         return Some(output_text.to_owned());
     }
     None
