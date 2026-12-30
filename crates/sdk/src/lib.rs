@@ -5,7 +5,8 @@ use futures_util::{SinkExt, StreamExt};
 pub use horon_network_core::{Action, Request, Store, now};
 pub use horon_network_crypto::{Identity, Public, WrappedRoomKey};
 use horon_network_crypto::{
-    open_e2ee_message, random_key, request, seal_e2ee_message, unwrap_room_key, wrap_room_key,
+    Zeroizing, open_e2ee_message, random_key, request, seal_e2ee_message, unwrap_room_key,
+    wrap_room_key,
 };
 pub use relay::{ServeOptions, serve, serve_with_options};
 use serde::{Deserialize, Serialize};
@@ -20,7 +21,6 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
-use zeroize::Zeroizing;
 
 pub const MAX_PACKET: usize = 256 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;

@@ -79,7 +79,7 @@ use x_wing::{
     Ciphertext, DecapsulationKeyRejectNonContrib, Decapsulator as _, Encapsulate as _,
     EncapsulationKey, KeyExport as _, TryDecapsulate as _,
 };
-use zeroize::Zeroizing;
+pub use zeroize::Zeroizing;
 
 #[cfg(test)]
 mod tests;

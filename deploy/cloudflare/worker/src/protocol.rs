@@ -249,7 +249,7 @@ impl Action {
     pub fn target_room(&self) -> Option<&str> {
         use Action::*;
         match self {
-            Create { room }
+            Create { room, .. }
             | Invite { room, .. }
             | Join { room }
             | Role { room, .. }
