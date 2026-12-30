@@ -169,11 +169,12 @@ impl Client {
             let url = reqwest::Url::parse(&endpoint.url)?;
             ensure!(
                 matches!(url.scheme(), "http" | "https" | "ws" | "wss")
+                    && !endpoint.url.contains('\\')
                     && url.username().is_empty()
                     && url.password().is_none()
                     && url.query().is_none()
                     && url.fragment().is_none(),
-                "use a relay URL without credentials, query or fragment"
+                "use a relay URL without credentials, backslashes, query or fragment"
             );
             if matches!(url.scheme(), "ws" | "wss") {
                 Transport::Ws {

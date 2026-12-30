@@ -86,6 +86,7 @@ pub async fn tool(
     tool: &str,
     args: Value,
 ) -> Result<Value> {
+    ensure!(parent > 0, "use a positive message sequence");
     let permit = reserve(c, room, parent, "tool").await?;
     let result = tokio::time::timeout(
         Duration::from_secs(90),

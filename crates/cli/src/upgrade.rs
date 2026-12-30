@@ -87,6 +87,7 @@ fn https_client(total_timeout: Duration) -> Result<reqwest::Client> {
 }
 
 fn validate_remote_https_url(raw: &str) -> Result<()> {
+    ensure!(!raw.contains('\\'), "URL must not contain backslashes");
     let parsed = reqwest::Url::parse(raw).context("invalid HTTPS URL")?;
     ensure!(parsed.scheme() == "https", "URL must use HTTPS");
     ensure!(

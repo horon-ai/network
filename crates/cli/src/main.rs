@@ -331,11 +331,12 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
         let parsed = reqwest::Url::parse(&normalized).context("invalid health URL")?;
         ensure!(
             matches!(parsed.scheme(), "http" | "https")
+                && !normalized.contains('\\')
                 && parsed.username().is_empty()
                 && parsed.password().is_none()
                 && parsed.query().is_none()
                 && parsed.fragment().is_none(),
-            "health URL must use http/https without credentials, query, or fragment"
+            "health URL must use http/https without credentials, backslashes, query, or fragment"
         );
         (
             base_builder,
