@@ -1028,3 +1028,216 @@ async fn events_tracks_separate_socket_quota_and_skips_duplicate_send_wakes() {
     ev_a.close().await;
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn round1_hardening_filter_deferred_1013_keepalive_rate_url_and_unauth_cap() {
+    use horon_network_sdk::events_ws_url;
+
+    // R1A-10: case-insensitive URL schemes & empty-userinfo '@' rejection.
+    assert_eq!(
+        events_ws_url("HTTPS://relay.example.com/base/").unwrap(),
+        "wss://relay.example.com/base/v1/events"
+    );
+    assert_eq!(
+        events_ws_url("HTTP://127.0.0.1:8787").unwrap(),
+        "ws://127.0.0.1:8787/v1/events"
+    );
+    assert!(events_ws_url("http://@127.0.0.1:8787").is_err());
+
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    let bot_id = Identity::generate();
+    admin
+        .call(Action::Register {
+            id: "bot".into(),
+            fingerprint: bot_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Create {
+            room: "filt".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "filt".into(),
+            peer: "bot".into(),
+        })
+        .await
+        .unwrap();
+    let bot_client =
+        Client::new_direct(relay.endpoint(), "bot".into(), clone_identity(&bot_id)).unwrap();
+    bot_client
+        .call(Action::Join {
+            room: "filt".into(),
+        })
+        .await
+        .unwrap();
+
+    // R1A-4: Action::Filter mute/block suppresses Message pushes for filtered sender.
+    let (_, mut bot_stream) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "bot",
+        &bot_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+    bot_client
+        .call(Action::Filter {
+            peer: "admin".into(),
+            mode: "mute".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Send {
+            room: "filt".into(),
+            text: "muted message".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            bot_stream.next_event(Duration::from_secs(10)),
+        )
+        .await
+        .is_err(),
+        "muted sender must not emit Message wake to subscriber"
+    );
+
+    // R1A-1: Duration::MAX heartbeat does not panic; clear filter & verify normal delivery.
+    bot_client
+        .call(Action::Filter {
+            peer: "admin".into(),
+            mode: "allow".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Send {
+            room: "filt".into(),
+            text: "unmuted message".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    let unmuted =
+        tokio::time::timeout(Duration::from_secs(3), bot_stream.next_event(Duration::MAX))
+            .await
+            .unwrap()
+            .unwrap();
+    assert!(matches!(
+        unmuted,
+        RelayPushEvent::Message { ref room, seq: 2, .. } if room == "filt"
+    ));
+    bot_stream.close().await;
+
+    // R1A-8: Retryable Deferred handshake (clock skew) closes with 1013 (Closed), NOT 4003 (Unauthorized).
+    let (mut ws_skew, _) = connect_async(format!("ws://{}/v1/events", relay.addr))
+        .await
+        .unwrap();
+    let skew_plain = serde_json::to_vec(&Request {
+        actor: "bot".into(),
+        nonce: random_id(),
+        time: now() - 500,
+        action: Action::Rooms,
+    })
+    .unwrap();
+    let (skew_pkt, _) = request(&bot_id, &relay.relay_pub, &skew_plain).unwrap();
+    ws_skew
+        .send(Message::Binary(
+            serde_json::to_vec(&skew_pkt).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let skew_code = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws_skew.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        skew_code,
+        Some(1013),
+        "Deferred handshake must close with 1013"
+    );
+
+    // R1A-9: Flooding horon-ping in Phase 2 closes with 1008 ("keepalive rate exceeded").
+    let (mut ws_flood, _) = connect_async(format!("ws://{}/v1/events", relay.addr))
+        .await
+        .unwrap();
+    let hs_plain = serde_json::to_vec(&Request {
+        actor: "bot".into(),
+        nonce: random_id(),
+        time: now(),
+        action: Action::Rooms,
+    })
+    .unwrap();
+    let (hs_pkt, _) = request(&bot_id, &relay.relay_pub, &hs_plain).unwrap();
+    ws_flood
+        .send(Message::Binary(serde_json::to_vec(&hs_pkt).unwrap().into()))
+        .await
+        .unwrap();
+    // Consume handshake binary reply.
+    let _ = tokio::time::timeout(Duration::from_secs(3), ws_flood.next()).await;
+    for _ in 0..20 {
+        let _ = ws_flood.send(Message::Text(EVENTS_PING_TEXT.into())).await;
+    }
+    let flood_code = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws_flood.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        flood_code,
+        Some(1008),
+        "keepalive flood must close with 1008"
+    );
+
+    // R1A-3: Unauthenticated /v1/events sub-quota caps unauth connections at 32 (33rd gets HTTP 429).
+    let mut unauth_conns = Vec::new();
+    for _ in 0..32 {
+        let (ws, _) = connect_async(format!("ws://{}/v1/events", relay.addr))
+            .await
+            .unwrap();
+        unauth_conns.push(ws);
+    }
+    let rejected_33rd = connect_async(format!("ws://{}/v1/events", relay.addr)).await;
+    assert!(
+        rejected_33rd.is_err(),
+        "33rd simultaneous unauthenticated /v1/events socket must be rejected with 429"
+    );
+    drop(unauth_conns);
+
+    relay.shutdown().await;
+}

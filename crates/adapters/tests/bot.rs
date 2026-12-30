@@ -55,6 +55,7 @@ fn sample_event(bot_name: &str, bot_actor: &str, text: &str) -> BotEvent {
             parent: None,
             time: Some(1_699_999_900),
         }],
+        permit: None,
     }
 }
 
@@ -177,6 +178,44 @@ fn shipped_bots_example_and_all_presets_validate_cleanly() {
             "PICKLE_WEBHOOK_TOKEN".to_owned()
         ]
     );
+
+    // R1B-18: invalid room name rejected by preset_bot before saving.
+    assert!(preset_bot("pickle", "pickle", vec!["invalid room!".into()]).is_err());
+
+    // R1B-8: overlapping enabled Reply-mode bots sharing one actor are rejected; disjoint rooms or Notify bots pass.
+    let mut conflict = BotConfigFile::default();
+    conflict.bots.insert(
+        "alpha".into(),
+        base_spec(
+            "shared",
+            BotDriver::Webhook {
+                url: "http://127.0.0.1:9001/a".into(),
+                auth_bearer_env: None,
+                hmac_secret_env: None,
+                headers_env: BTreeMap::new(),
+            },
+        ),
+    );
+    conflict.bots.insert(
+        "beta".into(),
+        base_spec(
+            "shared",
+            BotDriver::Webhook {
+                url: "http://127.0.0.1:9002/b".into(),
+                auth_bearer_env: None,
+                hmac_secret_env: None,
+                headers_env: BTreeMap::new(),
+            },
+        ),
+    );
+    assert!(
+        validate_bots_config(&conflict)
+            .unwrap_err()
+            .to_string()
+            .contains("overlapping rooms")
+    );
+    conflict.bots.get_mut("beta").unwrap().rooms = vec!["other".into()];
+    validate_bots_config(&conflict).unwrap();
 }
 
 #[tokio::test]

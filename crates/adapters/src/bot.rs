@@ -284,6 +284,10 @@ pub struct BotEvent {
     pub system_prompt: Option<String>,
     #[serde(default)]
     pub history: Vec<ContextMessage>,
+    /// Active relay turn-reservation permit (present in `reply` mode so async `202` webhooks
+    /// can submit their own `Action::Send { permit }` or `Action::Finish { permit }`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permit: Option<String>,
 }
 
 /// Outcome returned by [`invoke_bot`].
@@ -498,7 +502,46 @@ pub fn validate_bots_config(config: &BotConfigFile) -> Result<()> {
         validate_identifier(name, "bot name")?;
         validate_bot_spec(name, spec)?;
     }
+    // Reject enabled Reply-mode bots sharing the same relay actor with overlapping room scopes,
+    // because relay permits enforce UNIQUE(actor, parent, kind) and would starve the second bot.
+    let reply_bots: Vec<(&String, &BotSpec)> = config
+        .bots
+        .iter()
+        .filter(|(_, spec)| spec.enabled && spec.effective_reply_mode() == ReplyMode::Reply)
+        .collect();
+    for (idx, (name_a, spec_a)) in reply_bots.iter().enumerate() {
+        for (name_b, spec_b) in &reply_bots[idx + 1..] {
+            if spec_a.actor == spec_b.actor && room_scopes_overlap(spec_a, spec_b) {
+                bail!(
+                    "enabled reply bots `{name_a}` and `{name_b}` share actor `{}` with overlapping rooms; assign each reply bot a dedicated actor key or disjoint rooms",
+                    spec_a.actor
+                );
+            }
+        }
+    }
     Ok(())
+}
+
+fn room_scopes_overlap(a: &BotSpec, b: &BotSpec) -> bool {
+    match (a.rooms.is_empty(), b.rooms.is_empty()) {
+        // Both are wildcards: overlap always exists for any non-excluded room.
+        (true, true) => true,
+        // `a` is wildcard, `b` has explicit rooms: overlaps if any explicit room in `b` is watched by `a`.
+        (true, false) => b
+            .rooms
+            .iter()
+            .any(|room| b.watches_room(room) && a.watches_room(room)),
+        // `b` is wildcard, `a` has explicit rooms.
+        (false, true) => a
+            .rooms
+            .iter()
+            .any(|room| a.watches_room(room) && b.watches_room(room)),
+        // Both explicit: overlaps if any room is watched by both.
+        (false, false) => a
+            .rooms
+            .iter()
+            .any(|room| a.watches_room(room) && b.watches_room(room)),
+    }
 }
 
 /// Validates a single [`BotSpec`].
@@ -872,6 +915,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
             preset_names().join(", ")
         ),
     };
+    validate_bot_spec(preset, &spec)?;
     Ok((preset.to_owned(), spec))
 }
 
@@ -1214,6 +1258,7 @@ async fn invoke_inner(
                 "e2ee": event.e2ee,
                 "system_prompt": event.system_prompt,
                 "history": event.history,
+                "permit": event.permit,
             }))?;
 
             let delivery_id = format!("{}:{}:{}", event.room, event.seq, event.bot_actor);

@@ -90,11 +90,12 @@ pub struct EventStream {
     ws: net::WsStream,
     push_key: Zeroizing<[u8; 32]>,
     last_activity: Instant,
+    next_heartbeat: Option<Instant>,
 }
 
 /// Converts a Horon Network endpoint URL (`http`, `https`, `ws`, `wss`) to its `/v1/events` WS URL.
 pub fn events_ws_url(endpoint_url: &str) -> std::result::Result<String, EventStreamError> {
-    let raw = endpoint_url.trim_end_matches('/');
+    let raw = endpoint_url.trim().trim_end_matches('/');
     if raw.starts_with("unix:") {
         return Err(EventStreamError::Unsupported(
             "unix socket endpoints use polling fallback".to_owned(),
@@ -105,19 +106,26 @@ pub fn events_ws_url(endpoint_url: &str) -> std::result::Result<String, EventStr
             "invalid relay URL for /v1/events"
         )));
     }
-    let converted = if let Some(rest) = raw.strip_prefix("http://") {
-        format!("ws://{rest}/v1/events")
-    } else if let Some(rest) = raw.strip_prefix("https://") {
-        format!("wss://{rest}/v1/events")
-    } else if raw.starts_with("ws://") || raw.starts_with("wss://") {
-        format!("{raw}/v1/events")
-    } else {
-        return Err(EventStreamError::Transport(anyhow!(
-            "unsupported relay URL scheme for /v1/events"
-        )));
-    };
-    let parsed = reqwest::Url::parse(&converted)
+    // Reject any raw '@' in the authority section (including empty userinfo like `http://@host`).
+    if let Some((_, rest)) = raw.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        if authority.contains('@') {
+            return Err(EventStreamError::Transport(anyhow!(
+                "relay URL must not contain credentials or userinfo"
+            )));
+        }
+    }
+    let mut parsed = reqwest::Url::parse(raw)
         .map_err(|e| EventStreamError::Transport(anyhow!("invalid /v1/events URL: {e}")))?;
+    let ws_scheme = match parsed.scheme() {
+        "http" | "ws" => "ws",
+        "https" | "wss" => "wss",
+        _ => {
+            return Err(EventStreamError::Transport(anyhow!(
+                "unsupported relay URL scheme for /v1/events"
+            )));
+        }
+    };
     if parsed.host_str().is_none_or(str::is_empty)
         || !parsed.username().is_empty()
         || parsed.password().is_some()
@@ -128,7 +136,13 @@ pub fn events_ws_url(endpoint_url: &str) -> std::result::Result<String, EventStr
             "relay URL must not contain credentials, query, or fragment"
         )));
     }
-    Ok(converted)
+    parsed.set_scheme(ws_scheme).map_err(|()| {
+        EventStreamError::Transport(anyhow!("cannot switch URL scheme to WebSocket"))
+    })?;
+    let base_path = parsed.path().trim_end_matches('/');
+    let events_path = format!("{base_path}/v1/events");
+    parsed.set_path(&events_path);
+    Ok(parsed.to_string())
 }
 
 impl EventStream {
@@ -260,30 +274,64 @@ impl EventStream {
                 ws,
                 push_key,
                 last_activity: Instant::now(),
+                next_heartbeat: None,
             },
         ))
     }
 
-    /// Waits for the next encrypted push notification, sending periodic `"horon-ping"` heartbeats.
+    /// Waits for the next encrypted push notification, sending periodic `"horon-ping"` heartbeats
+    /// on a persistent schedule that is never starved by incoming push events.
     pub async fn next_event(
         &mut self,
         heartbeat_interval: Duration,
     ) -> std::result::Result<RelayPushEvent, EventStreamError> {
-        let interval = heartbeat_interval.max(Duration::from_secs(1));
-        let idle_deadline = interval.saturating_mul(2) + Duration::from_secs(15);
-        let mut ticker = tokio::time::interval(interval);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume immediate first tick so heartbeats fire after `interval`.
-        ticker.tick().await;
+        let interval = heartbeat_interval
+            .max(Duration::from_secs(1))
+            .min(Duration::from_secs(86_400));
+        let idle_deadline = interval
+            .saturating_mul(2)
+            .saturating_add(Duration::from_secs(15));
+        let now_inst = Instant::now();
+
+        // Initialize or keep persistent heartbeat schedule across repeated `next_event` calls.
+        let mut ping_due = self.next_heartbeat.unwrap_or(now_inst + interval);
+        if self.next_heartbeat.is_none() {
+            self.next_heartbeat = Some(ping_due);
+        }
+
+        // If a ping is already overdue (e.g., busy stream returned many push events before the
+        // interval elapsed, or caller spent time syncing), send one immediately before waiting.
+        if now_inst >= ping_due {
+            timeout(
+                Duration::from_secs(5),
+                self.ws.send(Message::Text(EVENTS_PING_TEXT.into())),
+            )
+            .await
+            .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
+            .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+            ping_due = Instant::now() + interval;
+            self.next_heartbeat = Some(ping_due);
+        }
+
+        // If caller stayed busy longer than `idle_deadline` between calls, grant a short grace
+        // window for the freshly sent ping's pong rather than falsely failing without reading.
+        let min_grace = Instant::now() + Duration::from_secs(5);
+        let mut activity_deadline = self
+            .last_activity
+            .checked_add(idle_deadline)
+            .unwrap_or_else(|| Instant::now() + idle_deadline)
+            .max(min_grace);
 
         loop {
-            if self.last_activity.elapsed() > idle_deadline {
-                return Err(EventStreamError::Closed(
-                    "event stream heartbeat timeout".to_owned(),
-                ));
-            }
+            let ping_sleep = tokio::time::sleep_until(ping_due);
+            let idle_sleep = tokio::time::sleep_until(activity_deadline);
             tokio::select! {
-                _ = ticker.tick() => {
+                _ = idle_sleep => {
+                    return Err(EventStreamError::Closed(
+                        "event stream heartbeat timeout".to_owned(),
+                    ));
+                }
+                _ = ping_sleep => {
                     timeout(
                         Duration::from_secs(5),
                         self.ws.send(Message::Text(EVENTS_PING_TEXT.into())),
@@ -291,6 +339,8 @@ impl EventStream {
                     .await
                     .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
                     .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+                    ping_due = Instant::now() + interval;
+                    self.next_heartbeat = Some(ping_due);
                 }
                 item = self.ws.next() => {
                     match item {
@@ -313,9 +363,17 @@ impl EventStream {
                         }
                         Some(Ok(Message::Text(text))) if text.as_str() == EVENTS_PONG_TEXT => {
                             self.last_activity = Instant::now();
+                            activity_deadline = self
+                                .last_activity
+                                .checked_add(idle_deadline)
+                                .unwrap_or_else(|| Instant::now() + idle_deadline);
                         }
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
                             self.last_activity = Instant::now();
+                            activity_deadline = self
+                                .last_activity
+                                .checked_add(idle_deadline)
+                                .unwrap_or_else(|| Instant::now() + idle_deadline);
                         }
                         Some(Ok(Message::Close(frame))) => {
                             return Err(classify_close(frame));

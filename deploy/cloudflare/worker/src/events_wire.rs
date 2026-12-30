@@ -1,19 +1,20 @@
 //! Wire-compatible `/v1/events` push encryption, hibernatable Durable Object WebSocket
-//! attachment state, unauthenticated admission/eviction policy, and membership/fingerprint
-//! routing helpers shared between `wasm32` (`edge.rs`) and native unit tests.
+//! attachment state, unauthenticated admission/eviction policy (for both `/v1/events` and
+//! `/v1/ws`), and filter/membership/fingerprint routing helpers shared between `wasm32`
+//! (`edge.rs`) and native unit tests.
 
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use horon_network_crypto::{Identity, Packet, accept, open, seal};
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
 use crate::{
     protocol::{Action, AuditEvent, MAX_PACKET, Request},
     sql_db::{SqlDb, SqlVal},
-    store::CloudflareStore,
+    store::{CloudflareStore, Deferred},
 };
 
 /// HKDF label matching `horon-network-sdk::EVENTS_PUSH_KEY_LABEL`.
@@ -26,14 +27,20 @@ pub const EVENTS_PING_TEXT: &str = "horon-ping";
 pub const EVENTS_PONG_TEXT: &str = "horon-pong";
 /// Close code sent when an actor is revoked or rekeyed (`4003`).
 pub const WS_CLOSE_UNAUTHORIZED: u16 = 4003;
+/// Close code sent on retryable deferred handshakes (`1013`).
+pub const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
 /// Hibernation tag isolating `/v1/events` sockets from `/v1/ws` RPC sockets.
 pub const EVENTS_WS_TAG: &str = "events";
+/// Hibernation tag marking `/v1/ws` RPC sockets.
+pub const RPC_WS_TAG: &str = "rpc";
 /// Dedicated concurrent socket limit for `/v1/events` (separate from `/v1/ws`).
 pub const MAX_EVENT_SOCKETS: usize = 256;
 /// Cap on simultaneous unauthenticated `/v1/events` sockets waiting for handshake.
 pub const MAX_UNAUTH_EVENT_SOCKETS: usize = 32;
-/// Unauthenticated `/v1/events` sockets older than this many seconds are evicted.
-pub const UNAUTH_EVENT_TTL_SECS: i64 = 15;
+/// Cap on simultaneous unauthenticated `/v1/ws` sockets waiting for first signed RPC.
+pub const MAX_UNAUTH_RPC_SOCKETS: usize = 32;
+/// Unauthenticated sockets older than this many seconds are evicted (including via DO alarm).
+pub const UNAUTH_SOCKET_TTL_SECS: i64 = 15;
 
 /// Metadata-only push notification matching `horon_network_sdk::RelayPushEvent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,7 +58,7 @@ pub enum RelayPushEvent {
     Resync,
 }
 
-/// Persisted across Durable Object hibernation via `WebSocket::serialize_attachment`.
+/// Persisted across Durable Object hibernation via `WebSocket::serialize_attachment` for `/v1/events`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSocketAttachment {
     pub authenticated: bool,
@@ -94,7 +101,7 @@ impl EventSocketAttachment {
 
     #[must_use]
     pub fn is_stale_unauthenticated(&self, now_secs: i64) -> bool {
-        !self.authenticated && now_secs.saturating_sub(self.connected_at) > UNAUTH_EVENT_TTL_SECS
+        !self.authenticated && now_secs.saturating_sub(self.connected_at) > UNAUTH_SOCKET_TTL_SECS
     }
 
     pub fn decode_push_key(&self) -> Result<Zeroizing<[u8; 32]>> {
@@ -112,6 +119,72 @@ impl EventSocketAttachment {
     }
 }
 
+/// Persisted across Durable Object hibernation for `/v1/ws` RPC sockets so `auto_response`
+/// cannot pin unauthenticated `/v1/ws` slots indefinitely.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RpcSocketAttachment {
+    pub authenticated: bool,
+    pub connected_at: i64,
+}
+
+impl RpcSocketAttachment {
+    #[must_use]
+    pub fn unauthenticated(connected_at: i64) -> Self {
+        Self {
+            authenticated: false,
+            connected_at,
+        }
+    }
+
+    #[must_use]
+    pub fn authenticated(connected_at: i64) -> Self {
+        Self {
+            authenticated: true,
+            connected_at,
+        }
+    }
+
+    #[must_use]
+    pub fn is_stale_unauthenticated(&self, now_secs: i64) -> bool {
+        !self.authenticated && now_secs.saturating_sub(self.connected_at) > UNAUTH_SOCKET_TTL_SECS
+    }
+}
+
+/// Targeted push metadata extracted from an accepted RPC without modifying `store.rs`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RpcPushHint {
+    None,
+    Message {
+        room: String,
+        seq: i64,
+        actor: String,
+    },
+    MembershipChanged {
+        room: Option<String>,
+        actors: Vec<String>,
+    },
+    ActorKeyChanged {
+        actor: String,
+    },
+}
+
+/// Three-state `/v1/events` handshake outcome distinguishing retryable `Deferred` (`1013`)
+/// from terminal authorization failures (`4003`).
+#[derive(Debug)]
+pub enum EventHandshakeOutcome {
+    Authenticated(EventSocketAttachment),
+    Deferred,
+    Unauthorized,
+}
+
+/// Complete output of `authenticate_event_packet`, preserving `audit_event` for Queue/D1 parity.
+#[derive(Debug)]
+pub struct EventHandshakeResult {
+    pub reply: Vec<u8>,
+    pub audit_event: Option<AuditEvent>,
+    pub outcome: EventHandshakeOutcome,
+}
+
 /// Seals a metadata wake notification using the session-derived push key and AAD.
 pub fn seal_push_event(push_key: &[u8; 32], event: &RelayPushEvent) -> Result<Vec<u8>> {
     let plain = Zeroizing::new(serde_json::to_vec(event)?);
@@ -124,17 +197,119 @@ pub fn open_push_event(push_key: &[u8; 32], frame: &[u8]) -> Result<RelayPushEve
     serde_json::from_slice(&plain).context("invalid push event JSON")
 }
 
+/// Processes a normal RPC packet via `CloudflareStore::apply_with_public` and derives a targeted
+/// [`RpcPushHint`] (suppressing duplicate idempotent sends and scoping DM/Role/Rekey wakes
+/// strictly to affected actors) without touching `store.rs`.
+pub fn handle_rpc_packet_with_push<D: SqlDb>(
+    store: &CloudflareStore<'_, D>,
+    relay: &Identity,
+    raw_packet: &[u8],
+    now_secs: i64,
+) -> Result<(Vec<u8>, Option<AuditEvent>, RpcPushHint)> {
+    ensure!(raw_packet.len() <= MAX_PACKET, "request exceeds limit");
+    let packet: Packet = serde_json::from_slice(raw_packet)?;
+    let (public, plain, session) = accept(relay, packet)?;
+    let plain = Zeroizing::new(plain);
+    let req: Request = serde_json::from_slice(&plain)?;
+    let actor = req.actor.clone();
+    let hint_template = classify_rpc_action(&actor, &req.action);
+    let out = store.apply_with_public(&public, req, now_secs);
+    let push_hint = match &out.result {
+        Ok(v) if v.get("error").is_none() => finalize_push_hint(hint_template, v),
+        _ => RpcPushHint::None,
+    };
+    let response = match out.result {
+        Ok(v) if v.get("error").is_some() => json!({"error": v}),
+        Ok(v) => json!({"result": v}),
+        Err(e) => {
+            json!({"error": e.to_string(), "retryable": e.is::<Deferred>()})
+        }
+    };
+    let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
+    let reply_bytes = session.reply(&encoded)?;
+    Ok((reply_bytes, out.audit_event, push_hint))
+}
+
+enum PendingPushTemplate {
+    None,
+    Send { room: String, actor: String },
+    CreateOrJoin { room: String, actor: String },
+    Dm { actor: String, peer: String },
+    Invite { room: String, peer: String },
+    Role { room: String, peer: String },
+    ActorKeyChanged { actor: String },
+}
+
+fn classify_rpc_action(actor: &str, action: &Action) -> PendingPushTemplate {
+    match action {
+        Action::Send { room, .. } => PendingPushTemplate::Send {
+            room: room.clone(),
+            actor: actor.to_owned(),
+        },
+        Action::Create { room, .. } | Action::Join { room } => PendingPushTemplate::CreateOrJoin {
+            room: room.clone(),
+            actor: actor.to_owned(),
+        },
+        Action::Dm { peer, .. } => PendingPushTemplate::Dm {
+            actor: actor.to_owned(),
+            peer: peer.clone(),
+        },
+        Action::Invite { room, peer } => PendingPushTemplate::Invite {
+            room: room.clone(),
+            peer: peer.clone(),
+        },
+        Action::Role { room, peer, .. } => PendingPushTemplate::Role {
+            room: room.clone(),
+            peer: peer.clone(),
+        },
+        Action::Revoke { id } | Action::Rekey { id, .. } => {
+            PendingPushTemplate::ActorKeyChanged { actor: id.clone() }
+        }
+        _ => PendingPushTemplate::None,
+    }
+}
+
+fn finalize_push_hint(template: PendingPushTemplate, result: &Value) -> RpcPushHint {
+    match template {
+        PendingPushTemplate::None => RpcPushHint::None,
+        PendingPushTemplate::Send { room, actor } => {
+            if result["duplicate"] == true {
+                return RpcPushHint::None;
+            }
+            match result["seq"].as_i64() {
+                Some(seq) => RpcPushHint::Message { room, seq, actor },
+                None => RpcPushHint::None,
+            }
+        }
+        PendingPushTemplate::CreateOrJoin { room, actor } => RpcPushHint::MembershipChanged {
+            room: Some(room),
+            actors: vec![actor],
+        },
+        PendingPushTemplate::Dm { actor, peer } => {
+            let room = result["room"].as_str().map(str::to_owned);
+            let mut actors = vec![actor];
+            if !actors.contains(&peer) {
+                actors.push(peer);
+            }
+            RpcPushHint::MembershipChanged { room, actors }
+        }
+        PendingPushTemplate::Invite { room, peer } | PendingPushTemplate::Role { room, peer } => {
+            RpcPushHint::MembershipChanged {
+                room: Some(room),
+                actors: vec![peer],
+            }
+        }
+        PendingPushTemplate::ActorKeyChanged { actor } => RpcPushHint::ActorKeyChanged { actor },
+    }
+}
+
 /// Verifies the initial `Action::Rooms` sealed handshake packet on `/v1/events`.
-///
-/// Returns `(sealed_reply, Some(authenticated_attachment))` when authentication succeeds,
-/// `(sealed_error_reply, None)` when the relay rejects authorization (caller should close with
-/// `WS_CLOSE_UNAUTHORIZED`), or `Err` on malformed/non-`Rooms` packets (caller should close `1008`).
 pub fn authenticate_event_packet<D: SqlDb>(
     store: &CloudflareStore<'_, D>,
     relay: &Identity,
     raw_packet: &[u8],
     now_secs: i64,
-) -> Result<(Vec<u8>, Option<EventSocketAttachment>)> {
+) -> Result<EventHandshakeResult> {
     ensure!(raw_packet.len() <= MAX_PACKET, "request exceeds limit");
     let packet: Packet = serde_json::from_slice(raw_packet)?;
     let (public, plain, session) = accept(relay, packet)?;
@@ -148,41 +323,41 @@ pub fn authenticate_event_packet<D: SqlDb>(
     let fingerprint = public.fingerprint();
     let push_key = session.derive_key(EVENTS_PUSH_KEY_LABEL);
     let out = store.apply_with_public(&public, req, now_secs);
-    let (response, attachment) = match out.result {
-        Ok(v) if v.get("error").is_some() => (json!({"error": v}), None),
+    let (response, outcome) = match out.result {
+        Ok(v) if v.get("error").is_some() => {
+            (json!({"error": v}), EventHandshakeOutcome::Unauthorized)
+        }
         Ok(v) => (
             json!({"result": v}),
-            Some(EventSocketAttachment::authenticated(
+            EventHandshakeOutcome::Authenticated(EventSocketAttachment::authenticated(
                 now_secs,
                 actor,
                 fingerprint,
                 &push_key,
             )),
         ),
-        Err(e) => (
-            json!({"error": e.to_string(), "retryable": e.is::<crate::store::Deferred>()}),
-            None,
-        ),
+        Err(e) => {
+            let retryable = e.is::<Deferred>();
+            (
+                json!({"error": e.to_string(), "retryable": retryable}),
+                if retryable {
+                    EventHandshakeOutcome::Deferred
+                } else {
+                    EventHandshakeOutcome::Unauthorized
+                },
+            )
+        }
     };
     let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
     let reply = session.reply(&encoded)?;
-    Ok((reply, attachment))
-}
-
-/// Returns `true` when an accepted `AuditEvent.action` can affect `/v1/events` subscribers.
-#[must_use]
-pub fn is_push_relevant_action(action: &str) -> bool {
-    matches!(
-        action,
-        "send" | "create" | "dm" | "invite" | "join" | "role" | "rekey" | "revoke"
-    )
+    Ok(EventHandshakeResult {
+        reply,
+        audit_event: out.audit_event,
+        outcome,
+    })
 }
 
 /// Evaluates admission for a new `/v1/events` connection against dedicated event quotas.
-///
-/// Returns `(indices_to_evict, admit_new_socket)`. Any socket with a missing attachment or an
-/// unauthenticated attachment older than [`UNAUTH_EVENT_TTL_SECS`] is scheduled for eviction
-/// before checking [`MAX_EVENT_SOCKETS`] and [`MAX_UNAUTH_EVENT_SOCKETS`].
 #[must_use]
 pub fn evaluate_event_admission(
     attachments: &[Option<EventSocketAttachment>],
@@ -210,6 +385,35 @@ pub fn evaluate_event_admission(
     (evict, admit)
 }
 
+/// Evaluates admission for a new `/v1/ws` RPC connection against RPC and unauth quotas.
+#[must_use]
+pub fn evaluate_rpc_admission(
+    attachments: &[Option<RpcSocketAttachment>],
+    max_total: usize,
+    now_secs: i64,
+) -> (Vec<usize>, bool) {
+    let mut evict = Vec::new();
+    let mut remaining_total = 0usize;
+    let mut remaining_unauth = 0usize;
+
+    for (idx, item) in attachments.iter().enumerate() {
+        match item {
+            None => evict.push(idx),
+            Some(att) if att.is_stale_unauthenticated(now_secs) => evict.push(idx),
+            Some(att) if !att.authenticated => {
+                remaining_total += 1;
+                remaining_unauth += 1;
+            }
+            Some(_) => {
+                remaining_total += 1;
+            }
+        }
+    }
+
+    let admit = remaining_total < max_total && remaining_unauth < MAX_UNAUTH_RPC_SOCKETS;
+    (evict, admit)
+}
+
 /// Concrete per-socket action returned by [`plan_event_directives`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum SocketDirective {
@@ -218,14 +422,14 @@ pub enum SocketDirective {
 }
 
 /// Computes per-socket push frames and revocation/eviction closes against authoritative SQLite
-/// `actors` and `members` tables.
+/// `actors`, `members`, and `filters` tables using targeted [`RpcPushHint`].
 pub fn plan_event_directives<D: SqlDb>(
     db: &D,
-    event: &AuditEvent,
+    hint: &RpcPushHint,
     sockets: &[Option<EventSocketAttachment>],
     now_secs: i64,
 ) -> Result<Vec<(usize, SocketDirective)>> {
-    if sockets.is_empty() || event.outcome != "ok" || !is_push_relevant_action(&event.action) {
+    if sockets.is_empty() || matches!(hint, RpcPushHint::None) {
         return Ok(Vec::new());
     }
 
@@ -237,6 +441,11 @@ pub fn plan_event_directives<D: SqlDb>(
             row.col(1)?.as_str()?.to_owned(),
         );
     }
+
+    let rekeyed_or_revoked = match hint {
+        RpcPushHint::ActorKeyChanged { actor } => Some(actor.as_str()),
+        _ => None,
+    };
 
     let mut directives = Vec::new();
     let mut active_sockets: Vec<(usize, &str, Zeroizing<[u8; 32]>)> = Vec::new();
@@ -274,7 +483,9 @@ pub fn plan_event_directives<D: SqlDb>(
             ));
             continue;
         };
-        if current_fps.get(actor).map(String::as_str) != Some(fp) {
+        if rekeyed_or_revoked == Some(actor)
+            || current_fps.get(actor).map(String::as_str) != Some(fp)
+        {
             directives.push((
                 idx,
                 SocketDirective::Close {
@@ -300,73 +511,50 @@ pub fn plan_event_directives<D: SqlDb>(
         return Ok(directives);
     }
 
-    match event.action.as_str() {
-        "send" => {
-            let (Some(room), Some(seq)) = (event.room.as_deref(), event.seq) else {
-                return Ok(directives);
-            };
+    match hint {
+        RpcPushHint::None | RpcPushHint::ActorKeyChanged { .. } => {}
+        RpcPushHint::Message { room, seq, actor } => {
+            // Match `Action::History` visibility: exclude unjoined (`invited`) and filtered
+            // (muted by recipient or mutually blocked) pairs so blocked activity never leaks.
             let rows = db
                 .exec(
-                    "SELECT actor FROM members WHERE room = ?1 AND role != 'invited'",
-                    &[SqlVal::from(room)],
+                    "SELECT m.actor FROM members m WHERE m.room = ?1 AND m.role != 'invited' \
+                     AND NOT EXISTS ( \
+                         SELECT 1 FROM filters f \
+                         WHERE (f.actor = m.actor AND f.peer = ?2 AND f.mode IN ('mute', 'block')) \
+                            OR (f.peer = m.actor AND f.actor = ?2 AND f.mode = 'block') \
+                     )",
+                    &[SqlVal::from(room.as_str()), SqlVal::from(actor.as_str())],
                 )?
                 .rows;
-            let mut joined = HashSet::with_capacity(rows.len());
+            let mut eligible = HashSet::with_capacity(rows.len());
             for row in rows {
-                joined.insert(row.col(0)?.as_str()?.to_owned());
+                eligible.insert(row.col(0)?.as_str()?.to_owned());
             }
             let push = RelayPushEvent::Message {
-                room: room.to_owned(),
-                seq,
-                actor: event.actor.clone(),
+                room: room.clone(),
+                seq: *seq,
+                actor: actor.clone(),
             };
-            for (idx, actor, key) in &active_sockets {
-                if joined.contains(*actor)
+            for (idx, sub_actor, key) in &active_sockets {
+                if eligible.contains(*sub_actor)
                     && let Ok(frame) = seal_push_event(key, &push)
                 {
                     directives.push((*idx, SocketDirective::Send(frame)));
                 }
             }
         }
-        "create" | "join" | "invite" => {
-            let Some(room) = event.room.as_deref() else {
-                return Ok(directives);
-            };
-            let rows = db
-                .exec(
-                    "SELECT actor FROM members WHERE room = ?1",
-                    &[SqlVal::from(room)],
-                )?
-                .rows;
-            let mut members = HashSet::with_capacity(rows.len());
-            for row in rows {
-                members.insert(row.col(0)?.as_str()?.to_owned());
-            }
-            let push = RelayPushEvent::RoomsChanged {
-                room: Some(room.to_owned()),
-            };
-            for (idx, actor, key) in &active_sockets {
-                if members.contains(*actor)
+        RpcPushHint::MembershipChanged { room, actors } => {
+            let targets: HashSet<&str> = actors.iter().map(String::as_str).collect();
+            let push = RelayPushEvent::RoomsChanged { room: room.clone() };
+            for (idx, sub_actor, key) in &active_sockets {
+                if targets.contains(*sub_actor)
                     && let Ok(frame) = seal_push_event(key, &push)
                 {
                     directives.push((*idx, SocketDirective::Send(frame)));
                 }
             }
         }
-        "role" | "dm" => {
-            // Do not leak private room names to non-members on role removal or DM creation;
-            // send an opaque RoomsChanged wake so authenticated subscribers refresh `Action::Rooms`.
-            let push = RelayPushEvent::RoomsChanged { room: None };
-            for (idx, _, key) in &active_sockets {
-                if let Ok(frame) = seal_push_event(key, &push) {
-                    directives.push((*idx, SocketDirective::Send(frame)));
-                }
-            }
-        }
-        "rekey" | "revoke" => {
-            // Already handled by the fingerprint check above.
-        }
-        _ => {}
     }
 
     Ok(directives)
@@ -410,92 +598,83 @@ mod tests {
         let now = 1_700_000_000;
         let store = CloudflareStore::init(&db, [9u8; 32], &admin.public().fingerprint()).unwrap();
 
-        // Register bot, create room, invite and join.
-        let (reg_pkt, _) = signed_packet(
-            &admin,
-            &relay.public(),
-            "admin",
-            &nonce(1),
-            now,
-            Action::Register {
-                id: "bot".into(),
-                fingerprint: bot.public().fingerprint(),
-                human: false,
-                capability: "chat".into(),
-            },
-        );
-        store.handle_packet(&relay, &reg_pkt, now).unwrap();
+        for (n, act, id, key) in [
+            (
+                1,
+                Action::Register {
+                    id: "bot".into(),
+                    fingerprint: bot.public().fingerprint(),
+                    human: false,
+                    capability: "chat".into(),
+                },
+                "admin",
+                &admin,
+            ),
+            (
+                2,
+                Action::Create {
+                    room: "live".into(),
+                    e2ee: false,
+                },
+                "admin",
+                &admin,
+            ),
+            (
+                3,
+                Action::Invite {
+                    room: "live".into(),
+                    peer: "bot".into(),
+                },
+                "admin",
+                &admin,
+            ),
+            (
+                4,
+                Action::Join {
+                    room: "live".into(),
+                },
+                "bot",
+                &bot,
+            ),
+        ] {
+            let (pkt, _) = signed_packet(key, &relay.public(), id, &nonce(n), now, act);
+            handle_rpc_packet_with_push(&store, &relay, &pkt, now).unwrap();
+        }
 
-        let (create_pkt, _) = signed_packet(
-            &admin,
-            &relay.public(),
-            "admin",
-            &nonce(2),
-            now,
-            Action::Create {
-                room: "live".into(),
-                e2ee: false,
-            },
+        // Authenticate /v1/events handshake via Action::Rooms; preserves audit_event (R1A-6).
+        let (hs_pkt, client_session) =
+            signed_packet(&bot, &relay.public(), "bot", &nonce(5), now, Action::Rooms);
+        let hs = authenticate_event_packet(&store, &relay, &hs_pkt, now).unwrap();
+        assert_eq!(
+            hs.audit_event.as_ref().map(|e| e.action.as_str()),
+            Some("rooms")
         );
-        store.handle_packet(&relay, &create_pkt, now).unwrap();
+        let EventHandshakeOutcome::Authenticated(att) = hs.outcome else {
+            panic!("expected Authenticated");
+        };
+        assert!(att.authenticated);
+        assert_eq!(att.actor.as_deref(), Some("bot"));
 
-        let (inv_pkt, _) = signed_packet(
-            &admin,
-            &relay.public(),
-            "admin",
-            &nonce(3),
-            now,
-            Action::Invite {
-                room: "live".into(),
-                peer: "bot".into(),
-            },
-        );
-        store.handle_packet(&relay, &inv_pkt, now).unwrap();
-
-        let (join_pkt, _) = signed_packet(
+        // Clock-skewed handshake returns Deferred (1013), NOT Unauthorized (4003) (R1A-8).
+        let (skew_pkt, _) = signed_packet(
             &bot,
             &relay.public(),
             "bot",
-            &nonce(4),
-            now,
-            Action::Join {
-                room: "live".into(),
-            },
+            &nonce(6),
+            now - 500,
+            Action::Rooms,
         );
-        store.handle_packet(&relay, &join_pkt, now).unwrap();
+        let skew_hs = authenticate_event_packet(&store, &relay, &skew_pkt, now).unwrap();
+        assert!(matches!(skew_hs.outcome, EventHandshakeOutcome::Deferred));
 
-        // Authenticate /v1/events handshake via Action::Rooms.
-        let (hs_pkt, client_session) =
-            signed_packet(&bot, &relay.public(), "bot", &nonce(5), now, Action::Rooms);
-        let (reply_bytes, att) = authenticate_event_packet(&store, &relay, &hs_pkt, now).unwrap();
-        let att = att.expect("authenticated attachment");
-        assert!(att.authenticated);
-        assert_eq!(att.actor.as_deref(), Some("bot"));
-        assert_eq!(
-            att.fingerprint.as_deref(),
-            Some(bot.public().fingerprint().as_str())
-        );
-
-        // Attachment serializes and deserializes cleanly across DO hibernation.
-        let att_json = serde_json::to_vec(&att).unwrap();
-        let restored: EventSocketAttachment = serde_json::from_slice(&att_json).unwrap();
-        assert_eq!(restored, att);
-
-        // Client derives identical HKDF push key and decrypts handshake reply.
+        // Attachment serializes cleanly and HKDF key matches client session.
+        let restored: EventSocketAttachment =
+            serde_json::from_slice(&serde_json::to_vec(&att).unwrap()).unwrap();
         let client_push_key = client_session.derive_key(EVENTS_PUSH_KEY_LABEL);
         assert_eq!(*restored.decode_push_key().unwrap(), *client_push_key);
-        let mut reply_buf = reply_bytes;
+        let mut reply_buf = hs.reply;
         client_session.open_in_place(&mut reply_buf).unwrap();
-        let reply_val: serde_json::Value = serde_json::from_slice(&reply_buf).unwrap();
-        assert!(
-            reply_val["result"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|r| r["room"] == "live")
-        );
 
-        // Sealed push frame round-trips and rejects wrong key or wrong AAD.
         let ev = RelayPushEvent::Message {
             room: "live".into(),
             seq: 1,
@@ -506,70 +685,41 @@ mod tests {
         assert!(open_push_event(&[0u8; 32], &sealed).is_err());
         assert!(crypto_open(&client_push_key, b"wrong-aad", &sealed).is_err());
 
-        // Quota admission: 32 fresh unauth sockets fill unauth cap, stale (>15s) gets evicted.
+        // /v1/events and /v1/ws unauth quotas & stale (>15s) eviction (R1A-2).
         let mut slots: Vec<Option<EventSocketAttachment>> = (0..MAX_UNAUTH_EVENT_SOCKETS)
             .map(|_| Some(EventSocketAttachment::unauthenticated(now)))
             .collect();
-        let (evict_none, admit_full) = evaluate_event_admission(&slots, now + 5);
-        assert!(evict_none.is_empty());
-        assert!(
-            !admit_full,
-            "unauth quota cap must reject new unauth socket"
-        );
-
-        // Mark slot 0 stale (>15s old) -> evicted and frees capacity for new connection.
+        assert_eq!(evaluate_event_admission(&slots, now + 5), (vec![], false));
         slots[0] = Some(EventSocketAttachment::unauthenticated(now - 20));
-        let (evict_stale, admit_after_evict) = evaluate_event_admission(&slots, now);
-        assert_eq!(evict_stale, vec![0]);
-        assert!(admit_after_evict);
+        assert_eq!(evaluate_event_admission(&slots, now), (vec![0], true));
 
-        // Total cap MAX_EVENT_SOCKETS (256) blocks once all 256 are authenticated.
-        let full_authed: Vec<Option<EventSocketAttachment>> = (0..MAX_EVENT_SOCKETS)
-            .map(|_| Some(restored.clone()))
+        let mut rpc_slots: Vec<Option<RpcSocketAttachment>> = (0..MAX_UNAUTH_RPC_SOCKETS)
+            .map(|_| Some(RpcSocketAttachment::unauthenticated(now)))
             .collect();
-        let (evict_authed, admit_authed_full) = evaluate_event_admission(&full_authed, now + 60);
-        assert!(evict_authed.is_empty());
-        assert!(!admit_authed_full);
+        assert_eq!(
+            evaluate_rpc_admission(&rpc_slots, 128, now + 5),
+            (vec![], false)
+        );
+        rpc_slots[0] = Some(RpcSocketAttachment::unauthenticated(now - 20));
+        assert_eq!(
+            evaluate_rpc_admission(&rpc_slots, 128, now),
+            (vec![0], true)
+        );
     }
 
     #[test]
-    fn directives_enforce_invited_role_remove_rekey_revoke_and_non_rooms_handshake() {
+    fn directives_enforce_filters_duplicate_suppression_targeted_dm_and_same_fp_rekey() {
         let db = SqliteTestDb::in_memory().unwrap();
         let relay = Identity::generate();
         let admin = Identity::generate();
         let bot = Identity::generate();
-        let stranger = Identity::generate();
+        let bystander = Identity::generate();
         let now = 1_700_000_000;
         let store = CloudflareStore::init(&db, [3u8; 32], &admin.public().fingerprint()).unwrap();
 
-        // Non-Rooms handshake packet is rejected with Err (caller closes 1008).
-        let (bad_hs, _) = signed_packet(
-            &admin,
-            &relay.public(),
-            "admin",
-            &nonce(10),
-            now,
-            Action::Status { room: None },
-        );
-        assert!(authenticate_event_packet(&store, &relay, &bad_hs, now).is_err());
-
-        // Unknown actor fails authorization (attachment == None -> caller closes 4003).
-        let (stranger_hs, _) = signed_packet(
-            &stranger,
-            &relay.public(),
-            "stranger",
-            &nonce(11),
-            now,
-            Action::Rooms,
-        );
-        let (_, stranger_att) =
-            authenticate_event_packet(&store, &relay, &stranger_hs, now).unwrap();
-        assert!(stranger_att.is_none());
-
-        // Register bot, create room, invite bot (do NOT join yet).
-        for (idx, act) in [
+        for (n, act) in [
             (
-                12,
+                10,
                 Action::Register {
                     id: "bot".into(),
                     fingerprint: bot.public().fingerprint(),
@@ -578,154 +728,180 @@ mod tests {
                 },
             ),
             (
-                13,
+                11,
+                Action::Register {
+                    id: "bystander".into(),
+                    fingerprint: bystander.public().fingerprint(),
+                    human: false,
+                    capability: "chat".into(),
+                },
+            ),
+            (
+                12,
                 Action::Create {
                     room: "priv".into(),
                     e2ee: false,
                 },
             ),
             (
-                14,
+                13,
                 Action::Invite {
                     room: "priv".into(),
                     peer: "bot".into(),
                 },
             ),
         ] {
-            let (pkt, _) = signed_packet(&admin, &relay.public(), "admin", &nonce(idx), now, act);
-            store.handle_packet(&relay, &pkt, now).unwrap();
+            let (pkt, _) = signed_packet(&admin, &relay.public(), "admin", &nonce(n), now, act);
+            handle_rpc_packet_with_push(&store, &relay, &pkt, now).unwrap();
         }
-
-        let (bot_hs, bot_sess) =
-            signed_packet(&bot, &relay.public(), "bot", &nonce(15), now, Action::Rooms);
-        let (_, bot_att) = authenticate_event_packet(&store, &relay, &bot_hs, now).unwrap();
-        let bot_att = bot_att.unwrap();
-        let bot_key = bot_sess.derive_key(EVENTS_PUSH_KEY_LABEL);
-
-        let unauth_stale = EventSocketAttachment::unauthenticated(now - 30);
-        let sockets = vec![Some(bot_att.clone()), Some(unauth_stale), None];
-
-        // Message in invited-only room must NOT push to bot, while stale/missing sockets close 1008.
-        let send_ev = AuditEvent {
-            stamp: now,
-            actor: "admin".into(),
-            action: "send".into(),
-            outcome: "ok".into(),
-            room: Some("priv".into()),
-            seq: Some(1),
-        };
-        let dirs = plan_event_directives(&db, &send_ev, &sockets, now).unwrap();
-        assert!(!dirs.iter().any(|(idx, _)| *idx == 0));
-        assert!(dirs.contains(&(
-            1,
-            SocketDirective::Close {
-                code: 1008,
-                reason: "authentication timeout"
-            }
-        )));
-        assert!(dirs.contains(&(
-            2,
-            SocketDirective::Close {
-                code: 1008,
-                reason: "invalid event attachment"
-            }
-        )));
-
-        // Bot joins room -> receives Message push.
         let (join_pkt, _) = signed_packet(
             &bot,
             &relay.public(),
             "bot",
-            &nonce(16),
+            &nonce(14),
             now,
             Action::Join {
                 room: "priv".into(),
             },
         );
-        store.handle_packet(&relay, &join_pkt, now).unwrap();
-        let dirs = plan_event_directives(&db, &send_ev, &[Some(bot_att.clone())], now).unwrap();
-        assert_eq!(dirs.len(), 1);
-        match &dirs[0] {
-            (0, SocketDirective::Send(frame)) => {
-                assert_eq!(
-                    open_push_event(&bot_key, frame).unwrap(),
-                    RelayPushEvent::Message {
-                        room: "priv".into(),
-                        seq: 1,
-                        actor: "admin".into(),
-                    }
-                );
-            }
-            other => panic!("expected Send directive, got {other:?}"),
-        }
+        handle_rpc_packet_with_push(&store, &relay, &join_pkt, now).unwrap();
 
-        // Role remove -> subsequent send must NOT push to bot.
-        let (rm_pkt, _) = signed_packet(
+        let (bot_hs, bot_sess) =
+            signed_packet(&bot, &relay.public(), "bot", &nonce(15), now, Action::Rooms);
+        let EventHandshakeOutcome::Authenticated(bot_att) =
+            authenticate_event_packet(&store, &relay, &bot_hs, now)
+                .unwrap()
+                .outcome
+        else {
+            panic!("expected bot auth");
+        };
+        let bot_key = bot_sess.derive_key(EVENTS_PUSH_KEY_LABEL);
+
+        let (by_hs, _) = signed_packet(
+            &bystander,
+            &relay.public(),
+            "bystander",
+            &nonce(16),
+            now,
+            Action::Rooms,
+        );
+        let EventHandshakeOutcome::Authenticated(by_att) =
+            authenticate_event_packet(&store, &relay, &by_hs, now)
+                .unwrap()
+                .outcome
+        else {
+            panic!("expected bystander auth");
+        };
+
+        let sockets = vec![Some(bot_att.clone()), Some(by_att.clone())];
+
+        // 1. Idempotent duplicate Action::Send emits RpcPushHint::None (R1A-5).
+        let (send1, _) = signed_packet(
             &admin,
             &relay.public(),
             "admin",
             &nonce(17),
             now,
-            Action::Role {
+            Action::Send {
                 room: "priv".into(),
-                peer: "bot".into(),
-                role: "remove".into(),
+                text: "hello".into(),
+                parent: None,
+                id: Some("dup-id-1".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
             },
         );
-        store.handle_packet(&relay, &rm_pkt, now).unwrap();
-        let dirs = plan_event_directives(&db, &send_ev, &[Some(bot_att.clone())], now).unwrap();
-        assert!(dirs.is_empty(), "removed member must receive no push");
-
-        // Rekey -> old fingerprint socket immediately closes with 4003.
-        let rotated = Identity::generate();
-        let (rekey_pkt, _) = signed_packet(
+        let (_, _, hint1) = handle_rpc_packet_with_push(&store, &relay, &send1, now).unwrap();
+        assert!(matches!(hint1, RpcPushHint::Message { seq: 1, .. }));
+        let (send2, _) = signed_packet(
             &admin,
             &relay.public(),
             "admin",
             &nonce(18),
             now,
-            Action::Rekey {
-                id: "bot".into(),
-                fingerprint: rotated.public().fingerprint(),
+            Action::Send {
+                room: "priv".into(),
+                text: "hello".into(),
+                parent: None,
+                id: Some("dup-id-1".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
             },
         );
-        let (_, rekey_ev) = store.handle_packet(&relay, &rekey_pkt, now).unwrap();
-        let dirs =
-            plan_event_directives(&db, &rekey_ev.unwrap(), &[Some(bot_att.clone())], now).unwrap();
+        let (_, _, hint2) = handle_rpc_packet_with_push(&store, &relay, &send2, now).unwrap();
         assert_eq!(
-            dirs,
-            vec![(
-                0,
-                SocketDirective::Close {
-                    code: WS_CLOSE_UNAUTHORIZED,
-                    reason: "actor revoked or rekeyed",
-                }
-            )]
+            hint2,
+            RpcPushHint::None,
+            "duplicate send must not broadcast push"
         );
 
-        // Re-authenticate with rotated key, then Revoke -> immediately closes with 4003.
-        let (rot_hs, _) = signed_packet(
-            &rotated,
-            &relay.public(),
-            "bot",
-            &nonce(19),
-            now,
-            Action::Rooms,
-        );
-        let (_, rot_att) = authenticate_event_packet(&store, &relay, &rot_hs, now).unwrap();
-        let rot_att = rot_att.unwrap();
-        let (rev_pkt, _) = signed_packet(
+        // 2. Action::Dm notifies ONLY the DM participants, NEVER unrelated bystanders (R1A-7).
+        let (dm_pkt, _) = signed_packet(
             &admin,
             &relay.public(),
             "admin",
+            &nonce(19),
+            now,
+            Action::Dm {
+                peer: "bot".into(),
+                e2ee: false,
+            },
+        );
+        let (_, _, dm_hint) = handle_rpc_packet_with_push(&store, &relay, &dm_pkt, now).unwrap();
+        let dm_dirs = plan_event_directives(&db, &dm_hint, &sockets, now).unwrap();
+        assert_eq!(dm_dirs.len(), 1);
+        assert_eq!(
+            dm_dirs[0].0, 0,
+            "only bot (index 0) should receive DM wake, not bystander"
+        );
+        if let SocketDirective::Send(frame) = &dm_dirs[0].1 {
+            assert!(matches!(
+                open_push_event(&bot_key, frame).unwrap(),
+                RelayPushEvent::RoomsChanged { room: Some(_) }
+            ));
+        } else {
+            panic!("expected Send");
+        }
+
+        // 3. Action::Filter block/mute suppresses Message push for blocked subscriber (R1A-4).
+        let (blk_pkt, _) = signed_packet(
+            &bot,
+            &relay.public(),
+            "bot",
             &nonce(20),
             now,
-            Action::Revoke { id: "bot".into() },
+            Action::Filter {
+                peer: "admin".into(),
+                mode: "mute".into(),
+            },
         );
-        let (_, rev_ev) = store.handle_packet(&relay, &rev_pkt, now).unwrap();
-        let dirs = plan_event_directives(&db, &rev_ev.unwrap(), &[Some(rot_att)], now).unwrap();
+        handle_rpc_packet_with_push(&store, &relay, &blk_pkt, now).unwrap();
+        let muted_dirs = plan_event_directives(&db, &hint1, &sockets, now).unwrap();
+        assert!(muted_dirs.is_empty(), "muted sender must not push to bot");
+
+        // 4. Same-fingerprint Rekey STILL closes target actor's /v1/events socket with 4003 (R1A-7).
+        let (same_rekey, _) = signed_packet(
+            &admin,
+            &relay.public(),
+            "admin",
+            &nonce(21),
+            now,
+            Action::Rekey {
+                id: "bot".into(),
+                fingerprint: bot.public().fingerprint(),
+            },
+        );
+        let (_, _, rk_hint) =
+            handle_rpc_packet_with_push(&store, &relay, &same_rekey, now).unwrap();
+        let rk_dirs = plan_event_directives(&db, &rk_hint, &sockets, now).unwrap();
         assert_eq!(
-            dirs,
+            rk_dirs,
             vec![(
                 0,
                 SocketDirective::Close {

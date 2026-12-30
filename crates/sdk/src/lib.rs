@@ -707,12 +707,18 @@ impl Client {
                 if let Some(rows) = out.as_array_mut() {
                     let cache = self.e2ee.lock().await;
                     let room_keys = cache.keys.get(&room_name);
+                    let unavail = cache.unavailable_past_epochs.get(&room_name);
+                    let known_cur_epoch = cache.room_epoch.get(&room_name).copied();
                     for row in rows.iter_mut() {
                         if row["e2ee"] != true {
                             continue;
                         }
+                        let epoch_opt = row["epoch"].as_i64();
+                        let has_key = epoch_opt
+                            .and_then(|e| room_keys.and_then(|m| m.get(&e)))
+                            .is_some();
                         let decrypted = (|| -> Option<Value> {
-                            let epoch = row["epoch"].as_i64()?;
+                            let epoch = epoch_opt?;
                             let msg_actor = row["actor"].as_str()?;
                             let client_id = row["client_id"].as_str()?;
                             let parent = row["parent"].as_i64();
@@ -733,6 +739,17 @@ impl Client {
                             }
                             None => {
                                 row["decrypted"] = Value::Bool(false);
+                                let reason = if has_key {
+                                    "malformed_ciphertext"
+                                } else if epoch_opt.is_some_and(|e| {
+                                    unavail.is_some_and(|u| u.contains(&e))
+                                        || known_cur_epoch.is_some_and(|cur| e < cur)
+                                }) {
+                                    "unavailable_past_epoch"
+                                } else {
+                                    "missing_current_epoch_key"
+                                };
+                                row["decrypt_error"] = Value::String(reason.to_owned());
                             }
                         }
                     }

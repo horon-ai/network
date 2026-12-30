@@ -14,9 +14,11 @@ use zeroize::Zeroizing;
 
 use crate::{
     events_wire::{
-        EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_WS_TAG, EventSocketAttachment, SocketDirective,
-        WS_CLOSE_UNAUTHORIZED, authenticate_event_packet, evaluate_event_admission,
-        is_push_relevant_action, plan_event_directives,
+        EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_WS_TAG, EventHandshakeOutcome,
+        EventSocketAttachment, RPC_WS_TAG, RpcPushHint, RpcSocketAttachment, SocketDirective,
+        UNAUTH_SOCKET_TTL_SECS, WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED,
+        authenticate_event_packet, evaluate_event_admission, evaluate_rpc_admission,
+        handle_rpc_packet_with_push, plan_event_directives,
     },
     protocol::{AuditEvent, MAX_PACKET, PROTOCOL_VERSION},
     sql_db::DoSqlDb,
@@ -267,11 +269,14 @@ impl RelayObject {
             .ok_or_else(|| anyhow!("relay secrets unavailable"))
     }
 
-    fn process_packet(&self, raw_packet: &[u8]) -> AnyResult<(Vec<u8>, Option<AuditEvent>)> {
+    fn process_packet(
+        &self,
+        raw_packet: &[u8],
+    ) -> AnyResult<(Vec<u8>, Option<AuditEvent>, RpcPushHint)> {
         let secrets = self.ensure_ready()?;
         let db = DoSqlDb::new(&self.state);
         let store = CloudflareStore::initialized(&db, *secrets.store_key);
-        store.handle_packet(&secrets.identity, raw_packet, now_secs())
+        handle_rpc_packet_with_push(&store, &secrets.identity, raw_packet, now_secs())
     }
 
     fn is_events_socket(&self, ws: &WebSocket) -> bool {
@@ -281,11 +286,58 @@ impl RelayObject {
             .any(|tag| tag == EVENTS_WS_TAG)
     }
 
-    fn notify_event_subscribers(&self, event: Option<&AuditEvent>) {
-        let Some(ev) = event else {
-            return;
-        };
-        if ev.outcome != "ok" || !is_push_relevant_action(&ev.action) {
+    fn sweep_stale_unauth_sockets(&self, now: i64) -> bool {
+        let mut has_fresh_unauth = false;
+        for ws in self.state.get_websockets() {
+            if self.is_events_socket(&ws) {
+                match ws
+                    .deserialize_attachment::<EventSocketAttachment>()
+                    .ok()
+                    .flatten()
+                {
+                    None => {
+                        let _ = ws.close(Some(1008), Some("invalid event attachment"));
+                    }
+                    Some(att) if att.is_stale_unauthenticated(now) => {
+                        let _ = ws.close(Some(1008), Some("authentication timeout"));
+                    }
+                    Some(att) if !att.authenticated => {
+                        has_fresh_unauth = true;
+                    }
+                    Some(_) => {}
+                }
+            } else {
+                match ws
+                    .deserialize_attachment::<RpcSocketAttachment>()
+                    .ok()
+                    .flatten()
+                {
+                    None => {
+                        let _ = ws.close(Some(1008), Some("invalid rpc attachment"));
+                    }
+                    Some(att) if att.is_stale_unauthenticated(now) => {
+                        let _ = ws.close(Some(1008), Some("authentication timeout"));
+                    }
+                    Some(att) if !att.authenticated => {
+                        has_fresh_unauth = true;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+        has_fresh_unauth
+    }
+
+    async fn ensure_unauth_sweep_alarm(&self) {
+        let storage = self.state.storage();
+        if storage.get_alarm().await.ok().flatten().is_none() {
+            let delay = std::time::Duration::from_secs(UNAUTH_SOCKET_TTL_SECS as u64 + 1);
+            let _ = storage.set_alarm(delay).await;
+        }
+    }
+
+    fn notify_event_subscribers(&self, hint: &RpcPushHint) {
+        if matches!(hint, RpcPushHint::None) {
             return;
         }
         let sockets = self.state.get_websockets_with_tag(EVENTS_WS_TAG);
@@ -297,7 +349,7 @@ impl RelayObject {
             .map(|ws| ws.deserialize_attachment().ok().flatten())
             .collect();
         let db = DoSqlDb::new(&self.state);
-        let Ok(directives) = plan_event_directives(&db, ev, &attachments, now_secs()) else {
+        let Ok(directives) = plan_event_directives(&db, hint, &attachments, now_secs()) else {
             return;
         };
         for (idx, directive) in directives {
@@ -345,8 +397,8 @@ impl DurableObject for RelayObject {
                     return with_security_headers(Response::error("payload too large", 413)?);
                 }
                 match self.process_packet(&bytes) {
-                    Ok((reply, event)) => {
-                        self.notify_event_subscribers(event.as_ref());
+                    Ok((reply, event, push_hint)) => {
+                        self.notify_event_subscribers(&push_hint);
                         emit_audit_event(&self.env, event).await;
                         with_security_headers(Response::from_bytes(reply)?)
                     }
@@ -368,20 +420,45 @@ impl DurableObject for RelayObject {
                         426,
                     )?);
                 }
-                let active_rpc_sockets = self
+                let now = now_secs();
+                let rpc_sockets: Vec<WebSocket> = self
                     .state
                     .get_websockets()
                     .into_iter()
                     .filter(|ws| !self.is_events_socket(ws))
-                    .count();
-                if active_rpc_sockets >= MAX_ACTIVE_SOCKETS {
+                    .collect();
+                let rpc_attachments: Vec<Option<RpcSocketAttachment>> = rpc_sockets
+                    .iter()
+                    .map(|ws| ws.deserialize_attachment().ok().flatten())
+                    .collect();
+                let (evict_indices, admit) =
+                    evaluate_rpc_admission(&rpc_attachments, MAX_ACTIVE_SOCKETS, now);
+                for idx in evict_indices {
+                    if let Some(stale_ws) = rpc_sockets.get(idx) {
+                        let _ = stale_ws.close(Some(1008), Some("authentication timeout"));
+                    }
+                }
+                if !admit {
                     return with_security_headers(Response::error(
                         "too many websocket connections",
                         429,
                     )?);
                 }
                 let pair = WebSocketPair::new()?;
-                self.state.accept_web_socket(&pair.server);
+                self.state
+                    .accept_websocket_with_tags(&pair.server, &[RPC_WS_TAG]);
+                if pair
+                    .server
+                    .serialize_attachment(RpcSocketAttachment::unauthenticated(now))
+                    .is_err()
+                {
+                    let _ = pair.server.close(Some(1011), Some("attachment error"));
+                    return with_security_headers(Response::error(
+                        "websocket initialization failed",
+                        500,
+                    )?);
+                }
+                self.ensure_unauth_sweep_alarm().await;
                 Response::from_websocket(pair.client)
             }
             (Method::Get, "/v1/events") => {
@@ -431,6 +508,7 @@ impl DurableObject for RelayObject {
                         500,
                     )?);
                 }
+                self.ensure_unauth_sweep_alarm().await;
                 Response::from_websocket(pair.client)
             }
             (Method::Post, INTERNAL_MAINTENANCE_PATH) => {
@@ -438,6 +516,7 @@ impl DurableObject for RelayObject {
                     return with_security_headers(Response::error("forbidden", 403)?);
                 }
                 let now = now_secs();
+                let _ = self.sweep_stale_unauth_sockets(now);
                 let secrets = match self.ensure_ready() {
                     Ok(s) => s,
                     Err(_) => {
@@ -542,17 +621,28 @@ impl DurableObject for RelayObject {
             let db = DoSqlDb::new(&self.state);
             let store = CloudflareStore::initialized(&db, *secrets.store_key);
             match authenticate_event_packet(&store, &secrets.identity, &bytes, now) {
-                Ok((reply, Some(authed))) => {
-                    if ws.serialize_attachment(authed).is_err() {
-                        let _ = ws.close(Some(1011), Some("attachment update failed"));
-                        return Ok(());
+                Ok(hs) => match hs.outcome {
+                    EventHandshakeOutcome::Authenticated(authed) => {
+                        if ws.serialize_attachment(authed).is_err() {
+                            let _ = ws.close(Some(1011), Some("attachment update failed"));
+                            return Ok(());
+                        }
+                        if ws.send_with_bytes(&hs.reply).is_err() {
+                            let _ = ws.close(Some(1011), Some("reply delivery failed"));
+                        }
+                        emit_audit_event(&self.env, hs.audit_event).await;
                     }
-                    ws.send_with_bytes(&reply)?;
-                }
-                Ok((reply, None)) => {
-                    let _ = ws.send_with_bytes(&reply);
-                    let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("unauthorized"));
-                }
+                    EventHandshakeOutcome::Deferred => {
+                        let _ = ws.send_with_bytes(&hs.reply);
+                        let _ = ws.close(Some(WS_CLOSE_TRY_AGAIN_LATER), Some("try again later"));
+                        emit_audit_event(&self.env, hs.audit_event).await;
+                    }
+                    EventHandshakeOutcome::Unauthorized => {
+                        let _ = ws.send_with_bytes(&hs.reply);
+                        let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("unauthorized"));
+                        emit_audit_event(&self.env, hs.audit_event).await;
+                    }
+                },
                 Err(_) => {
                     let _ = ws.close(Some(1008), Some("invalid event handshake"));
                 }
@@ -572,16 +662,30 @@ impl DurableObject for RelayObject {
             return Ok(());
         }
         match self.process_packet(&bytes) {
-            Ok((reply, event)) => {
-                self.notify_event_subscribers(event.as_ref());
+            Ok((reply, event, push_hint)) => {
+                if event.as_ref().is_some_and(|ev| ev.outcome != "denied") {
+                    let _ = ws.serialize_attachment(RpcSocketAttachment::authenticated(now_secs()));
+                }
+                self.notify_event_subscribers(&push_hint);
+                if ws.send_with_bytes(&reply).is_err() {
+                    let _ = ws.close(Some(1011), Some("reply delivery failed"));
+                }
                 emit_audit_event(&self.env, event).await;
-                ws.send_with_bytes(&reply)?;
             }
             Err(_) => {
                 let _ = ws.close(Some(1008), Some("invalid sealed packet"));
             }
         }
         Ok(())
+    }
+
+    async fn alarm(&self) -> Result<Response> {
+        let now = now_secs();
+        if self.sweep_stale_unauth_sockets(now) {
+            let delay = std::time::Duration::from_secs(UNAUTH_SOCKET_TTL_SECS as u64 + 1);
+            let _ = self.state.storage().set_alarm(delay).await;
+        }
+        Response::ok("ok")
     }
 
     async fn websocket_close(

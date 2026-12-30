@@ -35,9 +35,18 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         path.display()
     );
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
-    File::open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?
-        .take(MAX_LOCAL_JSON_BYTES as u64 + 1)
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file.metadata()?;
+        ensure!(
+            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+            "local file changed concurrently or resolved through symlink: {}",
+            path.display()
+        );
+    }
+    file.take(MAX_LOCAL_JSON_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("cannot open {}", path.display()))?;
     ensure!(
@@ -242,19 +251,45 @@ impl Home {
     pub(crate) fn private_dir(path: &Path) -> Result<()> {
         private(path)
     }
+    pub(crate) fn is_lock_held(&self, name: &str) -> bool {
+        let path = self.path(name);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return false;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+        let Ok(file) = OpenOptions::new().read(true).open(&path) else {
+            return false;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(fmeta) = file.metadata() else {
+                return false;
+            };
+            if !fmeta.is_file() || fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+                return false;
+            }
+        }
+        matches!(file.try_lock_shared(), Err(fs::TryLockError::WouldBlock))
+    }
     pub(crate) fn exclusive(&self, name: &str) -> Result<File> {
         let path = self.path(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(
-                !meta.file_type().is_symlink() && meta.is_file(),
-                "lock file must be a regular non-symlink file: {}",
-                path.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        let prior_meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "lock file must be a regular non-symlink file: {}",
+                    path.display()
+                );
+                Some(meta)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
             }
-        }
+        };
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -263,6 +298,21 @@ impl Home {
             options.mode(0o600);
         }
         let file = options.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fmeta = file.metadata()?;
+            ensure!(fmeta.is_file(), "lock file must be a regular file");
+            if let Some(meta) = prior_meta {
+                ensure!(
+                    fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                    "lock file changed concurrently or resolved through symlink: {}",
+                    path.display()
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = prior_meta;
         file.try_lock()
             .context("another operation holds the lock, stop the daemon before restoring")?;
         Ok(file)

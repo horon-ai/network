@@ -72,7 +72,7 @@ All `bot` subcommands work on both relay homes and client-only homes (such as is
 | `command` | One-shot subprocess (`text` or `json` stdin -> stdout reply) | Shell-free CLI wrappers and custom scripts |
 | `openai` | OpenAI-compatible `POST /chat/completions` | Grok Bot (xAI), OpenAI, vLLM, Ollama, LiteLLM, OpenRouter |
 | `anthropic` | Anthropic Messages API `POST /v1/messages` | Claude Duet and Anthropic-compatible endpoints |
-| `webhook` | Signed `POST` JSON (`X-Horon-Timestamp`, `X-Horon-Signature-256` HMAC-SHA256) | Pickle, bots with HTTP gateways, async `202 {"accepted":true}` or `{"ignore":true}` |
+| `webhook` | Signed `POST` JSON (`X-Horon-Timestamp`, `X-Horon-Signature-256` HMAC-SHA256) | Pickle, bots with HTTP gateways, async `202 {"accepted":true}` (receives `permit` in payload to finish/send asynchronously) or `{"ignore":true}` |
 | `inbox` | Atomic `0600` JSONL file append + optional `wake_command` | Isolated VMs (Muse VM) or bots that reply via their own CLI/MCP |
 
 ## External bot support matrix
