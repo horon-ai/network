@@ -5293,3 +5293,180 @@ fn duplicate_send_verifies_original_max_retries_after_retry_required_bump() {
         "expected reuse rejection for inherited max_retries=2, got: {bad_inh}"
     );
 }
+
+#[test]
+fn pre_round2_v4_backfill_preserves_same_second_non_required_failed_permit() {
+    let setup_upgraded = || {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("pre-r2-v4-same-second.db");
+        let store_key = [23; 32];
+
+        let (seq, p2) = {
+            let mut db = Store::init(&path, store_key, &key("admin")).unwrap();
+            call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+            for id in ["bot0", "bot1"] {
+                call(
+                    &mut db,
+                    "admin",
+                    100,
+                    json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+                )
+                .unwrap();
+                call(
+                    &mut db,
+                    "admin",
+                    100,
+                    json!({"op":"invite","room":"r","peer":id}),
+                )
+                .unwrap();
+                call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+            }
+
+            // At t=100: admin sends seq=1, bot0 claims non-required permit p1 (attempt=1, stamp=100) and fails it.
+            let msg = call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"send","room":"r","text":"retroactive same-second target","id":"r5-1-msg"}),
+            )
+            .unwrap();
+            let seq = msg["seq"].as_i64().unwrap();
+            assert_eq!(seq, 1);
+
+            let p1 = call(&mut db, "bot0", 100, claim(seq)).unwrap()["permit"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            call(
+                &mut db,
+                "bot0",
+                100,
+                json!({"op":"finish","permit":p1,"failed":true}),
+            )
+            .unwrap();
+
+            // At the SAME second t=100: admin retroactively attaches required_tasks(created_at=100, max_retries=2)
+            // + required_turns(actor='bot0', status='pending', attempts=0, last_permit=NULL).
+            call(
+                &mut db,
+                "admin",
+                100,
+                json!({"op":"set_policy","room":"r","message":seq,"require":["bot0"],"deadline":300,"max_retries":2}),
+            )
+            .unwrap();
+
+            // At t=102: bot0 claims required permit p2 (attempt=2, stamp=102, rt.attempts=1, rt.last_permit=p2).
+            let p2 = call(&mut db, "bot0", 102, claim(seq)).unwrap()["permit"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+
+            (seq, p2)
+        };
+
+        // Downgrade ONLY `permits` to pre-Round-2 v4 schema (`attempt` without `required`).
+        {
+            let raw = rusqlite::Connection::open(&path).unwrap();
+            raw.execute_batch(
+                "PRAGMA foreign_keys = OFF;
+                 CREATE TABLE permits_old(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt));
+                 INSERT INTO permits_old(id,actor,root,parent,kind,stamp,status,attempt)
+                   SELECT id,actor,root,parent,kind,stamp,status,attempt FROM permits;
+                 DROP TABLE permits;
+                 ALTER TABLE permits_old RENAME TO permits;
+                 CREATE INDEX spending ON permits(root,actor,stamp);
+                 CREATE INDEX open_permits ON permits(actor,status) WHERE status = 'open';
+                 CREATE UNIQUE INDEX permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';
+                 PRAGMA user_version = 4;
+                 PRAGMA foreign_keys = ON;",
+            )
+            .unwrap();
+        }
+
+        let loaded = Store::load(&path, store_key).unwrap();
+        (dir, loaded, seq, p2)
+    };
+
+    // Case 1: p1 stays required=0 and p2 becomes required=1.
+    // Failing p2, re-claiming p3 (attempt=3) and failing p3 leaves req_failures == 2 < max(2, 2 + 1) = 3,
+    // so the thread is NOT falsely tripped and RetryRequired succeeds.
+    {
+        let (_dir, mut loaded, seq, p2) = setup_upgraded();
+        let f2 = call(
+            &mut loaded,
+            "bot0",
+            103,
+            json!({"op":"finish","permit":p2,"failed":true}),
+        )
+        .unwrap();
+        assert_eq!(f2["ok"], true, "finish p2 failed: {f2}");
+        let st_after_p2 = call(
+            &mut loaded,
+            "admin",
+            103,
+            json!({"op":"required_status","room":"r","message":seq}),
+        )
+        .unwrap();
+        assert_eq!(st_after_p2["turns"][0]["status"], "pending");
+        assert_eq!(
+            st_after_p2["turns"][0]["last_error"],
+            "attempt failed; retry available"
+        );
+
+        let p3 = call(&mut loaded, "bot0", 105, claim(seq)).unwrap()["permit"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let f3 = call(
+            &mut loaded,
+            "bot0",
+            106,
+            json!({"op":"finish","permit":p3,"failed":true}),
+        )
+        .unwrap();
+        assert_eq!(f3["ok"], true, "finish p3 must not trip circuit: {f3}");
+
+        let room_st = call(&mut loaded, "admin", 106, json!({"op":"status","room":"r"})).unwrap();
+        let row = room_st
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["root"] == seq)
+            .unwrap();
+        assert!(
+            row["alert"].is_null(),
+            "thread must not be tripped after 2 required failures: {row}"
+        );
+
+        let retry = call(
+            &mut loaded,
+            "admin",
+            107,
+            json!({"op":"retry_required","room":"r","seq":seq,"actor":"bot0"}),
+        )
+        .unwrap();
+        assert_eq!(retry["max_retries"], 3, "retry_required failed: {retry}");
+        assert_eq!(retry["pending"], json!(["bot0"]));
+    }
+
+    // Case 2: if instead bot1 claims and fails a non-required permit on seq=1,
+    // non_req_failures == 2 (p1 + bot1) DOES trip "circuit open after failures".
+    {
+        let (_dir, mut loaded, seq, _p2) = setup_upgraded();
+        let p_nonreq = call(&mut loaded, "bot1", 104, claim(seq)).unwrap()["permit"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let err = call(
+            &mut loaded,
+            "bot1",
+            104,
+            json!({"op":"finish","permit":p_nonreq,"failed":true}),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("circuit open after failures"),
+            "expected non-required circuit trip at 2 failures (p1 + bot1), got: {err}"
+        );
+    }
+}

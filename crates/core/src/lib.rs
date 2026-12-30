@@ -72,12 +72,10 @@ WHERE kind = 'reply' AND (
   OR EXISTS (
     SELECT 1
     FROM required_turns rt
-    JOIN required_tasks tk ON tk.target_seq = rt.target_seq
     WHERE rt.target_seq = permits.parent
       AND rt.actor = permits.actor
       AND (
         permits.attempt > 1
-        OR (rt.last_permit IS NOT NULL AND permits.stamp >= tk.created_at)
         OR (
           rt.last_permit IS NOT NULL
           AND (SELECT count(*) FROM permits p2 WHERE p2.parent = permits.parent AND p2.actor = permits.actor AND p2.kind = 'reply') <= rt.attempts
@@ -109,12 +107,12 @@ fn add_column_if_missing(
 }
 
 fn backfill_permits_required(tx: &rusqlite::Transaction<'_>) -> Result<()> {
-    let tables: i64 = tx.query_row(
-        "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('required_tasks', 'required_turns')",
+    let has_required_turns: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='required_turns')",
         [],
         |r| r.get(0),
     )?;
-    if tables == 2 {
+    if has_required_turns {
         tx.execute(BACKFILL_PERMITS_REQUIRED_SQL, [])?;
     }
     Ok(())

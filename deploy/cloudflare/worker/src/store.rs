@@ -242,12 +242,10 @@ WHERE kind = 'reply' AND (
   OR EXISTS (
     SELECT 1
     FROM required_turns rt
-    JOIN required_tasks tk ON tk.target_seq = rt.target_seq
     WHERE rt.target_seq = permits.parent
       AND rt.actor = permits.actor
       AND (
         permits.attempt > 1
-        OR (rt.last_permit IS NOT NULL AND permits.stamp >= tk.created_at)
         OR (
           rt.last_permit IS NOT NULL
           AND (SELECT count(*) FROM permits p2 WHERE p2.parent = permits.parent AND p2.actor = permits.actor AND p2.kind = 'reply') <= rt.attempts
@@ -258,15 +256,15 @@ WHERE kind = 'reply' AND (
 ";
 
 fn backfill_permits_required<D: SqlDb>(db: &D) -> Result<()> {
-    let tables = db
+    let has_required_turns = db
         .exec(
-            "SELECT count(*) FROM sqlite_master WHERE type='table' AND name IN ('required_tasks', 'required_turns')",
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='required_turns')",
             &[],
         )?
         .single()?
         .col(0)?
-        .as_i64()?;
-    if tables == 2 {
+        .as_bool()?;
+    if has_required_turns {
         db.exec(BACKFILL_PERMITS_REQUIRED_SQL, &[])?;
     }
     Ok(())
@@ -10110,5 +10108,253 @@ mod tests {
                 .contains("message ID reused with different content"),
             "expected reuse rejection for inherited max_retries=2, got: {bad_inh}"
         );
+    }
+
+    #[test]
+    fn round5_bug_r5_1_pre_round2_v4_backfill_same_second_non_required_failed_permit_worker_parity()
+    {
+        let setup_upgraded = || {
+            let db = SqliteTestDb::in_memory().unwrap();
+            let store_key = random_key();
+            let relay = Identity::generate();
+            let admin = Identity::generate();
+            let admin_fp = admin.public().fingerprint();
+            let bot0 = Identity::generate();
+            let bot1 = Identity::generate();
+
+            let (seq, p2) = {
+                let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+                for (id, bot) in [("bot0", &bot0), ("bot1", &bot1)] {
+                    sealed_json(
+                        &store,
+                        &relay,
+                        &admin,
+                        "admin",
+                        json!({"op":"register","id":id,"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                        100,
+                    );
+                }
+                sealed_json(
+                    &store,
+                    &relay,
+                    &admin,
+                    "admin",
+                    json!({"op":"create","room":"r"}),
+                    100,
+                );
+                for (id, bot) in [("bot0", &bot0), ("bot1", &bot1)] {
+                    sealed_json(
+                        &store,
+                        &relay,
+                        &admin,
+                        "admin",
+                        json!({"op":"invite","room":"r","peer":id}),
+                        100,
+                    );
+                    sealed_json(
+                        &store,
+                        &relay,
+                        bot,
+                        id,
+                        json!({"op":"join","room":"r"}),
+                        100,
+                    );
+                }
+
+                // At t=100: admin sends seq=1, bot0 claims non-required permit p1 (attempt=1, stamp=100) and fails it.
+                let (msg, _) = sealed_json(
+                    &store,
+                    &relay,
+                    &admin,
+                    "admin",
+                    json!({"op":"send","room":"r","text":"worker retroactive same-second target","id":"r5-1-w-msg"}),
+                    100,
+                );
+                let seq = msg["result"]["seq"].as_i64().unwrap();
+                assert_eq!(seq, 1);
+
+                let (p1_res, _) = sealed_json(
+                    &store,
+                    &relay,
+                    &bot0,
+                    "bot0",
+                    json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+                    100,
+                );
+                let p1 = p1_res["result"]["permit"].as_str().unwrap().to_owned();
+                let (f1_res, _) = sealed_json(
+                    &store,
+                    &relay,
+                    &bot0,
+                    "bot0",
+                    json!({"op":"finish","permit":p1,"failed":true}),
+                    100,
+                );
+                assert_eq!(f1_res["result"]["ok"], true, "finish p1 failed: {f1_res}");
+
+                // At the SAME second t=100: admin retroactively attaches required_tasks(created_at=100, max_retries=2)
+                // + required_turns(actor='bot0', status='pending', attempts=0, last_permit=NULL).
+                let (pol_res, _) = sealed_json(
+                    &store,
+                    &relay,
+                    &admin,
+                    "admin",
+                    json!({"op":"set_policy","room":"r","message":seq,"require":["bot0"],"deadline":300,"max_retries":2}),
+                    100,
+                );
+                assert!(
+                    pol_res["result"]["required_task"].is_object(),
+                    "retroactive set_policy failed: {pol_res}"
+                );
+
+                // At t=102: bot0 claims required permit p2 (attempt=2, stamp=102, rt.attempts=1, rt.last_permit=p2).
+                let (p2_res, _) = sealed_json(
+                    &store,
+                    &relay,
+                    &bot0,
+                    "bot0",
+                    json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+                    102,
+                );
+                let p2 = p2_res["result"]["permit"].as_str().unwrap().to_owned();
+                (seq, p2)
+            };
+
+            // Downgrade ONLY `permits` to pre-Round-2 v4 schema (`attempt` without `required`).
+            for stmt in [
+                "PRAGMA foreign_keys = OFF",
+                "CREATE TABLE permits_old(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt))",
+                "INSERT INTO permits_old(id,actor,root,parent,kind,stamp,status,attempt) SELECT id,actor,root,parent,kind,stamp,status,attempt FROM permits",
+                "DROP TABLE permits",
+                "ALTER TABLE permits_old RENAME TO permits",
+                "CREATE INDEX spending ON permits(root,actor,stamp)",
+                "CREATE INDEX open_permits ON permits(actor,status) WHERE status = 'open'",
+                "CREATE UNIQUE INDEX permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open'",
+                "PRAGMA user_version = 4",
+                "PRAGMA foreign_keys = ON",
+            ] {
+                db.exec(stmt, &[]).unwrap();
+            }
+
+            (db, store_key, relay, admin, admin_fp, bot0, bot1, seq, p2)
+        };
+
+        // Case 1: p1 stays required=0 and p2 becomes required=1.
+        // Failing p2, re-claiming p3 (attempt=3) and failing p3 leaves req_failures == 2 < max(2, 2 + 1) = 3,
+        // so the thread is NOT falsely tripped and RetryRequired succeeds.
+        {
+            let (db, store_key, relay, admin, admin_fp, bot0, _bot1, seq, p2) = setup_upgraded();
+            let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+
+            let (f2, _) = sealed_json(
+                &store,
+                &relay,
+                &bot0,
+                "bot0",
+                json!({"op":"finish","permit":p2,"failed":true}),
+                103,
+            );
+            assert_eq!(f2["result"]["ok"], true, "finish p2 failed: {f2}");
+            let (st_after_p2, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"required_status","room":"r","message":seq}),
+                103,
+            );
+            assert_eq!(st_after_p2["result"]["turns"][0]["status"], "pending");
+            assert_eq!(
+                st_after_p2["result"]["turns"][0]["last_error"],
+                "attempt failed; retry available"
+            );
+
+            let (p3_res, _) = sealed_json(
+                &store,
+                &relay,
+                &bot0,
+                "bot0",
+                json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+                105,
+            );
+            let p3 = p3_res["result"]["permit"].as_str().unwrap().to_owned();
+            let (f3, _) = sealed_json(
+                &store,
+                &relay,
+                &bot0,
+                "bot0",
+                json!({"op":"finish","permit":p3,"failed":true}),
+                106,
+            );
+            assert_eq!(
+                f3["result"]["ok"], true,
+                "finish p3 must not trip circuit: {f3}"
+            );
+
+            let (room_st, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"status","room":"r"}),
+                106,
+            );
+            let row = room_st["result"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|r| r["root"] == seq)
+                .unwrap();
+            assert!(
+                row["alert"].is_null(),
+                "thread must not be tripped after 2 required failures: {row}"
+            );
+
+            let (retry, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"retry_required","room":"r","seq":seq,"actor":"bot0"}),
+                107,
+            );
+            assert_eq!(
+                retry["result"]["max_retries"], 3,
+                "retry_required failed: {retry}"
+            );
+            assert_eq!(retry["result"]["pending"], json!(["bot0"]));
+        }
+
+        // Case 2: if instead bot1 claims and fails a non-required permit on seq=1,
+        // non_req_failures == 2 (p1 + bot1) DOES trip "circuit open after failures".
+        {
+            let (db, store_key, relay, _admin, admin_fp, _bot0, bot1, seq, _p2) = setup_upgraded();
+            let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+
+            let (p_nonreq_res, _) = sealed_json(
+                &store,
+                &relay,
+                &bot1,
+                "bot1",
+                json!({"op":"claim","room":"r","parent":seq,"kind":"reply"}),
+                104,
+            );
+            let p_nonreq = p_nonreq_res["result"]["permit"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let (fin, _) = sealed_json(
+                &store,
+                &relay,
+                &bot1,
+                "bot1",
+                json!({"op":"finish","permit":p_nonreq,"failed":true}),
+                104,
+            );
+            assert_eq!(
+                fin["error"]["error"], "circuit open after failures",
+                "expected non-required circuit trip at 2 failures (p1 + bot1), got: {fin}"
+            );
+        }
     }
 }
