@@ -102,6 +102,8 @@ pub enum Action {
         attachment: Option<String>,
         #[serde(default)]
         ciphertext: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epoch: Option<i64>,
     },
     History {
         room: String,

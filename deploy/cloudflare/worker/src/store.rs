@@ -1330,17 +1330,19 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 link,
                 attachment,
                 ciphertext,
+                epoch: client_epoch,
             } => {
                 self.member(&room, true)?;
-                let room_e2ee = self
+                let room_meta = self
                     .db
                     .exec(
-                        "SELECT e2ee FROM rooms WHERE id=?1",
+                        "SELECT e2ee, epoch, owner FROM rooms WHERE id=?1",
                         &[SqlVal::from(room.as_str())],
                     )?
-                    .single()?
-                    .col(0)?
-                    .as_bool()?;
+                    .single()?;
+                let room_e2ee = room_meta.col(0)?.as_bool()?;
+                let epoch = room_meta.col(1)?.as_i64()?;
+                let owner = room_meta.col(2)?.as_str()?.to_owned();
                 let data = if room_e2ee {
                     ensure!(
                         text.is_empty() && link.is_none() && attachment.is_none(),
@@ -1360,8 +1362,8 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     json!({"e2ee": true, "ciphertext": ct})
                 } else {
                     ensure!(
-                        ciphertext.is_none(),
-                        "ciphertext is only accepted in E2EE rooms"
+                        ciphertext.is_none() && client_epoch.is_none(),
+                        "ciphertext and epoch are only accepted in E2EE rooms"
                     );
                     ensure!(
                         !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
@@ -1436,6 +1438,27 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     );
                     return Ok(json!({"seq": seq, "root": old["root"], "duplicate": true}));
                 }
+                if room_e2ee && let Some(expected) = client_epoch {
+                    ensure!(
+                        expected == epoch,
+                        "E2EE key sync required: room epoch changed"
+                    );
+                    if me == owner {
+                        let pending = self
+                            .db
+                            .exec(
+                                "SELECT EXISTS(SELECT 1 FROM members m JOIN actors a ON a.id=m.actor WHERE m.room=?1 AND m.role!='invited' AND a.public_key IS NOT NULL AND NOT EXISTS(SELECT 1 FROM room_keys rk WHERE rk.room=m.room AND rk.epoch=?2 AND rk.recipient=m.actor))",
+                                &[SqlVal::from(room.as_str()), SqlVal::from(epoch)],
+                            )?
+                            .single()?
+                            .col(0)?
+                            .as_bool()?;
+                        ensure!(
+                            !pending,
+                            "E2EE key sync required: active members pending key wrap"
+                        );
+                    }
+                }
                 let root = parent
                     .map(|p| self.root_of(&room, p).map(|r| r.0))
                     .transpose()?;
@@ -1480,15 +1503,15 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     }
                     self.finish(&permit, false)?;
                 }
-                let meta_row = self
+                let seq = self
                     .db
                     .exec(
-                        "SELECT epoch, max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='messages'),0), coalesce((SELECT max(seq) FROM messages),0)) + 1 FROM rooms WHERE id=?1",
-                        &[SqlVal::from(room.as_str())],
+                        "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='messages'),0), coalesce((SELECT max(seq) FROM messages),0)) + 1",
+                        &[],
                     )?
-                    .single()?;
-                let epoch = meta_row.col(0)?.as_i64()?;
-                let seq = meta_row.col(1)?.as_i64()?;
+                    .single()?
+                    .col(0)?
+                    .as_i64()?;
                 let root = root.unwrap_or(seq);
                 let mut aad_stack = [0u8; 256];
                 let mut aad_heap = Vec::new();
@@ -2100,6 +2123,7 @@ mod tests {
                 link: Some("https://horon.ai".into()),
                 attachment: Some("notes.md".into()),
                 ciphertext: None,
+                epoch: None,
             },
             now,
         );
@@ -2124,6 +2148,7 @@ mod tests {
                 link: Some("https://horon.ai".into()),
                 attachment: Some("notes.md".into()),
                 ciphertext: None,
+                epoch: None,
             },
             now + 1,
         );
@@ -2158,6 +2183,7 @@ mod tests {
                 link: None,
                 attachment: None,
                 ciphertext: None,
+                epoch: None,
             },
             now + 3,
         );
@@ -2417,6 +2443,7 @@ mod tests {
                 link: None,
                 attachment: None,
                 ciphertext: None,
+                epoch: None,
             },
             now + 1,
         );
@@ -2516,6 +2543,7 @@ mod tests {
                 link: None,
                 attachment: None,
                 ciphertext: Some(ct),
+                epoch: Some(1),
             },
             now + 4,
         );
@@ -2661,6 +2689,33 @@ mod tests {
         );
         assert_eq!(keys_after["result"]["epoch"], 2);
 
+        // Stale client epoch is rejected fail-closed once room epoch advances to 2.
+        let (stale_epoch_send, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Send {
+                room: "vault".into(),
+                text: String::new(),
+                parent: None,
+                id: Some("cf-e2ee-stale".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: Some("e2ee_v1:AAAA".into()),
+                epoch: Some(1),
+            },
+            now + 13,
+        );
+        assert!(
+            stale_epoch_send["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("E2EE key sync required"),
+            "expected stale epoch rejection, got: {stale_epoch_send}"
+        );
+
         // Revoked Alice cannot be re-invited or DMed, and is flagged revoked in roster.
         let (reinvite, _) = sealed_call(
             &store,
@@ -2741,6 +2796,7 @@ mod tests {
                 link: None,
                 attachment: None,
                 ciphertext: Some("e2ee_v1:AAAA".into()),
+                epoch: None,
             },
             now + 19,
         );
@@ -2773,6 +2829,7 @@ mod tests {
                 link: Some("https://horon.ai/docs\\escape".into()),
                 attachment: None,
                 ciphertext: None,
+                epoch: None,
             },
             now + 21,
         );
