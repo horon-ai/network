@@ -78,6 +78,12 @@ fn read_bounded_log_prefix(path: &Path, max_bytes: usize) -> String {
 }
 
 async fn read_bounded_health_json(mut resp: reqwest::Response) -> Result<Value> {
+    if let Some(len) = resp.content_length() {
+        ensure!(
+            len <= MAX_LOCAL_HEALTH_BYTES as u64,
+            "local health response exceeds {MAX_LOCAL_HEALTH_BYTES} bytes"
+        );
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = resp.chunk().await? {
         ensure!(
@@ -136,6 +142,8 @@ fn https_client(total_timeout: Duration) -> Result<reqwest::Client> {
             attempt.error("too many redirects")
         } else if attempt.url().scheme() != "https" {
             attempt.error("refusing redirect to non-HTTPS URL")
+        } else if attempt.url().host_str().is_none_or(str::is_empty) {
+            attempt.error("refusing redirect URL without a host")
         } else if attempt.url().as_str().contains('\\') {
             attempt.error("refusing redirect URL with backslashes")
         } else if !attempt.url().username().is_empty() || attempt.url().password().is_some() {
@@ -157,6 +165,10 @@ fn validate_remote_https_url(raw: &str) -> Result<()> {
     ensure!(!raw.contains('\\'), "URL must not contain backslashes");
     let parsed = reqwest::Url::parse(raw).context("invalid HTTPS URL")?;
     ensure!(parsed.scheme() == "https", "URL must use HTTPS");
+    ensure!(
+        parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "URL must include a host"
+    );
     ensure!(
         parsed.username().is_empty() && parsed.password().is_none(),
         "URL must not contain embedded credentials"
@@ -185,6 +197,12 @@ async fn load_manifest_bytes(source: &str) -> Result<Vec<u8>> {
             .with_context(|| format!("cannot fetch manifest from {source}"))?
             .error_for_status()
             .with_context(|| format!("manifest fetch failed from {source}"))?;
+        if let Some(len) = res.content_length() {
+            ensure!(
+                len <= MAX_MANIFEST_BYTES as u64,
+                "release manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+            );
+        }
         let mut bytes = Vec::new();
         while let Some(chunk) = res.chunk().await? {
             ensure!(

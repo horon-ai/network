@@ -48,6 +48,24 @@ fn independently_generated_key_requires_explicit_trust_on_both_sides() {
             .status
             .success()
     );
+    #[cfg(unix)]
+    {
+        let endpoint_link = tmp.path().join("endpoint-link.json");
+        std::os::unix::fs::symlink(&endpoint, &endpoint_link).unwrap();
+        assert!(
+            !client(&peer)
+                .args([
+                    "connect",
+                    endpoint_link.to_str().unwrap(),
+                    setup["relay"].as_str().unwrap(),
+                    &url
+                ])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+    }
     run(
         &peer,
         &["connect", file, setup["relay"].as_str().unwrap(), &url],

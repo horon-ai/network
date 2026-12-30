@@ -114,6 +114,7 @@ fn shell_signs_with_the_requested_actor() {
     assert_eq!(health["draining"], false);
     n.deny(&["health", "--url", "https://user:pass@127.0.0.1:8787"]);
     n.deny(&["health", "--url", "http://127.0.0.1:8787/\\bad"]);
+    n.deny(&["health", "--url", "http:///health"]);
 
     let mut child = n
         .cmd()

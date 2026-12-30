@@ -331,12 +331,13 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
         let parsed = reqwest::Url::parse(&normalized).context("invalid health URL")?;
         ensure!(
             matches!(parsed.scheme(), "http" | "https")
+                && parsed.host_str().is_some_and(|h| !h.is_empty())
                 && !normalized.contains('\\')
                 && parsed.username().is_empty()
                 && parsed.password().is_none()
                 && parsed.query().is_none()
                 && parsed.fragment().is_none(),
-            "health URL must use http/https without credentials, backslashes, query, or fragment"
+            "health URL must use http/https with a host and without credentials, backslashes, query, or fragment"
         );
         (
             base_builder,
@@ -350,6 +351,12 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
         .await
         .with_context(|| format!("relay health check failed at {target_url}"))?;
     let status = response.status();
+    if let Some(len) = response.content_length() {
+        ensure!(
+            len <= MAX_HEALTH_BODY as u64,
+            "health response exceeds {MAX_HEALTH_BODY} bytes"
+        );
+    }
     let mut bytes = Vec::new();
     while let Some(chunk) = response.chunk().await? {
         ensure!(
@@ -566,7 +573,12 @@ async fn execute(
                         let rows = page.as_array().context("invalid history")?;
                         full_page = rows.len() >= 32;
                         for msg in rows {
-                            after = msg["seq"].as_i64().context("no cursor")?;
+                            let seq = msg["seq"].as_i64().context("no cursor")?;
+                            ensure!(
+                                seq > after,
+                                "relay returned non-monotonic message cursor {seq} <= {after}"
+                            );
+                            after = seq;
                             print_result(msg.clone(), compact);
                         }
                     }

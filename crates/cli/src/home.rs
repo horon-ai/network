@@ -22,10 +22,11 @@ const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_STATE_BYTES: usize = 64 * 1024;
 
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let meta = fs::metadata(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
     ensure!(
-        meta.is_file(),
-        "local file must be a regular file: {}",
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "local file must be a regular non-symlink file: {}",
         path.display()
     );
     ensure!(
