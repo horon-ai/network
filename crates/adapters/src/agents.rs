@@ -188,6 +188,36 @@ fn is_blocked_env(name: &str) -> bool {
     })
 }
 
+#[cfg(unix)]
+fn empty_proxy_counterparts_to_remove<'a>(
+    extra_env: &[(String, zeroize::Zeroizing<String>)],
+    parent_var: impl Fn(&str) -> Option<String>,
+) -> Vec<&'a str> {
+    let mut to_remove = Vec::new();
+    for (name, value) in extra_env {
+        if is_blocked_env(name) || value.trim().is_empty() {
+            continue;
+        }
+        for &(upper, lower) in PROXY_CASE_PAIRS {
+            let counterpart = if name == upper {
+                Some(lower)
+            } else if name == lower {
+                Some(upper)
+            } else {
+                None
+            };
+            if let Some(other) = counterpart
+                && !extra_env.iter().any(|(k, _)| k == other)
+                && parent_var(other).is_some_and(|v| v.trim().is_empty())
+                && !to_remove.contains(&other)
+            {
+                to_remove.push(other);
+            }
+        }
+    }
+    to_remove
+}
+
 fn command_with_env(
     program: &str,
     workdir: &Path,
@@ -200,25 +230,12 @@ fn command_with_env(
             command.env_remove(name);
         }
     }
+    #[cfg(unix)]
+    for other in empty_proxy_counterparts_to_remove(extra_env, |k| std::env::var(k).ok()) {
+        command.env_remove(other);
+    }
     for (name, value) in extra_env {
         if !is_blocked_env(name) {
-            #[cfg(unix)]
-            for &(upper, lower) in PROXY_CASE_PAIRS {
-                let counterpart = if name == upper {
-                    Some(lower)
-                } else if name == lower {
-                    Some(upper)
-                } else {
-                    None
-                };
-                if let Some(other) = counterpart
-                    && std::env::var(other)
-                        .ok()
-                        .is_some_and(|v| v.trim().is_empty())
-                {
-                    command.env_remove(other);
-                }
-            }
             command.env(name, value.as_str());
         }
     }
@@ -428,5 +445,40 @@ mod tests {
         let heavy_quotes = "\"".repeat(18_000);
         assert_eq!(win32_quoted_arg_utf16_len(&heavy_quotes), 36_002);
         assert!(win32_quoted_arg_utf16_len(&heavy_quotes) > 28_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_proxy_counterparts_to_remove_never_deletes_explicit_extra_env_entries() {
+        // Case 1: parent has empty `https_proxy=""` while `extra_env` injects non-empty `HTTPS_PROXY`
+        // -> remove empty `https_proxy` so libcurl/CLI does not ignore `HTTPS_PROXY`.
+        let only_upper = vec![(
+            "HTTPS_PROXY".to_owned(),
+            zeroize::Zeroizing::new("http://proxy.corp:8080".to_owned()),
+        )];
+        let removed = empty_proxy_counterparts_to_remove(&only_upper, |k| {
+            (k == "https_proxy").then(String::new)
+        });
+        assert_eq!(removed, vec!["https_proxy"]);
+
+        // Case 2: `extra_env` contains both `HTTP_PROXY` (non-empty) and `http_proxy` (empty),
+        // while parent has `HTTP_PROXY=""` -> must NOT mark `HTTP_PROXY` for removal!
+        let both_cases = vec![
+            (
+                "HTTP_PROXY".to_owned(),
+                zeroize::Zeroizing::new("http://proxy.corp:8080".to_owned()),
+            ),
+            (
+                "http_proxy".to_owned(),
+                zeroize::Zeroizing::new(String::new()),
+            ),
+        ];
+        let removed_both = empty_proxy_counterparts_to_remove(&both_cases, |k| {
+            matches!(k, "HTTP_PROXY" | "http_proxy").then(String::new)
+        });
+        assert!(
+            removed_both.is_empty(),
+            "must never remove a counterpart already present in extra_env: {removed_both:?}"
+        );
     }
 }

@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
-use horon_network_crypto::{Identity, Packet, accept, open, seal};
+use horon_network_crypto::{Identity, Packet, accept, seal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
@@ -399,12 +399,6 @@ pub struct EventHandshakeResult {
 pub fn seal_push_event(push_key: &[u8; 32], event: &RelayPushEvent) -> Result<Vec<u8>> {
     let plain = Zeroizing::new(serde_json::to_vec(event)?);
     seal(push_key, EVENTS_PUSH_AAD, &plain)
-}
-
-/// Opens and parses a sealed metadata wake notification.
-pub fn open_push_event(push_key: &[u8; 32], frame: &[u8]) -> Result<RelayPushEvent> {
-    let plain = Zeroizing::new(open(push_key, EVENTS_PUSH_AAD, frame)?);
-    serde_json::from_slice(&plain).context("invalid push event JSON")
 }
 
 /// Processes a normal RPC packet via `CloudflareStore::apply_with_public` and derives a targeted
@@ -859,6 +853,11 @@ mod tests {
     use super::*;
     use crate::sql_db::SqliteTestDb;
     use horon_network_crypto::{open as crypto_open, request};
+
+    fn open_push_event(push_key: &[u8; 32], frame: &[u8]) -> Result<RelayPushEvent> {
+        let plain = Zeroizing::new(crypto_open(push_key, EVENTS_PUSH_AAD, frame)?);
+        serde_json::from_slice(&plain).context("invalid push event JSON")
+    }
 
     fn signed_packet(
         identity: &Identity,
@@ -1533,12 +1532,12 @@ mod tests {
         ))];
         assert_eq!(
             next_sweep_alarm_delay_secs(&authed_ev, &authed_rpc, now + 10),
-            Some((RPC_IDLE_TTL_SECS + 1 - 10) as u64)
+            Some(171)
         );
         let mixed_ev = vec![Some(EventSocketAttachment::unauthenticated(now + 5))];
         assert_eq!(
             next_sweep_alarm_delay_secs(&mixed_ev, &authed_rpc, now + 10),
-            Some((UNAUTH_SOCKET_TTL_SECS + 1 - 5) as u64)
+            Some(11)
         );
 
         // R11A-2: Overdue alarm (`ts <= now_ms` during DO alarm dispatch jitter) must sweep now

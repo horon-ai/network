@@ -4709,7 +4709,8 @@ async fn sync_bot_room(
                                                 SuppressionReason::Standard,
                                             ),
                                         );
-                                    } else if attempts_override.is_some()
+                                    } else if (attempts_override.is_some()
+                                        || expect_last_error == Some(true))
                                         && let Some(claimed) =
                                             parse_claimed_required_task_for_actor(&task, &ctx.actor)
                                     {
@@ -5630,12 +5631,10 @@ async fn process_bot_event(
             );
             // Relay records `last_error = "closed without reply; retry available"` when Finish
             // closes a required turn without reply; `RetryRequired` clears `last_error` to NULL,
-            // which breaks suppression even when `--extend-deadline` is omitted.
-            ProcessResult::advance_suppressed(
-                claimed_attempt,
-                Some(true),
-                claimed_attempt.is_some(),
-            )
+            // which breaks suppression even when `--extend-deadline` is omitted. Always probe
+            // `RequiredStatus` if missing so a retroactive `SetPolicy --require` applied while
+            // holding a normal `Claim` (`claimed_attempt == None`) still suppresses duplicate runs.
+            ProcessResult::advance_suppressed(claimed_attempt, Some(true), true)
         }
         None => {
             // Release permit promptly on failure or shutdown; on clean shutdown use `failed: false`
@@ -5901,7 +5900,15 @@ mod tests {
         let idle_task = tokio::spawn(async move {
             run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
         });
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        let mut lock_acquired = false;
+        for _ in 0..100 {
+            if matches!(relay.home.lock_state("bot-daemon.lock"), Ok(true)) {
+                lock_acquired = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(lock_acquired, "idle daemon must acquire bot-daemon.lock");
         // Duplicate daemon lock is refused while running.
         let (_, rx2) = watch::channel(false);
         let dup_err = run_daemon_with_shutdown(
@@ -6073,7 +6080,7 @@ mod tests {
             })
             .await
             .unwrap();
-        admin
+        let follow_up_seq = admin
             .call(Action::Send {
                 room: "live".into(),
                 text: "stopped thread follow-up".into(),
@@ -6092,8 +6099,24 @@ mod tests {
                 max_retries: None,
             })
             .await
+            .unwrap()["seq"]
+            .as_i64()
             .unwrap();
-        tokio::time::sleep(Duration::from_millis(250)).await;
+        let mut processed_follow_up = false;
+        for _ in 0..80 {
+            if let Ok(st) = load_state(&relay.home)
+                && let Some(rt) = st.bots.get("wb")
+                && (rt.cursors.get("live").copied().unwrap_or(0) >= follow_up_seq || rt.paused)
+            {
+                processed_follow_up = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            processed_follow_up,
+            "daemon must process stopped-thread follow-up seq {follow_up_seq}"
+        );
         let state_after_reject = load_state(&relay.home).unwrap();
         let wb_rt = state_after_reject.bots.get("wb").unwrap();
         assert!(!wb_rt.paused, "relay Rejected must not pause bot");
@@ -7303,6 +7326,58 @@ mod tests {
 
         tx.send_replace(true);
         daemon.await.unwrap().unwrap();
+
+        // Directly exercise `run_actor_supervisor` recovery for the now-registered `human: true`
+        // `sneaky` actor with `initially_paused = true` (no 30s backoff wait) so line 2413
+        // `verify_non_human_actor` MUST execute and refuse human recovery on live stream reconnect.
+        let rec_shared = test_shared_runtime(&relay.home);
+        if let Ok(mut st) = rec_shared.state.lock() {
+            let entry = st.bots.entry("sneaky-bot".into()).or_default();
+            entry.paused = true;
+            entry.auth_paused = true;
+        }
+        let sneaky_spec = cfg.bots["sneaky-bot"].clone();
+        let (rec_tx, rec_rx) = watch::channel(false);
+        let rec_shared_c = rec_shared.clone();
+        let rec_task = tokio::spawn(async move {
+            run_actor_supervisor(
+                rec_shared_c,
+                "sneaky".into(),
+                None,
+                vec![("sneaky-bot".into(), sneaky_spec)],
+                true,
+                None,
+                true,
+                rec_rx,
+                false,
+            )
+            .await;
+        });
+        let mut saw_human_refusal = false;
+        for _ in 0..100 {
+            if let Ok(entries) = read_logs(&relay.home, 100)
+                && entries.iter().any(|e| {
+                    e["event"] == "actor_non_human_verification_failed" && e["actor"] == "sneaky"
+                })
+            {
+                saw_human_refusal = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        rec_tx.send_replace(true);
+        rec_task.await.unwrap();
+        assert!(
+            saw_human_refusal,
+            "auth_paused recovery must execute verify_non_human_actor and reject human account"
+        );
+        {
+            let rec_state = rec_shared.state.lock().unwrap();
+            let rec_sneaky = rec_state.bots.get("sneaky-bot").unwrap();
+            assert!(rec_sneaky.paused && rec_sneaky.auth_paused);
+            assert_eq!(rec_sneaky.messages_handled, 0);
+        }
+
         ok_srv.abort();
         relay.shutdown().await;
     }
@@ -7707,12 +7782,11 @@ mod tests {
             })
             .await
             .unwrap();
-        // Remove temp-peer -> room epoch advances to 2, while bot ONLY has epoch 1 key!
+        // Revoke temp-peer -> room epoch advances to 2 WITHOUT calling sync_room_keys, so `bot`
+        // can decrypt epoch 1 `seq=1` while still missing the current epoch 2 key!
         admin
-            .call(Action::Role {
-                room: "e2ee-rot".into(),
-                peer: "temp-peer".into(),
-                role: "remove".into(),
+            .call(Action::Revoke {
+                id: "temp-peer".into(),
             })
             .await
             .unwrap();
@@ -7761,8 +7835,25 @@ mod tests {
             run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
         });
 
-        // Give daemon time to hit pre-claim E2EE key hold (must NOT burn Claim permit!).
-        tokio::time::sleep(Duration::from_millis(450)).await;
+        // Wait until daemon actually hits pre-claim E2EE key hold (must NOT burn Claim permit!).
+        let mut saw_pre_claim_hold = false;
+        for _ in 0..100 {
+            if let Ok(entries) = read_logs(&relay.home, 50)
+                && entries
+                    .iter()
+                    .any(|e| e["event"] == "e2ee_key_missing_pre_claim" && e["room"] == "e2ee-rot")
+            {
+                saw_pre_claim_hold = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            saw_pre_claim_hold,
+            "daemon must log e2ee_key_missing_pre_claim before epoch 2 key is synced; logs={:?} status={:?}",
+            read_logs(&relay.home, 50),
+            read_status(&relay.home, &ServiceOptions::default())
+        );
         // Now owner publishes epoch 2 key -> triggers PublishKey push -> daemon claims & replies!
         admin.sync_room_keys("e2ee-rot").await.unwrap();
 
@@ -9896,6 +9987,157 @@ mod tests {
                 "preflight must reject group/world-readable logs/ dir, got: {pf_err:#}"
             );
         }
+
+        // --- R13A-3: Retroactive `SetPolicy --require` applied while holding a normal `Claim`
+        // (`claimed_attempt == None`) must still suppress `BotOutcome::Ignore` on subsequent wake.
+        admin
+            .call(Action::Create {
+                room: "r13retro".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "r13retro".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join {
+                room: "r13retro".into(),
+            })
+            .await
+            .unwrap();
+        let retro_seq = admin
+            .call(Action::Send {
+                room: "r13retro".into(),
+                text: "ordinary message turned required mid-claim".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        let retro_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let retro_hits_c = retro_hits.clone();
+        let retro_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let retro_url = format!("http://{}/hook", retro_listener.local_addr().unwrap());
+        let admin_retro = relay.home.local_client("admin").unwrap();
+        let retro_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = retro_listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total = None;
+                loop {
+                    let n = s.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                    if let Some(t) = expected_total
+                        && buf.len() >= t
+                    {
+                        break;
+                    }
+                }
+                let hit = retro_hits_c.fetch_add(1, Ordering::SeqCst);
+                if hit == 0 {
+                    // Retroactively promote this open permit into a required turn while adapter runs!
+                    admin_retro
+                        .call(Action::SetPolicy {
+                            room: "r13retro".into(),
+                            thread: None,
+                            message: Some(retro_seq),
+                            responders: None,
+                            require_all: false,
+                            require: Some(vec!["bot".into()]),
+                            no_require: false,
+                            deadline: Some(300),
+                            max_retries: Some(3),
+                        })
+                        .await
+                        .unwrap();
+                }
+                let _ = s
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+        let retro_spec = BotSpec {
+            enabled: true,
+            actor: "bot".into(),
+            rooms: vec!["r13retro".into()],
+            exclude_rooms: vec![],
+            driver: BotDriver::Webhook {
+                url: retro_url,
+                auth_bearer_env: None,
+                hmac_secret_env: None,
+                headers_env: BTreeMap::new(),
+            },
+            reply_mode: Some(ReplyMode::Reply),
+            trigger: TriggerMode::Human,
+            start_mode: StartMode::Beginning,
+            system_prompt: None,
+            context_messages: 4,
+            timeout_secs: 5,
+            max_retries: 0,
+            retry_backoff_secs: 1,
+            cooldown_secs: 0,
+            max_consecutive_failures: 5,
+        };
+        let retro_shared = test_shared_runtime(&relay.home);
+        let mut retro_ctx = ActorContext::new(
+            "bot".into(),
+            Some(relay.home.local_client("bot").unwrap()),
+            vec![("retro13".into(), retro_spec)],
+            None,
+            true,
+        );
+        retro_ctx.refresh_relay_clock().await;
+        retro_ctx.refresh_agents(true).await;
+        retro_ctx.refresh_rooms(&retro_shared).await.unwrap();
+        let _ = sync_single_room(&retro_shared, &mut retro_ctx, "r13retro", &mut s_rx, true).await;
+        // Simulate follow-up `RoomsChanged` wake from `SetPolicy --require`: must NOT re-claim!
+        let _ = sync_single_room(&retro_shared, &mut retro_ctx, "r13retro", &mut s_rx, true).await;
+        assert_eq!(
+            retro_hits.load(Ordering::SeqCst),
+            1,
+            "BotOutcome::Ignore during retroactive SetPolicy --require must suppress duplicate claim"
+        );
+        retro_srv.abort();
 
         relay.shutdown().await;
     }

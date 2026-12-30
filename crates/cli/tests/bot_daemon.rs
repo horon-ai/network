@@ -363,6 +363,32 @@ async fn wait_for_bot_status_mode(home: &Path, expected_mode: &str, timeout: Dur
     panic!("bot daemon did not reach mode `{expected_mode}` in time; status: {last}");
 }
 
+async fn wait_for_all_bots_stream_mode(
+    home: &Path,
+    bot_names: &[&str],
+    expected_mode: &str,
+    timeout: Duration,
+) {
+    let deadline = Instant::now() + timeout;
+    let status_path = home.join("bot-status.json");
+    while Instant::now() < deadline {
+        if let Ok(raw) = fs::read_to_string(&status_path)
+            && let Ok(val) = serde_json::from_str::<Value>(&raw)
+            && val["running"] == true
+            && bot_names
+                .iter()
+                .all(|name| val["bots"][*name]["stream_mode"].as_str() == Some(expected_mode))
+        {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(30)).await;
+    }
+    let last = fs::read_to_string(&status_path).unwrap_or_else(|_| "<missing>".into());
+    panic!(
+        "bots {bot_names:?} did not all reach stream_mode `{expected_mode}` in time; status: {last}"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_loops() {
     let relay = RelayHarness::start().await;
@@ -497,7 +523,13 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
     let mut cmd = cli_cmd(&relay.home);
     cmd.args(["bot", "run"]);
     let mut daemon = ChildGuard::spawn(cmd);
-    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(8)).await;
+    wait_for_all_bots_stream_mode(
+        &relay.home,
+        &["pickle", "grok-bot", "claude-duet", "muse"],
+        "push",
+        Duration::from_secs(10),
+    )
+    .await;
 
     let started = Instant::now();
     let root_seq = admin
@@ -546,7 +578,9 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
                 _ => {}
             }
         }
-        if pickle_latency.is_some() && grok_done && duet_done && muse_inbox.is_file() {
+        let muse_ready =
+            fs::read_to_string(&muse_inbox).is_ok_and(|raw| raw.contains("all bots say hi"));
+        if pickle_latency.is_some() && grok_done && duet_done && muse_ready {
             break;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;

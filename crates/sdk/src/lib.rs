@@ -8,7 +8,7 @@ pub use events::{
     EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_PUSH_AAD, EVENTS_PUSH_KEY_LABEL, EventStream,
     EventStreamError, RelayPushEvent, WS_CLOSE_UNAUTHORIZED, events_ws_url,
 };
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 pub use horon_network_core::{Action, Request, Store, now};
 pub use horon_network_crypto::{Identity, Public, WrappedRoomKey};
 use horon_network_crypto::{
@@ -1043,6 +1043,12 @@ impl Client {
             session.open_in_place(&mut response)?;
             let v: Value = serde_json::from_slice(&response)?;
             if let Some(error) = v.get("error") {
+                // Server may close `/v1/ws` immediately after an error reply (`1013` / `4003`);
+                // drop any cached socket so a following non-idempotent RPC never writes into a
+                // server-closed stream.
+                if let Transport::Ws { conn, .. } = &self.transport {
+                    *conn.lock().await = None;
+                }
                 if v["retryable"] == true {
                     bail!("relay deferred request: {error}")
                 }
@@ -1060,9 +1066,19 @@ impl Client {
                 conn,
             } => {
                 let mut guard = conn.lock().await;
-                let mut ws = match guard.take() {
-                    Some(cached) if cached.last_used.elapsed() < WS_IDLE_REUSE => cached.stream,
-                    _ => {
+                let reusable = match guard.take() {
+                    Some(mut cached) if cached.last_used.elapsed() < WS_IDLE_REUSE => {
+                        if cached.stream.next().now_or_never().is_none() {
+                            Some(cached.stream)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                let mut ws = match reusable {
+                    Some(stream) => stream,
+                    None => {
                         let config = WebSocketConfig::default()
                             .max_frame_size(Some(MAX_REPLY))
                             .max_message_size(Some(MAX_REPLY));

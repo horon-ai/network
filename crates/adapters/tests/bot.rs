@@ -958,10 +958,7 @@ fn unix_permissions_and_symlinks_are_enforced_for_bots_json_and_bot_env() {
 
 #[tokio::test]
 async fn round2_adapter_security_secret_env_http_semantics_and_inbox_dedup() {
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    let http = no_redirect_http();
 
     // R2A-1: HTTP drivers must reject HORON_* secret env names (blocks process secret exfil).
     for spec in [
@@ -1455,10 +1452,14 @@ async fn round4_input_validation_inbox_hardening_and_url_authority() {
     );
 
     // R4A-5: Inbox paths reject `..`, Windows ADS `:`, reserved device names, and symlink ancestors.
-    for bad_path in [
-        PathBuf::from("/tmp/a/../b/muse.jsonl"),
-        PathBuf::from("/tmp/muse.jsonl:ads"),
-        PathBuf::from("/tmp/CON.jsonl"),
+    let abs_root = std::env::temp_dir();
+    for (bad_path, expected_reason) in [
+        (
+            abs_root.join("a").join("..").join("b").join("muse.jsonl"),
+            "..",
+        ),
+        (abs_root.join("muse.jsonl:ads"), ":"),
+        (abs_root.join("CON.jsonl"), "reserved device name"),
     ] {
         let mut s = base_spec(
             "muse",
@@ -1470,9 +1471,10 @@ async fn round4_input_validation_inbox_hardening_and_url_authority() {
             },
         );
         s.reply_mode = Some(ReplyMode::Notify);
+        let err = validate_bot_spec("muse", &s).unwrap_err().to_string();
         assert!(
-            validate_bot_spec("muse", &s).is_err(),
-            "unsafe inbox path must be rejected: {}",
+            err.contains(expected_reason),
+            "unsafe inbox path {} must fail with `{expected_reason}`, got: {err}",
             bad_path.display()
         );
     }
@@ -1495,10 +1497,7 @@ async fn round4_input_validation_inbox_hardening_and_url_authority() {
             },
         );
         s.reply_mode = Some(ReplyMode::Notify);
-        let http = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .unwrap();
+        let http = no_redirect_http();
         let err = invoke_bot(&s, &sample_event("muse", "muse", "hi"), &http, &env, None)
             .await
             .unwrap_err()
@@ -1546,10 +1545,7 @@ async fn round4_input_validation_inbox_hardening_and_url_authority() {
 async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_and_blocks() {
     use horon_network_adapters::bot::preset_bot_in_home;
 
-    let http = reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .build()
-        .unwrap();
+    let http = no_redirect_http();
     let ok_env = SecretEnv::from_pairs([("TOK", "valid-token")]);
 
     // R5B-1: Webhook 202 {"accepted":true,"reply":""} -> Notified; 200 {"reply":"  ","text":"ok"} -> Reply("ok").
