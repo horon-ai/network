@@ -146,7 +146,7 @@ fn replay_restart_and_restore_fail_closed() {
         &mut db,
         "admin",
         106,
-        json!({"op":"share","room":"design","manifest":horon_network_adapters::Skill::template("tidy").unwrap()}),
+        json!({"op":"share","room":"r","manifest":horon_network_adapters::Skill::template("tidy").unwrap()}),
     )
     .unwrap();
     let digest = shared["digest"].as_str().unwrap().to_owned();
