@@ -1,7 +1,11 @@
 #![forbid(unsafe_code)]
 mod automation;
+#[allow(dead_code)]
+mod bot_daemon;
 mod gui;
 mod home;
+#[allow(dead_code)]
+mod service;
 mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};

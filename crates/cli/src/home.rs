@@ -195,12 +195,30 @@ impl Home {
     pub fn endpoint(&self) -> Result<Endpoint> {
         read(&self.path("endpoint.json")).context("run setup or connect first")
     }
-    pub fn client(&self, id: &str) -> Result<Client> {
+    pub fn resolved_endpoint(&self, url_override: Option<&str>) -> Result<Endpoint> {
         let mut ep = self.endpoint()?;
-        if let Ok(url) = std::env::var("HORON_NETWORK_URL") {
-            ep.url = url;
+        if let Some(url) = url_override.filter(|u| !u.trim().is_empty()) {
+            ep.url = url.trim().to_owned();
+        } else if let Ok(url) = std::env::var("HORON_NETWORK_URL")
+            && !url.trim().is_empty()
+        {
+            ep.url = url.trim().to_owned();
         }
+        Ok(ep)
+    }
+    pub fn client(&self, id: &str) -> Result<Client> {
+        let ep = self.resolved_endpoint(None)?;
         Client::new(ep, id.to_owned(), self.identity(id)?)
+    }
+    pub fn client_with_env(
+        &self,
+        id: &str,
+        ca_env: horon_network_sdk::net::CaEnv,
+        proxy_env: horon_network_sdk::net::ProxyEnv,
+        url_override: Option<&str>,
+    ) -> Result<Client> {
+        let ep = self.resolved_endpoint(url_override)?;
+        Client::new_with_env(ep, id.to_owned(), self.identity(id)?, ca_env, proxy_env)
     }
     pub fn local_client(&self, id: &str) -> Result<Client> {
         Client::new_direct(self.endpoint()?, id.to_owned(), self.identity(id)?)
@@ -221,7 +239,10 @@ impl Home {
         write(&self.path("endpoint.json"), &ep, true)?;
         Ok(json!({"pinned":fingerprint}))
     }
-    fn exclusive(&self, name: &str) -> Result<File> {
+    pub(crate) fn private_dir(path: &Path) -> Result<()> {
+        private(path)
+    }
+    pub(crate) fn exclusive(&self, name: &str) -> Result<File> {
         let path = self.path(name);
         match fs::symlink_metadata(&path) {
             Ok(meta) => ensure!(

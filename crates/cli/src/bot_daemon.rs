@@ -1,0 +1,2598 @@
+//! Always-on real-time bot supervisor daemon (`horon-network bot run`).
+//!
+//! Features:
+//! - Authenticated WebSocket push (`/v1/events`) with automatic polling fallback for legacy
+//!   relays (`404` / `unix:`) and periodic reconciliation (`reconcile_interval_secs`).
+//! - Startup verification that every configured bot actor is a dedicated non-human agent key
+//!   (`Action::Status["human"] == false`) and fail-closed `Action::Agents` cache for `trigger: "human"`.
+//! - Persistent room cursors, bounded `(room, seq)` idempotency & exhausted-permit ledgers
+//!   (`bot-state.json`), and DM-safe deterministic hash `client_id` (`bot_<sha256[..48]>`).
+//! - Pre-claim adapter validation and E2EE decryptability check, single `Claim` lease retry
+//!   bounded strictly under the 120-second relay permit TTL, separation of terminal relay policy
+//!   rejections (`Rejected`) from backend adapter failures, and pause-before-claim circuit
+//!   breaking so messages are never lost when an adapter is down.
+//! - Zero `unsafe` code: private `0600` `bot.env` is loaded into `Zeroizing` memory and merged
+//!   with process `CaEnv`/`ProxyEnv` for `Client::new_with_env`, `EventStream::connect_with_env`,
+//!   and `horon_network_sdk::net::http_client_builder_with` (no redirects).
+//! - Metadata-only rotating JSONL logs (`logs/bot-daemon.jsonl`, 5 MiB cap) and live status file
+//!   (`bot-status.json`), plus clean `SIGINT`/`SIGTERM` shutdown.
+
+use crate::{
+    home::{self, Home},
+    service::{self, ServiceOptions},
+};
+use anyhow::{Context, Result, ensure};
+use horon_network_adapters::bot::{
+    BotConfigFile, BotEvent, BotOutcome, BotSpec, ContextMessage, ReplyMode, SecretEnv, StartMode,
+    TriggerMode, invoke_bot, load_bots_config, preset_bot, required_env_vars, validate_invocation,
+};
+use horon_network_sdk::{
+    Action, Client, EventStream, EventStreamError, Rejected, RelayPushEvent,
+    net::{self, CaEnv, ProxyEnv},
+    now,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, HashMap, VecDeque},
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+
+const BOT_STATE_VERSION: u32 = 1;
+const MAX_LEDGER_ENTRIES: usize = 1024;
+const MAX_LOG_FILE_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_LOG_READ_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CONTEXT_CACHE: usize = 32;
+const DEFAULT_POLL_INTERVAL_MS: u64 = 1000;
+const MIN_POLL_INTERVAL_MS: u64 = 200;
+const MAX_POLL_INTERVAL_MS: u64 = 30_000;
+const DEFAULT_RECONCILE_SECS: u64 = 30;
+const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+/// Hard total budget inside a single 120s relay `Claim` lease (retries + adapter execution).
+const SINGLE_CLAIM_BUDGET: Duration = Duration::from_secs(110);
+const MAX_RECONNECT_BACKOFF_MS: u64 = 30_000;
+
+/// Options controlling `horon-network bot run`.
+#[derive(Clone, Debug, Default)]
+pub struct RunOptions {
+    pub config_path: Option<PathBuf>,
+    pub once: bool,
+}
+
+/// Persisted cursor, idempotency, exhausted-permit, and failure state (`bot-state.json`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BotDaemonState {
+    pub version: u32,
+    #[serde(default)]
+    pub bots: BTreeMap<String, BotRuntimeState>,
+}
+
+impl Default for BotDaemonState {
+    fn default() -> Self {
+        Self {
+            version: BOT_STATE_VERSION,
+            bots: BTreeMap::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct BotRuntimeState {
+    #[serde(default)]
+    pub cursors: BTreeMap<String, i64>,
+    #[serde(default)]
+    pub processed: Vec<String>,
+    #[serde(default)]
+    pub exhausted: Vec<String>,
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    #[serde(default)]
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_activity_at: Option<i64>,
+    #[serde(default)]
+    pub messages_handled: u64,
+    #[serde(default)]
+    pub replies_sent: u64,
+}
+
+impl BotRuntimeState {
+    fn has_processed(&self, key: &str) -> bool {
+        self.processed.iter().any(|k| k == key) || self.exhausted.iter().any(|k| k == key)
+    }
+
+    fn record_processed(&mut self, key: String) {
+        if !self.processed.iter().any(|k| k == &key) {
+            self.processed.push(key);
+            if self.processed.len() > MAX_LEDGER_ENTRIES {
+                let overflow = self.processed.len() - MAX_LEDGER_ENTRIES;
+                self.processed.drain(0..overflow);
+            }
+        }
+    }
+
+    fn record_exhausted(&mut self, key: String) {
+        if !self.exhausted.iter().any(|k| k == &key) {
+            self.exhausted.push(key);
+            if self.exhausted.len() > MAX_LEDGER_ENTRIES {
+                let overflow = self.exhausted.len() - MAX_LEDGER_ENTRIES;
+                self.exhausted.drain(0..overflow);
+            }
+        }
+    }
+}
+
+/// Live daemon status persisted atomically to `bot-status.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BotDaemonStatus {
+    pub running: bool,
+    pub pid: u32,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub mode: String,
+    pub relay_url: String,
+    pub bots: BTreeMap<String, BotLiveStatus>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BotLiveStatus {
+    pub actor: String,
+    pub enabled: bool,
+    pub driver: String,
+    pub reply_mode: ReplyMode,
+    pub stream_mode: String,
+    pub paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pause_reason: Option<String>,
+    pub consecutive_failures: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub messages_handled: u64,
+    pub replies_sent: u64,
+    pub cursors: BTreeMap<String, i64>,
+}
+
+/// Deterministic, DM-safe, `valid_id`-compliant `client_id` (`bot_<48 lowercase hex chars>`).
+#[must_use]
+pub fn deterministic_reply_client_id(
+    bot_name: &str,
+    actor: &str,
+    room: &str,
+    parent_seq: i64,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"horon-bot-reply-v1\0");
+    hasher.update(bot_name.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(actor.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(room.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(parent_seq.to_le_bytes());
+    let hex_digest = hex::encode(hasher.finalize());
+    format!("bot_{}", &hex_digest[..48])
+}
+
+/// Checks whether `text` contains a standalone `@<handle>` mention (case-insensitive).
+#[must_use]
+pub fn matches_mention(text: &str, bot_name: &str, actor: &str) -> bool {
+    let lower = text.to_ascii_lowercase();
+    let bytes = lower.as_bytes();
+    for handle in [bot_name, actor] {
+        let needle = format!("@{}", handle.to_ascii_lowercase());
+        let needle_bytes = needle.as_bytes();
+        let mut search_from = 0;
+        while let Some(rel) = lower[search_from..].find(&needle) {
+            let start = search_from + rel;
+            let end = start + needle_bytes.len();
+            let before_ok = start == 0
+                || !bytes[start - 1].is_ascii_alphanumeric()
+                    && bytes[start - 1] != b'_'
+                    && bytes[start - 1] != b'-';
+            let after_ok = end == bytes.len()
+                || !bytes[end].is_ascii_alphanumeric() && bytes[end] != b'_' && bytes[end] != b'-';
+            if before_ok && after_ok {
+                return true;
+            }
+            search_from = start + 1;
+        }
+    }
+    false
+}
+
+/// Merges process CA/proxy overrides with private `bot.env` (process env takes precedence;
+/// `bot.env` supplies any missing values such as proxy credentials omitted from OS service files).
+pub fn merged_network_env(secret_env: &SecretEnv) -> (CaEnv, ProxyEnv, Option<String>) {
+    let mut ca = CaEnv::from_process();
+    if ca.ssl_cert_file.is_none()
+        && let Some(val) = secret_env.get_file_only("SSL_CERT_FILE")
+    {
+        ca.ssl_cert_file = Some(PathBuf::from(val.trim()));
+    }
+    if ca.ssl_cert_dir.is_none()
+        && let Some(val) = secret_env.get_file_only("SSL_CERT_DIR")
+    {
+        ca.ssl_cert_dir = Some(val.trim().into());
+    }
+    if ca.requests_ca_bundle.is_none()
+        && let Some(val) = secret_env.get_file_only("REQUESTS_CA_BUNDLE")
+    {
+        ca.requests_ca_bundle = Some(PathBuf::from(val.trim()));
+    }
+    if ca.curl_ca_bundle.is_none()
+        && let Some(val) = secret_env.get_file_only("CURL_CA_BUNDLE")
+    {
+        ca.curl_ca_bundle = Some(PathBuf::from(val.trim()));
+    }
+
+    let first_file = |names: &[&str]| -> Option<String> {
+        names
+            .iter()
+            .find_map(|n| secret_env.get_file_only(n))
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+    };
+    let mut proxy = ProxyEnv::from_process();
+    if proxy.http_proxy.is_none() {
+        proxy.http_proxy = first_file(&["HTTP_PROXY", "http_proxy"]);
+    }
+    if proxy.https_proxy.is_none() {
+        proxy.https_proxy = first_file(&["HTTPS_PROXY", "https_proxy"]);
+    }
+    if proxy.all_proxy.is_none() {
+        proxy.all_proxy = first_file(&["ALL_PROXY", "all_proxy"]);
+    }
+    if proxy.no_proxy.is_none() {
+        proxy.no_proxy = first_file(&["NO_PROXY", "no_proxy"]);
+    }
+
+    let url_override = std::env::var("HORON_NETWORK_URL")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| first_file(&["HORON_NETWORK_URL"]));
+
+    (ca, proxy, url_override)
+}
+
+fn driver_label(driver: &horon_network_adapters::bot::BotDriver) -> &'static str {
+    use horon_network_adapters::bot::BotDriver;
+    match driver {
+        BotDriver::Builtin { .. } => "builtin",
+        BotDriver::Ndjson { .. } => "ndjson",
+        BotDriver::Command { .. } => "command",
+        BotDriver::Openai { .. } => "openai",
+        BotDriver::Anthropic { .. } => "anthropic",
+        BotDriver::Webhook { .. } => "webhook",
+        BotDriver::Inbox { .. } => "inbox",
+    }
+}
+
+fn sanitize_detail(raw: &str) -> String {
+    let clean: String = raw
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(240)
+        .collect();
+    clean.trim().to_owned()
+}
+
+struct DaemonLogger {
+    path: PathBuf,
+    lock: Mutex<()>,
+}
+
+impl DaemonLogger {
+    fn new(home: &Home) -> Result<Self> {
+        let dir = home.path("logs");
+        Home::private_dir(&dir)?;
+        let path = dir.join("bot-daemon.jsonl");
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "bot daemon log must be a regular non-symlink file: {}",
+                path.display()
+            );
+        }
+        Ok(Self {
+            path,
+            lock: Mutex::new(()),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn log(
+        &self,
+        level: &str,
+        event: &str,
+        bot: Option<&str>,
+        actor: Option<&str>,
+        room: Option<&str>,
+        seq: Option<i64>,
+        outcome: Option<&str>,
+        latency_ms: Option<u64>,
+        detail: Option<&str>,
+    ) {
+        let Ok(_guard) = self.lock.lock() else {
+            return;
+        };
+        if let Ok(meta) = fs::symlink_metadata(&self.path)
+            && meta.is_file()
+            && !meta.file_type().is_symlink()
+            && meta.len() >= MAX_LOG_FILE_BYTES
+        {
+            let rotated = self.path.with_extension("jsonl.1");
+            let _ = fs::rename(&self.path, rotated);
+        }
+        let mut options = OpenOptions::new();
+        options.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let Ok(mut file) = options.open(&self.path) else {
+            return;
+        };
+        let mut obj = serde_json::Map::new();
+        obj.insert("ts".into(), json!(now()));
+        obj.insert("level".into(), json!(level));
+        obj.insert("event".into(), json!(event));
+        if let Some(v) = bot {
+            obj.insert("bot".into(), json!(v));
+        }
+        if let Some(v) = actor {
+            obj.insert("actor".into(), json!(v));
+        }
+        if let Some(v) = room {
+            obj.insert("room".into(), json!(v));
+        }
+        if let Some(v) = seq {
+            obj.insert("seq".into(), json!(v));
+        }
+        if let Some(v) = outcome {
+            obj.insert("outcome".into(), json!(v));
+        }
+        if let Some(v) = latency_ms {
+            obj.insert("latency_ms".into(), json!(v));
+        }
+        if let Some(v) = detail {
+            obj.insert("detail".into(), json!(sanitize_detail(v)));
+        }
+        if let Ok(mut line) = serde_json::to_string(&Value::Object(obj)) {
+            line.push('\n');
+            let _ = file.write_all(line.as_bytes());
+        }
+    }
+}
+
+fn load_state(home: &Home) -> Result<BotDaemonState> {
+    let path = home.path("bot-state.json");
+    match fs::symlink_metadata(&path) {
+        Ok(_) => {
+            let state: BotDaemonState = home::read(&path)?;
+            ensure!(
+                state.version == BOT_STATE_VERSION,
+                "unsupported bot-state.json version {}",
+                state.version
+            );
+            Ok(state)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(BotDaemonState::default()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+fn save_state(home: &Home, state: &BotDaemonState) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(state)?;
+    home::save(&home.path("bot-state.json"), &bytes, true)
+}
+
+fn save_status(home: &Home, status: &BotDaemonStatus) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(status)?;
+    home::save(&home.path("bot-status.json"), &bytes, true)
+}
+
+fn config_path_for(home: &Home, override_path: Option<&Path>) -> PathBuf {
+    override_path
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.path("bots.json"))
+}
+
+fn ensure_env_template(home: &Home, vars: &[String]) -> Result<PathBuf> {
+    let env_path = home.path("bot.env");
+    match fs::symlink_metadata(&env_path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "bot.env must be a regular non-symlink file: {}",
+                env_path.display()
+            );
+            Ok(env_path)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            let mut content = String::from(
+                "# Private environment secrets for `horon-network bot` (chmod 600).\n# Fill in only the variables required by your enabled bots.\n",
+            );
+            for var in vars {
+                content.push_str(&format!("# {var}=\n"));
+            }
+            home::save(&env_path, content.as_bytes(), false)?;
+            Ok(env_path)
+        }
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Initializes or updates `bots.json` with a preset bot definition and creates a private `bot.env` template.
+pub fn init_bot_config(
+    home: &Home,
+    preset: &str,
+    actor: &str,
+    rooms: Vec<String>,
+    config_override: Option<&Path>,
+    force: bool,
+) -> Result<Value> {
+    home.prepare()?;
+    let (bot_name, spec) = preset_bot(preset, actor, rooms)?;
+    let cfg_path = config_path_for(home, config_override);
+    let mut cfg = match fs::symlink_metadata(&cfg_path) {
+        Ok(_) => load_bots_config(&cfg_path)?,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => BotConfigFile::default(),
+        Err(err) => return Err(err.into()),
+    };
+    if cfg.bots.contains_key(&bot_name) && !force {
+        anyhow::bail!(
+            "bot `{bot_name}` already exists in {}; pass --force to overwrite",
+            cfg_path.display()
+        );
+    }
+    let req_vars = required_env_vars(&spec);
+    cfg.bots.insert(bot_name.clone(), spec);
+    let bytes = serde_json::to_vec_pretty(&cfg)?;
+    home::save(&cfg_path, &bytes, true)?;
+    let env_path = ensure_env_template(home, &req_vars)?;
+    Ok(json!({
+        "ok": true,
+        "bot": bot_name,
+        "preset": preset,
+        "actor": actor,
+        "config": cfg_path,
+        "env_file": env_path,
+        "required_env": req_vars,
+    }))
+}
+
+/// Renders a bot preset JSON snippet and required `bot.env` variables without writing files.
+pub fn render_template(preset: &str, actor: &str, rooms: Vec<String>) -> Result<Value> {
+    let (bot_name, spec) = preset_bot(preset, actor, rooms)?;
+    let req_vars = required_env_vars(&spec);
+    let mut cfg = BotConfigFile::default();
+    cfg.bots.insert(bot_name.clone(), spec);
+    Ok(json!({
+        "preset": preset,
+        "bot": bot_name,
+        "required_env": req_vars,
+        "bots_json": cfg,
+    }))
+}
+
+/// Reads recent metadata-only JSONL records from `<home>/logs/bot-daemon.jsonl`.
+pub fn read_logs(home: &Home, limit: usize) -> Result<Vec<Value>> {
+    let path = home.path("logs").join("bot-daemon.jsonl");
+    let meta = match fs::symlink_metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(err.into()),
+    };
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "bot daemon log must be a regular non-symlink file: {}",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    File::open(&path)?
+        .take(MAX_LOG_READ_BYTES)
+        .read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let mut entries: Vec<Value> = text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .collect();
+    if entries.len() > limit {
+        entries.drain(0..entries.len() - limit);
+    }
+    Ok(entries)
+}
+
+/// Reports live bot daemon lock state, last persisted `bot-status.json`, and OS service status.
+pub fn read_status(home: &Home, service_opts: &ServiceOptions) -> Result<Value> {
+    let lock_held = home.exclusive("bot-daemon.lock").is_err();
+    let status_path = home.path("bot-status.json");
+    let mut status_val = match fs::symlink_metadata(&status_path) {
+        Ok(_) => Some(home::read::<BotDaemonStatus>(&status_path)?),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    if let Some(ref mut s) = status_val
+        && !lock_held
+    {
+        s.running = false;
+        s.mode = "stopped".to_owned();
+    }
+    let state = load_state(home).ok();
+    let bots_cfg_exists = fs::symlink_metadata(home.path("bots.json"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file());
+    Ok(json!({
+        "running": lock_held,
+        "config_present": bots_cfg_exists,
+        "status": status_val,
+        "state_bots": state.map(|s| s.bots.len()).unwrap_or(0),
+        "service": service::service_info(home, service_opts),
+    }))
+}
+
+/// Diagnoses `bots.json`, `bot.env`, actor keys (`human == false`), missing secrets, and `/v1/events`.
+pub async fn doctor_bots(
+    home: &Home,
+    config_override: Option<&Path>,
+    service_opts: &ServiceOptions,
+) -> Result<Value> {
+    let cfg_path = config_path_for(home, config_override);
+    let env_path = home.path("bot.env");
+    let mut issues = Vec::new();
+    let mut bot_checks = serde_json::Map::new();
+
+    let cfg = match load_bots_config(&cfg_path) {
+        Ok(c) => Some(c),
+        Err(err) => {
+            issues.push(format!("bots config error: {err:#}"));
+            None
+        }
+    };
+    let secret_env = match SecretEnv::load_optional_file(&env_path) {
+        Ok(e) => e,
+        Err(err) => {
+            issues.push(format!("bot.env error: {err:#}"));
+            SecretEnv::default()
+        }
+    };
+    let (ca_env, proxy_env, url_override) = merged_network_env(&secret_env);
+    let endpoint = home.resolved_endpoint(url_override.as_deref()).ok();
+    let mut push_support = json!("untested");
+
+    if let Some(cfg) = &cfg {
+        let mut checked_actors: HashMap<String, Result<bool, String>> = HashMap::new();
+        for (name, spec) in &cfg.bots {
+            let mut missing_env = Vec::new();
+            for var in required_env_vars(spec) {
+                if !secret_env.has_non_empty(&var) {
+                    missing_env.push(var);
+                }
+            }
+            if spec.enabled && !missing_env.is_empty() {
+                issues.push(format!(
+                    "bot `{name}` missing required secret env vars: {}",
+                    missing_env.join(", ")
+                ));
+            }
+            let key_ok = home.identity(&spec.actor).is_ok();
+            if spec.enabled && !key_ok {
+                issues.push(format!(
+                    "bot `{name}` missing local private key for actor `{}`",
+                    spec.actor
+                ));
+            }
+            let mut actor_agent_ok = None;
+            if spec.enabled && key_ok && endpoint.is_some() {
+                let res = if let Some(cached) = checked_actors.get(&spec.actor) {
+                    cached.clone()
+                } else {
+                    let check = match home.client_with_env(
+                        &spec.actor,
+                        ca_env.clone(),
+                        proxy_env.clone(),
+                        url_override.as_deref(),
+                    ) {
+                        Ok(c) => match c.call(Action::Status { room: None }).await {
+                            Ok(st) => Ok(st["human"] == false),
+                            Err(e) => Err(sanitize_detail(&format!("{e:#}"))),
+                        },
+                        Err(e) => Err(sanitize_detail(&format!("{e:#}"))),
+                    };
+                    checked_actors.insert(spec.actor.clone(), check.clone());
+                    check
+                };
+                match res {
+                    Ok(true) => {
+                        actor_agent_ok = Some(true);
+                        if push_support == json!("untested")
+                            && let (Some(ep), Ok(id)) = (&endpoint, home.identity(&spec.actor))
+                        {
+                            match EventStream::connect_with_env(
+                                ep,
+                                &spec.actor,
+                                &id,
+                                &ca_env,
+                                &proxy_env,
+                            )
+                            .await
+                            {
+                                Ok((_, mut stream)) => {
+                                    stream.close().await;
+                                    push_support = json!("supported");
+                                }
+                                Err(EventStreamError::Unsupported(reason)) => {
+                                    push_support = json!({
+                                        "mode": "poll_fallback",
+                                        "reason": sanitize_detail(&reason),
+                                    });
+                                }
+                                Err(err) => {
+                                    push_support = json!({
+                                        "mode": "error",
+                                        "reason": sanitize_detail(&err.to_string()),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    Ok(false) => {
+                        actor_agent_ok = Some(false);
+                        issues.push(format!(
+                            "bot `{name}` actor `{}` is a human account; bots require a dedicated agent key",
+                            spec.actor
+                        ));
+                    }
+                    Err(err) => {
+                        actor_agent_ok = Some(false);
+                        issues.push(format!(
+                            "bot `{name}` actor `{}` relay status check failed: {err}",
+                            spec.actor
+                        ));
+                    }
+                }
+            }
+            bot_checks.insert(
+                name.clone(),
+                json!({
+                    "actor": spec.actor,
+                    "enabled": spec.enabled,
+                    "driver": driver_label(&spec.driver),
+                    "reply_mode": spec.effective_reply_mode(),
+                    "key_present": key_ok,
+                    "non_human_verified": actor_agent_ok,
+                    "missing_env": missing_env,
+                }),
+            );
+        }
+    }
+
+    Ok(json!({
+        "ok": issues.is_empty(),
+        "running": home.exclusive("bot-daemon.lock").is_err(),
+        "config": cfg_path,
+        "env_file": env_path,
+        "events_push": push_support,
+        "bots": bot_checks,
+        "service": service::service_info(home, service_opts),
+        "issues": issues,
+    }))
+}
+
+struct SharedRuntime {
+    home: Home,
+    secret_env: SecretEnv,
+    ca_env: CaEnv,
+    proxy_env: ProxyEnv,
+    url_override: Option<String>,
+    http: reqwest::Client,
+    state: Mutex<BotDaemonState>,
+    status: Mutex<BotDaemonStatus>,
+    logger: DaemonLogger,
+    poll_interval: Duration,
+    reconcile_interval: Duration,
+}
+
+impl SharedRuntime {
+    fn persist_state_and_status(&self) {
+        if let Ok(state_guard) = self.state.lock() {
+            let _ = save_state(&self.home, &state_guard);
+            if let Ok(mut status_guard) = self.status.lock() {
+                status_guard.updated_at = now();
+                for (bot_name, live) in &mut status_guard.bots {
+                    if let Some(rt) = state_guard.bots.get(bot_name) {
+                        live.paused = rt.paused;
+                        live.pause_reason = rt.pause_reason.clone();
+                        live.consecutive_failures = rt.consecutive_failures;
+                        live.last_error = rt.last_error.clone();
+                        live.messages_handled = rt.messages_handled;
+                        live.replies_sent = rt.replies_sent;
+                        live.cursors = rt.cursors.clone();
+                    }
+                }
+                let _ = save_status(&self.home, &status_guard);
+            }
+        }
+    }
+
+    fn set_actor_stream_mode(&self, actor: &str, mode: &str) {
+        if let Ok(mut status_guard) = self.status.lock() {
+            status_guard.updated_at = now();
+            for live in status_guard.bots.values_mut() {
+                if live.actor == actor {
+                    live.stream_mode = mode.to_owned();
+                }
+            }
+            let any_push = status_guard
+                .bots
+                .values()
+                .any(|b| b.enabled && b.stream_mode == "push");
+            let any_poll = status_guard
+                .bots
+                .values()
+                .any(|b| b.enabled && b.stream_mode == "poll_fallback");
+            status_guard.mode = if any_push {
+                "push".to_owned()
+            } else if any_poll {
+                "poll_fallback".to_owned()
+            } else {
+                mode.to_owned()
+            };
+            let _ = save_status(&self.home, &status_guard);
+        }
+    }
+}
+
+async fn shutdown_signal() {
+    #[cfg(unix)]
+    if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+    {
+        tokio::select! {
+            _ = term.recv() => {}
+            _ = tokio::signal::ctrl_c() => {}
+        }
+        return;
+    }
+    let _ = tokio::signal::ctrl_c().await;
+}
+
+/// Runs the always-on real-time bot supervisor daemon until `SIGINT`/`SIGTERM` (or one pass with `--once`).
+pub async fn run_daemon(home: &Home, opts: RunOptions) -> Result<Value> {
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let signal_tx = shutdown_tx.clone();
+    let signal_task = (!opts.once).then(|| {
+        tokio::spawn(async move {
+            shutdown_signal().await;
+            signal_tx.send_replace(true);
+        })
+    });
+    let result = run_daemon_with_shutdown(home, opts, shutdown_rx).await;
+    shutdown_tx.send_replace(true);
+    if let Some(task) = signal_task {
+        task.abort();
+    }
+    result
+}
+
+/// Runs the real-time bot supervisor driven by an explicit `shutdown_rx` channel (used by both
+/// `run_daemon` and in-process unit tests).
+pub async fn run_daemon_with_shutdown(
+    home: &Home,
+    opts: RunOptions,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Result<Value> {
+    home.prepare()?;
+    let cfg_path = config_path_for(home, opts.config_path.as_deref());
+    let cfg = load_bots_config(&cfg_path)?;
+    let secret_env = SecretEnv::load_optional_file(&home.path("bot.env"))?;
+    let (ca_env, proxy_env, url_override) = merged_network_env(&secret_env);
+    let _lock = home
+        .exclusive("bot-daemon.lock")
+        .context("another bot daemon is already running for this home")?;
+    let endpoint = home.resolved_endpoint(url_override.as_deref())?;
+    let http = net::http_client_builder_with(&ca_env, &proxy_env)?
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .context("cannot build external adapter HTTP client")?;
+    let logger = DaemonLogger::new(home)?;
+
+    let mut state = load_state(home)?;
+    // On fresh daemon startup, reset transient pause state so restarting after fixing a broken
+    // adapter immediately resumes catching up from the frozen cursors without losing messages.
+    for (name, spec) in &cfg.bots {
+        let entry = state.bots.entry(name.clone()).or_default();
+        if spec.enabled && entry.paused {
+            entry.paused = false;
+            entry.pause_reason = None;
+            entry.consecutive_failures = 0;
+        }
+    }
+
+    let enabled_bots: Vec<(String, BotSpec)> = cfg
+        .bots
+        .iter()
+        .filter(|(_, spec)| spec.enabled)
+        .map(|(name, spec)| (name.clone(), spec.clone()))
+        .collect();
+
+    let started_at = now();
+    let mut live_bots = BTreeMap::new();
+    for (name, spec) in &cfg.bots {
+        let rt = state.bots.get(name).cloned().unwrap_or_default();
+        live_bots.insert(
+            name.clone(),
+            BotLiveStatus {
+                actor: spec.actor.clone(),
+                enabled: spec.enabled,
+                driver: driver_label(&spec.driver).to_owned(),
+                reply_mode: spec.effective_reply_mode(),
+                stream_mode: if spec.enabled { "starting" } else { "disabled" }.to_owned(),
+                paused: rt.paused,
+                pause_reason: rt.pause_reason,
+                consecutive_failures: rt.consecutive_failures,
+                last_error: rt.last_error,
+                messages_handled: rt.messages_handled,
+                replies_sent: rt.replies_sent,
+                cursors: rt.cursors,
+            },
+        );
+    }
+
+    let initial_mode = if enabled_bots.is_empty() {
+        "idle".to_owned()
+    } else {
+        "starting".to_owned()
+    };
+    let status = BotDaemonStatus {
+        running: true,
+        pid: std::process::id(),
+        started_at,
+        updated_at: started_at,
+        mode: initial_mode.clone(),
+        relay_url: endpoint.url.clone(),
+        bots: live_bots,
+    };
+
+    let poll_ms = cfg
+        .poll_interval_ms
+        .unwrap_or(DEFAULT_POLL_INTERVAL_MS)
+        .clamp(MIN_POLL_INTERVAL_MS, MAX_POLL_INTERVAL_MS);
+    let reconcile_secs = cfg
+        .reconcile_interval_secs
+        .unwrap_or(DEFAULT_RECONCILE_SECS)
+        .clamp(5, 600);
+
+    let shared = Arc::new(SharedRuntime {
+        home: home.clone(),
+        secret_env,
+        ca_env,
+        proxy_env,
+        url_override,
+        http,
+        state: Mutex::new(state),
+        status: Mutex::new(status),
+        logger,
+        poll_interval: Duration::from_millis(poll_ms),
+        reconcile_interval: Duration::from_secs(reconcile_secs),
+    });
+    shared.persist_state_and_status();
+
+    // Group enabled bots by relay actor and verify EVERY actor is a dedicated non-human agent key.
+    let mut by_actor: BTreeMap<String, Vec<(String, BotSpec)>> = BTreeMap::new();
+    for (name, spec) in enabled_bots {
+        by_actor
+            .entry(spec.actor.clone())
+            .or_default()
+            .push((name, spec));
+    }
+
+    if by_actor.is_empty() {
+        shared.logger.log(
+            "info",
+            "daemon_idle",
+            None,
+            None,
+            None,
+            None,
+            Some("no_enabled_bots"),
+            None,
+            Some("waiting cleanly with zero enabled bots"),
+        );
+        if !opts.once && !*shutdown_rx.borrow() {
+            let _ = shutdown_rx.changed().await;
+        }
+        finalize_shutdown(&shared);
+        return Ok(json!({"ok": true, "mode": "idle", "enabled_bots": 0}));
+    }
+
+    type ActorGroup = (String, Client, Vec<(String, BotSpec)>);
+    let mut actor_clients: Vec<ActorGroup> = Vec::new();
+    for (actor, bots) in by_actor {
+        let client = shared.home.client_with_env(
+            &actor,
+            shared.ca_env.clone(),
+            shared.proxy_env.clone(),
+            shared.url_override.as_deref(),
+        )?;
+        let st = client
+            .call(Action::Status { room: None })
+            .await
+            .with_context(|| format!("failed to authenticate bot actor `{actor}` with relay"))?;
+        ensure!(
+            st["human"] == false,
+            "bot actor `{actor}` is a human account; bots must use a dedicated non-human agent key"
+        );
+        actor_clients.push((actor, client, bots));
+    }
+
+    shared.logger.log(
+        "info",
+        "daemon_started",
+        None,
+        None,
+        None,
+        None,
+        Some(if opts.once { "once" } else { "running" }),
+        None,
+        Some(&format!("actors={}", actor_clients.len())),
+    );
+
+    let mut handles = Vec::with_capacity(actor_clients.len());
+    for (actor, client, bots) in actor_clients {
+        let shared_bg = Arc::clone(&shared);
+        let shutdown_bg = shutdown_rx.clone();
+        let once = opts.once;
+        handles.push(tokio::spawn(async move {
+            run_actor_supervisor(shared_bg, actor, client, bots, shutdown_bg, once).await
+        }));
+    }
+
+    for handle in handles {
+        let _ = handle.await;
+    }
+
+    finalize_shutdown(&shared);
+    let final_status = shared.status.lock().ok().map(|s| s.clone());
+    Ok(json!({
+        "ok": true,
+        "once": opts.once,
+        "status": final_status,
+    }))
+}
+
+fn finalize_shutdown(shared: &SharedRuntime) {
+    if let Ok(mut st) = shared.status.lock() {
+        st.running = false;
+        st.mode = "stopped".to_owned();
+        st.updated_at = now();
+    }
+    shared.persist_state_and_status();
+    shared.logger.log(
+        "info",
+        "daemon_stopped",
+        None,
+        None,
+        None,
+        None,
+        Some("clean_shutdown"),
+        None,
+        None,
+    );
+}
+
+struct ActorContext {
+    actor: String,
+    client: Client,
+    bots: Vec<(String, BotSpec)>,
+    /// Active joined rooms (`role == "writer" || role == "reader"`), mapping room -> role.
+    room_roles: HashMap<String, String>,
+    /// Known `actor -> is_human` map from `Action::Agents` (fail-closed: absent == false).
+    agents_human: HashMap<String, bool>,
+    last_agents_refresh: Option<Instant>,
+    /// Recent decrypted messages per room for context-window attachment.
+    context_cache: HashMap<String, VecDeque<ContextMessage>>,
+}
+
+impl ActorContext {
+    fn new(actor: String, client: Client, bots: Vec<(String, BotSpec)>) -> Self {
+        Self {
+            actor,
+            client,
+            bots,
+            room_roles: HashMap::new(),
+            agents_human: HashMap::new(),
+            last_agents_refresh: None,
+            context_cache: HashMap::new(),
+        }
+    }
+
+    fn update_rooms_from_value(&mut self, rooms_val: &Value) {
+        let mut next = HashMap::new();
+        if let Some(arr) = rooms_val.as_array() {
+            for row in arr {
+                if let (Some(room), Some(role)) = (row["room"].as_str(), row["role"].as_str())
+                    && matches!(role, "writer" | "reader")
+                {
+                    next.insert(room.to_owned(), role.to_owned());
+                }
+            }
+        }
+        self.room_roles = next;
+    }
+
+    async fn refresh_rooms(&mut self) -> Result<()> {
+        let rooms_val = self.client.call(Action::Rooms).await?;
+        self.update_rooms_from_value(&rooms_val);
+        Ok(())
+    }
+
+    async fn refresh_agents(&mut self, force: bool) {
+        if !force
+            && self
+                .last_agents_refresh
+                .is_some_and(|t| t.elapsed() < Duration::from_secs(10))
+        {
+            return;
+        }
+        if let Ok(val) = self.client.call(Action::Agents { query: None }).await
+            && let Some(arr) = val.as_array()
+        {
+            let mut map = HashMap::with_capacity(arr.len());
+            for row in arr {
+                if let Some(id) = row["id"].as_str() {
+                    map.insert(id.to_owned(), row["human"] == true);
+                }
+            }
+            self.agents_human = map;
+            self.last_agents_refresh = Some(Instant::now());
+        }
+    }
+
+    async fn is_sender_human(&mut self, sender: &str) -> bool {
+        if let Some(&human) = self.agents_human.get(sender) {
+            return human;
+        }
+        self.refresh_agents(false).await;
+        // Fail-closed: unknown actor is treated as non-human so bot loops cannot bypass trigger: human.
+        self.agents_human.get(sender).copied().unwrap_or(false)
+    }
+
+    fn record_context_message(&mut self, room: &str, msg: ContextMessage) {
+        let cache = self.context_cache.entry(room.to_owned()).or_default();
+        if cache.back().is_some_and(|last| last.seq == msg.seq) {
+            return;
+        }
+        cache.push_back(msg);
+        while cache.len() > MAX_CONTEXT_CACHE {
+            cache.pop_front();
+        }
+    }
+
+    fn recent_context(&self, room: &str, before_seq: i64, max_items: usize) -> Vec<ContextMessage> {
+        if max_items == 0 {
+            return Vec::new();
+        }
+        let Some(cache) = self.context_cache.get(room) else {
+            return Vec::new();
+        };
+        let mut items: Vec<ContextMessage> = cache
+            .iter()
+            .filter(|m| m.seq < before_seq)
+            .cloned()
+            .collect();
+        if items.len() > max_items {
+            items.drain(0..items.len() - max_items);
+        }
+        items
+    }
+}
+
+fn bot_watches_room(spec: &BotSpec, room: &str) -> bool {
+    if spec.exclude_rooms.iter().any(|r| r == room) {
+        return false;
+    }
+    spec.rooms.is_empty() || spec.rooms.iter().any(|r| r == room)
+}
+
+async fn run_actor_supervisor(
+    shared: Arc<SharedRuntime>,
+    actor: String,
+    client: Client,
+    bots: Vec<(String, BotSpec)>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    once: bool,
+) {
+    let mut ctx = ActorContext::new(actor.clone(), client, bots);
+    ctx.refresh_agents(true).await;
+
+    if once {
+        if let Err(err) = ctx.refresh_rooms().await {
+            shared.logger.log(
+                "error",
+                "rooms_refresh_failed",
+                None,
+                Some(&actor),
+                None,
+                None,
+                Some("error"),
+                None,
+                Some(&format!("{err:#}")),
+            );
+            return;
+        }
+        shared.set_actor_stream_mode(&actor, "once");
+        sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
+        return;
+    }
+
+    let endpoint = match shared
+        .home
+        .resolved_endpoint(shared.url_override.as_deref())
+    {
+        Ok(ep) => ep,
+        Err(err) => {
+            shared.logger.log(
+                "error",
+                "endpoint_unavailable",
+                None,
+                Some(&actor),
+                None,
+                None,
+                Some("error"),
+                None,
+                Some(&format!("{err:#}")),
+            );
+            return;
+        }
+    };
+
+    let mut backoff_ms: u64 = 250;
+    let mut polling_only = false;
+
+    while !*shutdown_rx.borrow() {
+        if polling_only {
+            shared.set_actor_stream_mode(&actor, "poll_fallback");
+            let recheck_push_at = Instant::now() + Duration::from_secs(60);
+            let mut last_reconcile = Instant::now();
+            if ctx.refresh_rooms().await.is_ok() {
+                sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
+            }
+            while !*shutdown_rx.borrow() {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    _ = tokio::time::sleep(shared.poll_interval) => {
+                        if last_reconcile.elapsed() >= shared.reconcile_interval {
+                            let _ = ctx.refresh_rooms().await;
+                            ctx.refresh_agents(false).await;
+                            last_reconcile = Instant::now();
+                        }
+                        if ctx.refresh_rooms().await.is_ok() {
+                            sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
+                        }
+                        // Periodically re-probe /v1/events on non-unix relays in case the relay was upgraded.
+                        if !endpoint.url.starts_with("unix:") && Instant::now() >= recheck_push_at {
+                            polling_only = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+
+        let identity = match shared.home.identity(&actor) {
+            Ok(id) => id,
+            Err(err) => {
+                pause_actor_bots(&shared, &ctx.bots, &format!("missing key: {err:#}"));
+                wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
+                continue;
+            }
+        };
+
+        let connect_res = tokio::select! {
+            _ = shutdown_rx.changed() => break,
+            res = EventStream::connect_with_env(
+                &endpoint,
+                &actor,
+                &identity,
+                &shared.ca_env,
+                &shared.proxy_env,
+            ) => res,
+        };
+
+        match connect_res {
+            Ok((initial_rooms, mut stream)) => {
+                backoff_ms = 250;
+                shared.set_actor_stream_mode(&actor, "push");
+                shared.logger.log(
+                    "info",
+                    "events_connected",
+                    None,
+                    Some(&actor),
+                    None,
+                    None,
+                    Some("push"),
+                    None,
+                    None,
+                );
+                ctx.update_rooms_from_value(&initial_rooms);
+                ctx.refresh_agents(false).await;
+                // Catch up any messages that arrived while offline or reconnecting.
+                sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
+
+                let mut reconcile_tick = tokio::time::interval(shared.reconcile_interval);
+                reconcile_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                reconcile_tick.tick().await;
+
+                while !*shutdown_rx.borrow() {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => {
+                            stream.close().await;
+                            return;
+                        }
+                        _ = reconcile_tick.tick() => {
+                            if ctx.refresh_rooms().await.is_ok() {
+                                ctx.refresh_agents(false).await;
+                                sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
+                            }
+                        }
+                        ev = stream.next_event(HEARTBEAT_INTERVAL) => {
+                            match ev {
+                                Ok(RelayPushEvent::Message { room, seq: _, actor: sender }) => {
+                                    if sender == actor {
+                                        continue;
+                                    }
+                                    if !ctx.room_roles.contains_key(&room) {
+                                        let _ = ctx.refresh_rooms().await;
+                                    }
+                                    if ctx.room_roles.contains_key(&room) {
+                                        sync_single_room(&shared, &mut ctx, &room, &mut shutdown_rx).await;
+                                    }
+                                }
+                                Ok(RelayPushEvent::RoomsChanged { .. }) | Ok(RelayPushEvent::Resync) => {
+                                    if ctx.refresh_rooms().await.is_ok() {
+                                        sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx).await;
+                                    }
+                                }
+                                Err(EventStreamError::Unauthorized(reason)) => {
+                                    shared.logger.log(
+                                        "error",
+                                        "events_unauthorized",
+                                        None,
+                                        Some(&actor),
+                                        None,
+                                        None,
+                                        Some("unauthorized"),
+                                        None,
+                                        Some(&reason),
+                                    );
+                                    pause_actor_bots(
+                                        &shared,
+                                        &ctx.bots,
+                                        &format!("relay revoked or rekeyed actor `{actor}`"),
+                                    );
+                                    shared.set_actor_stream_mode(&actor, "unauthorized");
+                                    wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
+                                    break;
+                                }
+                                Err(EventStreamError::Unsupported(reason)) => {
+                                    shared.logger.log(
+                                        "warn",
+                                        "events_unsupported_fallback",
+                                        None,
+                                        Some(&actor),
+                                        None,
+                                        None,
+                                        Some("poll_fallback"),
+                                        None,
+                                        Some(&reason),
+                                    );
+                                    polling_only = true;
+                                    break;
+                                }
+                                Err(err) => {
+                                    shared.logger.log(
+                                        "warn",
+                                        "events_disconnected",
+                                        None,
+                                        Some(&actor),
+                                        None,
+                                        None,
+                                        Some("reconnecting"),
+                                        None,
+                                        Some(&err.to_string()),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Err(EventStreamError::Unsupported(reason)) => {
+                shared.logger.log(
+                    "warn",
+                    "events_unsupported_fallback",
+                    None,
+                    Some(&actor),
+                    None,
+                    None,
+                    Some("poll_fallback"),
+                    None,
+                    Some(&reason),
+                );
+                polling_only = true;
+            }
+            Err(EventStreamError::Unauthorized(reason)) => {
+                shared.logger.log(
+                    "error",
+                    "events_unauthorized",
+                    None,
+                    Some(&actor),
+                    None,
+                    None,
+                    Some("unauthorized"),
+                    None,
+                    Some(&reason),
+                );
+                pause_actor_bots(
+                    &shared,
+                    &ctx.bots,
+                    &format!("relay rejected actor `{actor}`"),
+                );
+                shared.set_actor_stream_mode(&actor, "unauthorized");
+                wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
+            }
+            Err(err) => {
+                shared.logger.log(
+                    "warn",
+                    "events_connect_retry",
+                    None,
+                    Some(&actor),
+                    None,
+                    None,
+                    Some("reconnecting"),
+                    None,
+                    Some(&err.to_string()),
+                );
+                shared.set_actor_stream_mode(&actor, "reconnecting");
+                let jitter = (u64::from(std::process::id()) ^ (now() as u64)) % 150;
+                wait_or_shutdown(&mut shutdown_rx, Duration::from_millis(backoff_ms + jitter))
+                    .await;
+                backoff_ms = (backoff_ms * 2).min(MAX_RECONNECT_BACKOFF_MS);
+            }
+        }
+    }
+}
+
+async fn wait_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, dur: Duration) {
+    if *shutdown_rx.borrow() {
+        return;
+    }
+    tokio::select! {
+        _ = shutdown_rx.changed() => {}
+        _ = tokio::time::sleep(dur) => {}
+    }
+}
+
+fn pause_actor_bots(shared: &SharedRuntime, bots: &[(String, BotSpec)], reason: &str) {
+    if let Ok(mut st) = shared.state.lock() {
+        for (name, _) in bots {
+            let entry = st.bots.entry(name.clone()).or_default();
+            entry.paused = true;
+            entry.pause_reason = Some(sanitize_detail(reason));
+            entry.last_error = Some(sanitize_detail(reason));
+        }
+    }
+    shared.persist_state_and_status();
+}
+
+async fn sync_all_rooms(
+    shared: &SharedRuntime,
+    ctx: &mut ActorContext,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let mut rooms: Vec<String> = ctx.room_roles.keys().cloned().collect();
+    rooms.sort();
+    for room in rooms {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        sync_single_room(shared, ctx, &room, shutdown_rx).await;
+    }
+}
+
+async fn fast_forward_room_tail(client: &Client, room: &str) -> Result<i64> {
+    let mut tail = 0i64;
+    loop {
+        let page = client
+            .call(Action::History {
+                room: room.to_owned(),
+                after: tail,
+                thread: None,
+            })
+            .await?;
+        let rows = page.as_array().context("invalid history response")?;
+        if rows.is_empty() {
+            return Ok(tail);
+        }
+        for row in rows {
+            if let Some(seq) = row["seq"].as_i64()
+                && seq > tail
+            {
+                tail = seq;
+            }
+        }
+        if rows.len() < 32 {
+            return Ok(tail);
+        }
+    }
+}
+
+async fn sync_single_room(
+    shared: &SharedRuntime,
+    ctx: &mut ActorContext,
+    room: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    let Some(role) = ctx.room_roles.get(room).cloned() else {
+        return;
+    };
+    let bots_snapshot = ctx.bots.clone();
+    for (bot_name, spec) in bots_snapshot {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        if !bot_watches_room(&spec, room) {
+            continue;
+        }
+        if spec.effective_reply_mode() == ReplyMode::Reply && role != "writer" {
+            continue;
+        }
+        sync_bot_room(shared, ctx, &bot_name, &spec, room, shutdown_rx).await;
+    }
+}
+
+async fn sync_bot_room(
+    shared: &SharedRuntime,
+    ctx: &mut ActorContext,
+    bot_name: &str,
+    spec: &BotSpec,
+    room: &str,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    // Check if this bot already has a cursor for `room`; initialize according to `start_mode`.
+    let existing_cursor = shared.state.lock().ok().and_then(|s| {
+        s.bots
+            .get(bot_name)
+            .and_then(|b| b.cursors.get(room).copied())
+    });
+    let mut cursor = match existing_cursor {
+        Some(c) => c,
+        None => {
+            let init_cursor = match spec.start_mode {
+                StartMode::Latest => match fast_forward_room_tail(&ctx.client, room).await {
+                    Ok(tail) => tail,
+                    Err(_) => return,
+                },
+                StartMode::Beginning => 0,
+            };
+            if let Ok(mut st) = shared.state.lock() {
+                st.bots
+                    .entry(bot_name.to_owned())
+                    .or_default()
+                    .cursors
+                    .insert(room.to_owned(), init_cursor);
+            }
+            shared.persist_state_and_status();
+            init_cursor
+        }
+    };
+
+    loop {
+        if *shutdown_rx.borrow() {
+            return;
+        }
+        let page = match ctx
+            .client
+            .call(Action::History {
+                room: room.to_owned(),
+                after: cursor,
+                thread: None,
+            })
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                if err.is::<Rejected>() {
+                    shared.logger.log(
+                        "warn",
+                        "history_rejected",
+                        Some(bot_name),
+                        Some(&spec.actor),
+                        Some(room),
+                        None,
+                        Some("rejected"),
+                        None,
+                        Some(&format!("{err:#}")),
+                    );
+                }
+                return;
+            }
+        };
+        let Some(rows) = page.as_array() else {
+            return;
+        };
+        if rows.is_empty() {
+            return;
+        }
+        let full_page = rows.len() >= 32;
+
+        for msg in rows {
+            if *shutdown_rx.borrow() {
+                return;
+            }
+            let Some(seq) = msg["seq"].as_i64() else {
+                continue;
+            };
+            if seq <= cursor {
+                continue;
+            }
+            let ledger_key = format!("{room}:{seq}");
+            let already_done = shared.state.lock().ok().is_some_and(|s| {
+                s.bots
+                    .get(bot_name)
+                    .is_some_and(|b| b.has_processed(&ledger_key))
+            });
+            if already_done {
+                advance_cursor(shared, bot_name, room, seq);
+                cursor = seq;
+                continue;
+            }
+
+            let sender = msg["actor"].as_str().unwrap_or("");
+            let is_e2ee = msg["e2ee"] == true;
+            if is_e2ee && msg["decrypted"] != true {
+                // Pre-claim E2EE check: hold cursor before undecryptable message so sync-keys can recover it.
+                shared.logger.log(
+                    "warn",
+                    "e2ee_undecryptable",
+                    Some(bot_name),
+                    Some(&spec.actor),
+                    Some(room),
+                    Some(seq),
+                    Some("deferred"),
+                    None,
+                    Some("message is E2EE and room key is not yet synced"),
+                );
+                return;
+            }
+            let text = msg["untrusted"]["text"].as_str().unwrap_or("").to_owned();
+            if !text.trim().is_empty() {
+                ctx.record_context_message(
+                    room,
+                    ContextMessage {
+                        seq,
+                        actor: sender.to_owned(),
+                        text: text.clone(),
+                        parent: msg["parent"].as_i64(),
+                        time: msg["time"].as_i64(),
+                    },
+                );
+            }
+
+            // Never reply to self or empty text.
+            if sender == spec.actor || text.trim().is_empty() {
+                advance_cursor(shared, bot_name, room, seq);
+                cursor = seq;
+                continue;
+            }
+
+            // Apply trigger policy (default Human uses fail-closed Action::Agents cache).
+            let triggered = match spec.trigger {
+                TriggerMode::Human => ctx.is_sender_human(sender).await,
+                TriggerMode::Mention => matches_mention(&text, bot_name, &spec.actor),
+                TriggerMode::All => true,
+            };
+            if !triggered {
+                advance_cursor(shared, bot_name, room, seq);
+                cursor = seq;
+                continue;
+            }
+
+            // Pause-before-claim guard: if this bot is paused due to consecutive adapter failures,
+            // leave cursor strictly BEFORE `seq` so no permit is burned and zero messages are lost.
+            let is_paused = shared
+                .state
+                .lock()
+                .ok()
+                .is_some_and(|s| s.bots.get(bot_name).is_some_and(|b| b.paused));
+            if is_paused {
+                shared.logger.log(
+                    "warn",
+                    "bot_paused_holding_cursor",
+                    Some(bot_name),
+                    Some(&spec.actor),
+                    Some(room),
+                    Some(seq),
+                    Some("paused"),
+                    None,
+                    Some("cursor held before unclaimed message while bot is paused"),
+                );
+                return;
+            }
+
+            let event = BotEvent {
+                bot_name: bot_name.to_owned(),
+                bot_actor: spec.actor.clone(),
+                room: room.to_owned(),
+                seq,
+                thread: msg["thread"].as_i64().unwrap_or(seq),
+                parent: msg["parent"].as_i64(),
+                sender: sender.to_owned(),
+                text,
+                time: msg["time"].as_i64(),
+                e2ee: is_e2ee,
+                system_prompt: spec.system_prompt.clone(),
+                history: ctx.recent_context(room, seq, spec.context_messages),
+            };
+
+            let handled = process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
+            match handled {
+                EventAction::Advance => {
+                    advance_cursor(shared, bot_name, room, seq);
+                    cursor = seq;
+                }
+                EventAction::Hold => {
+                    // Cursor intentionally frozen before `seq` (paused or transport interruption).
+                    return;
+                }
+            }
+        }
+
+        if !full_page {
+            return;
+        }
+    }
+}
+
+enum EventAction {
+    Advance,
+    Hold,
+}
+
+fn advance_cursor(shared: &SharedRuntime, bot_name: &str, room: &str, seq: i64) {
+    if let Ok(mut st) = shared.state.lock() {
+        let entry = st.bots.entry(bot_name.to_owned()).or_default();
+        let current = entry.cursors.entry(room.to_owned()).or_insert(0);
+        if seq > *current {
+            *current = seq;
+        }
+    }
+    shared.persist_state_and_status();
+}
+
+fn record_adapter_failure(
+    shared: &SharedRuntime,
+    bot_name: &str,
+    spec: &BotSpec,
+    err_msg: &str,
+) -> bool {
+    let mut now_paused = false;
+    if let Ok(mut st) = shared.state.lock() {
+        let entry = st.bots.entry(bot_name.to_owned()).or_default();
+        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+        entry.last_error = Some(sanitize_detail(err_msg));
+        entry.last_activity_at = Some(now());
+        if entry.consecutive_failures >= spec.max_consecutive_failures {
+            entry.paused = true;
+            entry.pause_reason = Some(format!(
+                "paused after {} consecutive adapter failures",
+                entry.consecutive_failures
+            ));
+            now_paused = true;
+        }
+    }
+    shared.persist_state_and_status();
+    now_paused
+}
+
+async fn process_bot_event(
+    shared: &SharedRuntime,
+    ctx: &ActorContext,
+    bot_name: &str,
+    spec: &BotSpec,
+    event: &BotEvent,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> EventAction {
+    let started = Instant::now();
+    let ledger_key = format!("{}:{}", event.room, event.seq);
+
+    // Pre-claim validation (bounds, config, required secrets): NEVER burn a permit if invalid!
+    if let Err(err) = validate_invocation(spec, event, &shared.secret_env) {
+        let msg = format!("{err:#}");
+        let paused = record_adapter_failure(shared, bot_name, spec, &msg);
+        shared.logger.log(
+            "error",
+            "pre_claim_validation_failed",
+            Some(bot_name),
+            Some(&spec.actor),
+            Some(&event.room),
+            Some(event.seq),
+            Some(if paused { "paused" } else { "failed" }),
+            Some(started.elapsed().as_millis() as u64),
+            Some(&msg),
+        );
+        return EventAction::Hold;
+    }
+
+    // Notify mode: no relay Claim permit needed. Retry up to max_retries; on failure hold cursor
+    // strictly before `event.seq` so ZERO messages are lost.
+    if spec.effective_reply_mode() == ReplyMode::Notify {
+        let mut last_err = String::new();
+        for attempt in 0..=spec.max_retries {
+            if *shutdown_rx.borrow() {
+                return EventAction::Hold;
+            }
+            match invoke_bot(spec, event, &shared.http, &shared.secret_env, None).await {
+                Ok(_) => {
+                    if let Ok(mut st) = shared.state.lock() {
+                        let entry = st.bots.entry(bot_name.to_owned()).or_default();
+                        entry.consecutive_failures = 0;
+                        entry.last_error = None;
+                        entry.last_activity_at = Some(now());
+                        entry.messages_handled = entry.messages_handled.saturating_add(1);
+                        entry.record_processed(ledger_key);
+                    }
+                    shared.persist_state_and_status();
+                    shared.logger.log(
+                        "info",
+                        "message_notified",
+                        Some(bot_name),
+                        Some(&spec.actor),
+                        Some(&event.room),
+                        Some(event.seq),
+                        Some("notified"),
+                        Some(started.elapsed().as_millis() as u64),
+                        None,
+                    );
+                    if spec.cooldown_secs > 0 {
+                        wait_or_shutdown(shutdown_rx, Duration::from_secs(spec.cooldown_secs))
+                            .await;
+                    }
+                    return EventAction::Advance;
+                }
+                Err(err) => {
+                    last_err = format!("{err:#}");
+                    if attempt < spec.max_retries {
+                        let delay = spec
+                            .retry_backoff_secs
+                            .saturating_mul(1u64 << attempt.min(5))
+                            .min(30);
+                        wait_or_shutdown(shutdown_rx, Duration::from_secs(delay)).await;
+                    }
+                }
+            }
+        }
+        let paused = record_adapter_failure(shared, bot_name, spec, &last_err);
+        shared.logger.log(
+            "error",
+            "notify_delivery_failed",
+            Some(bot_name),
+            Some(&spec.actor),
+            Some(&event.room),
+            Some(event.seq),
+            Some(if paused { "paused" } else { "failed" }),
+            Some(started.elapsed().as_millis() as u64),
+            Some(&last_err),
+        );
+        return EventAction::Hold;
+    }
+
+    // Reply mode: acquire ONE relay Claim permit, retrying the relay's 2-second per-thread
+    // cooldown cleanly before classifying terminal policy denials (`Rejected`).
+    let mut permit_opt = None;
+    for claim_try in 0..3u8 {
+        if *shutdown_rx.borrow() {
+            return EventAction::Hold;
+        }
+        match ctx
+            .client
+            .call(Action::Claim {
+                room: event.room.clone(),
+                parent: event.seq,
+                kind: "reply".to_owned(),
+            })
+            .await
+        {
+            Ok(lease) => match lease["permit"].as_str() {
+                Some(p) => {
+                    permit_opt = Some(p.to_owned());
+                    break;
+                }
+                None => return EventAction::Hold,
+            },
+            Err(err) if err.is::<Rejected>() => {
+                let err_str = format!("{err:#}");
+                if err_str.to_ascii_lowercase().contains("cooldown") {
+                    if claim_try < 2 {
+                        wait_or_shutdown(shutdown_rx, Duration::from_secs(2)).await;
+                        continue;
+                    }
+                    shared.logger.log(
+                        "info",
+                        "claim_cooldown_deferred",
+                        Some(bot_name),
+                        Some(&spec.actor),
+                        Some(&event.room),
+                        Some(event.seq),
+                        Some("cooldown_hold"),
+                        Some(started.elapsed().as_millis() as u64),
+                        Some(&err_str),
+                    );
+                    return EventAction::Hold;
+                }
+                // Terminal relay policy denial (already claimed, stopped thread, budget/depth/policy,
+                // expired message, reader role): NOT an adapter failure and must never pause the bot.
+                if let Ok(mut st) = shared.state.lock() {
+                    let entry = st.bots.entry(bot_name.to_owned()).or_default();
+                    entry.record_processed(ledger_key);
+                }
+                shared.persist_state_and_status();
+                shared.logger.log(
+                    "info",
+                    "claim_rejected_by_relay",
+                    Some(bot_name),
+                    Some(&spec.actor),
+                    Some(&event.room),
+                    Some(event.seq),
+                    Some("rejected"),
+                    Some(started.elapsed().as_millis() as u64),
+                    Some(&err_str),
+                );
+                return EventAction::Advance;
+            }
+            Err(err) => {
+                // Transient transport error before Claim succeeded -> hold cursor and retry on reconnect.
+                shared.logger.log(
+                    "warn",
+                    "claim_transport_error",
+                    Some(bot_name),
+                    Some(&spec.actor),
+                    Some(&event.room),
+                    Some(event.seq),
+                    Some("retry_later"),
+                    Some(started.elapsed().as_millis() as u64),
+                    Some(&format!("{err:#}")),
+                );
+                return EventAction::Hold;
+            }
+        }
+    }
+    let Some(permit) = permit_opt else {
+        return EventAction::Hold;
+    };
+
+    let claim_started = Instant::now();
+    let mut last_err = String::new();
+    let mut outcome_opt = None;
+
+    for attempt in 0..=spec.max_retries {
+        if *shutdown_rx.borrow() {
+            last_err = "daemon shutting down".to_owned();
+            break;
+        }
+        let Some(remaining) = SINGLE_CLAIM_BUDGET.checked_sub(claim_started.elapsed()) else {
+            last_err = "single claim lease budget exhausted".to_owned();
+            break;
+        };
+        if remaining < Duration::from_secs(1) {
+            last_err = "single claim lease budget exhausted".to_owned();
+            break;
+        }
+        let call_limit = remaining.min(Duration::from_secs(spec.timeout_secs));
+        match invoke_bot(
+            spec,
+            event,
+            &shared.http,
+            &shared.secret_env,
+            Some(call_limit),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                outcome_opt = Some(outcome);
+                break;
+            }
+            Err(err) => {
+                last_err = format!("{err:#}");
+                if attempt < spec.max_retries {
+                    let backoff = Duration::from_secs(
+                        spec.retry_backoff_secs
+                            .saturating_mul(1u64 << attempt.min(5))
+                            .min(30),
+                    );
+                    let remaining_after = SINGLE_CLAIM_BUDGET
+                        .saturating_sub(claim_started.elapsed())
+                        .saturating_sub(Duration::from_secs(2));
+                    if remaining_after < Duration::from_secs(1) {
+                        break;
+                    }
+                    wait_or_shutdown(shutdown_rx, backoff.min(remaining_after)).await;
+                }
+            }
+        }
+    }
+
+    match outcome_opt {
+        Some(BotOutcome::Reply(reply_text)) => {
+            let client_id =
+                deterministic_reply_client_id(bot_name, &spec.actor, &event.room, event.seq);
+            let send_res = ctx
+                .client
+                .call(Action::Send {
+                    room: event.room.clone(),
+                    text: reply_text,
+                    parent: Some(event.seq),
+                    id: Some(client_id),
+                    permit: Some(permit.clone()),
+                    link: None,
+                    attachment: None,
+                    ciphertext: None,
+                    epoch: None,
+                })
+                .await;
+            match send_res {
+                Ok(sent) => {
+                    let _ = ctx
+                        .client
+                        .call(Action::Read {
+                            room: event.room.clone(),
+                            seq: event.seq,
+                        })
+                        .await;
+                    if let Ok(mut st) = shared.state.lock() {
+                        let entry = st.bots.entry(bot_name.to_owned()).or_default();
+                        entry.consecutive_failures = 0;
+                        entry.last_error = None;
+                        entry.last_activity_at = Some(now());
+                        entry.messages_handled = entry.messages_handled.saturating_add(1);
+                        entry.replies_sent = entry.replies_sent.saturating_add(1);
+                        entry.record_processed(ledger_key);
+                    }
+                    shared.persist_state_and_status();
+                    shared.logger.log(
+                        "info",
+                        "reply_sent",
+                        Some(bot_name),
+                        Some(&spec.actor),
+                        Some(&event.room),
+                        sent["seq"].as_i64().or(Some(event.seq)),
+                        Some("replied"),
+                        Some(started.elapsed().as_millis() as u64),
+                        None,
+                    );
+                    if spec.cooldown_secs > 0 {
+                        wait_or_shutdown(shutdown_rx, Duration::from_secs(spec.cooldown_secs))
+                            .await;
+                    }
+                    EventAction::Advance
+                }
+                Err(err) => {
+                    let _ = ctx
+                        .client
+                        .call(Action::Finish {
+                            permit,
+                            failed: true,
+                        })
+                        .await;
+                    let detail = format!("{err:#}");
+                    if let Ok(mut st) = shared.state.lock() {
+                        let entry = st.bots.entry(bot_name.to_owned()).or_default();
+                        entry.record_exhausted(ledger_key);
+                        entry.last_error = Some(sanitize_detail(&detail));
+                    }
+                    shared.persist_state_and_status();
+                    shared.logger.log(
+                        "error",
+                        "reply_send_failed",
+                        Some(bot_name),
+                        Some(&spec.actor),
+                        Some(&event.room),
+                        Some(event.seq),
+                        Some("send_failed"),
+                        Some(started.elapsed().as_millis() as u64),
+                        Some(&detail),
+                    );
+                    EventAction::Advance
+                }
+            }
+        }
+        Some(BotOutcome::Ignore) | Some(BotOutcome::Notified) => {
+            let _ = ctx
+                .client
+                .call(Action::Finish {
+                    permit,
+                    failed: false,
+                })
+                .await;
+            if let Ok(mut st) = shared.state.lock() {
+                let entry = st.bots.entry(bot_name.to_owned()).or_default();
+                entry.consecutive_failures = 0;
+                entry.last_error = None;
+                entry.last_activity_at = Some(now());
+                entry.messages_handled = entry.messages_handled.saturating_add(1);
+                entry.record_processed(ledger_key);
+            }
+            shared.persist_state_and_status();
+            shared.logger.log(
+                "info",
+                "message_completed_no_reply",
+                Some(bot_name),
+                Some(&spec.actor),
+                Some(&event.room),
+                Some(event.seq),
+                Some("ignored_or_notified"),
+                Some(started.elapsed().as_millis() as u64),
+                None,
+            );
+            EventAction::Advance
+        }
+        None => {
+            // Exhausted retries inside this single Claim lease: release with Finish(failed=true),
+            // record in `exhausted` so UNIQUE(actor,parent,kind) never deadlocks, and pause before
+            // the NEXT message once consecutive_failures reaches max_consecutive_failures.
+            let _ = ctx
+                .client
+                .call(Action::Finish {
+                    permit,
+                    failed: true,
+                })
+                .await;
+            if let Ok(mut st) = shared.state.lock() {
+                st.bots
+                    .entry(bot_name.to_owned())
+                    .or_default()
+                    .record_exhausted(ledger_key);
+            }
+            let paused = record_adapter_failure(shared, bot_name, spec, &last_err);
+            shared.logger.log(
+                "error",
+                "adapter_failed_exhausted",
+                Some(bot_name),
+                Some(&spec.actor),
+                Some(&event.room),
+                Some(event.seq),
+                Some(if paused { "paused" } else { "exhausted" }),
+                Some(started.elapsed().as_millis() as u64),
+                Some(&last_err),
+            );
+            EventAction::Advance
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use horon_network_adapters::bot::BotDriver;
+    use horon_network_core::valid_id;
+    use horon_network_sdk::{Endpoint, Identity, Store, serve};
+    use std::net::{SocketAddr, TcpListener as StdTcpListener};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+    };
+
+    struct MiniRelay {
+        _dir: tempfile::TempDir,
+        home: Home,
+        addr: SocketAddr,
+        task: tokio::task::JoinHandle<Result<()>>,
+    }
+
+    impl MiniRelay {
+        async fn start() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let home_dir = dir.path().join("home");
+            let home = Home(home_dir.clone());
+            home.prepare().unwrap();
+            let relay_id = Identity::generate();
+            let admin_id = Identity::generate();
+            let bot_id = Identity::generate();
+            let listener = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            drop(listener);
+
+            let ep = Endpoint {
+                url: format!("http://{addr}"),
+                relay: relay_id.public(),
+            };
+            home::save(
+                &home.path("endpoint.json"),
+                &serde_json::to_vec(&ep).unwrap(),
+                true,
+            )
+            .unwrap();
+            home::save(
+                &home.identity_path("admin").unwrap(),
+                &serde_json::to_vec(&admin_id).unwrap(),
+                true,
+            )
+            .unwrap();
+            home::save(
+                &home.identity_path("bot").unwrap(),
+                &serde_json::to_vec(&bot_id).unwrap(),
+                true,
+            )
+            .unwrap();
+
+            let store = Store::init(
+                &home.path("network.db"),
+                [5u8; 32],
+                &admin_id.public().fingerprint(),
+            )
+            .unwrap();
+            let task = tokio::spawn(async move { serve(store, relay_id, addr, None).await });
+            let probe = net::local_http_client_builder().build().unwrap();
+            for _ in 0..80 {
+                if probe
+                    .get(format!("http://{addr}/health"))
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            let admin = home.local_client("admin").unwrap();
+            admin
+                .call(Action::Register {
+                    id: "bot".into(),
+                    fingerprint: bot_id.public().fingerprint(),
+                    human: false,
+                    capability: "chat".into(),
+                })
+                .await
+                .unwrap();
+            admin
+                .call(Action::Create {
+                    room: "live".into(),
+                    e2ee: false,
+                })
+                .await
+                .unwrap();
+            admin
+                .call(Action::Invite {
+                    room: "live".into(),
+                    peer: "bot".into(),
+                })
+                .await
+                .unwrap();
+            home.local_client("bot")
+                .unwrap()
+                .call(Action::Join {
+                    room: "live".into(),
+                })
+                .await
+                .unwrap();
+
+            Self {
+                _dir: dir,
+                home,
+                addr,
+                task,
+            }
+        }
+
+        async fn shutdown(self) {
+            let _ = self
+                .home
+                .local_client("admin")
+                .unwrap()
+                .call(Action::Shutdown)
+                .await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), self.task).await;
+        }
+    }
+
+    async fn spawn_webhook_responder(
+        status: u16,
+        body: String,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut s, _)) = listener.accept().await {
+                let body_clone = body.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = s.read(&mut buf).await;
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_clone}",
+                        body_clone.len()
+                    );
+                    let _ = s.write_all(resp.as_bytes()).await;
+                    let _ = s.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[test]
+    fn deterministic_client_id_is_valid_for_dm_rooms_and_mentions_require_boundaries() {
+        let id = deterministic_reply_client_id("pickle", "bot", "dm:admin:bot", 42);
+        valid_id(&id).unwrap();
+        assert_eq!(id.len(), 52);
+        assert_eq!(
+            id,
+            deterministic_reply_client_id("pickle", "bot", "dm:admin:bot", 42)
+        );
+        assert_ne!(
+            id,
+            deterministic_reply_client_id("pickle", "bot", "dm:admin:bot", 43)
+        );
+
+        assert!(matches_mention(
+            "hey @pickle can you check?",
+            "pickle",
+            "bot"
+        ));
+        assert!(matches_mention("@BOT: status", "pickle", "bot"));
+        assert!(!matches_mention(
+            "email user@pickle.dev please",
+            "pickle",
+            "bot"
+        ));
+        assert!(!matches_mention("mentioning @picklebot", "pickle", "bot"));
+    }
+
+    #[tokio::test]
+    async fn daemon_rejects_human_keys_and_duplicate_locks_and_idles_with_zero_bots() {
+        let relay = MiniRelay::start().await;
+
+        // 0 enabled bots: runs cleanly in idle mode and exits cleanly on shutdown signal.
+        let empty_cfg = BotConfigFile::default();
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&empty_cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+        let (tx, rx) = watch::channel(false);
+        let home_bg = relay.home.clone();
+        let idle_task = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Duplicate daemon lock is refused while running.
+        let (_, rx2) = watch::channel(false);
+        let dup_err = run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: None,
+                once: true,
+            },
+            rx2,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(dup_err.contains("already running"), "{dup_err}");
+
+        tx.send_replace(true);
+        let idle_res = idle_task.await.unwrap().unwrap();
+        assert_eq!(idle_res["mode"], "idle");
+
+        // Human key (`admin`) is refused at startup before entering loop.
+        let mut human_cfg = BotConfigFile::default();
+        human_cfg.bots.insert(
+            "bad-human".into(),
+            BotSpec {
+                enabled: true,
+                actor: "admin".into(),
+                rooms: vec!["live".into()],
+                exclude_rooms: Vec::new(),
+                driver: BotDriver::Webhook {
+                    url: "http://127.0.0.1:9/hook".into(),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 2,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&human_cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+        let (_, rx3) = watch::channel(false);
+        let human_err = run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: None,
+                once: true,
+            },
+            rx3,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(human_err.contains("human account"), "{human_err}");
+
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn daemon_push_replies_isolates_rejected_policy_and_pauses_before_claim_on_failures() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        let (ok_url, ok_srv) =
+            spawn_webhook_responder(200, json!({"reply": "instant bot answer"}).to_string()).await;
+
+        let mut cfg = BotConfigFile::default();
+        cfg.bots.insert(
+            "wb".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["live".into()],
+                exclude_rooms: Vec::new(),
+                driver: BotDriver::Webhook {
+                    url: ok_url,
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 1,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let home_bg = relay.home.clone();
+        let daemon = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
+        });
+
+        // Wait briefly for push stream connection, then send a human message so push wakes the bot.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let sent = admin
+            .call(Action::Send {
+                room: "live".into(),
+                text: "please reply now".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap();
+        let root_seq = sent["seq"].as_i64().unwrap();
+
+        let mut got_reply = false;
+        for _ in 0..50 {
+            let hist = admin
+                .call(Action::History {
+                    room: "live".into(),
+                    after: root_seq,
+                    thread: None,
+                })
+                .await
+                .unwrap();
+            if hist
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["actor"] == "bot" && m["untrusted"]["text"] == "instant bot answer")
+            {
+                got_reply = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(got_reply, "bot should reply via /v1/events push");
+
+        // Stop the thread and send a follow-up -> relay returns terminal Rejected ("thread stopped"),
+        // which must NOT increment adapter failures or pause the bot.
+        admin
+            .call(Action::Stop {
+                room: "live".into(),
+                root: root_seq,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Send {
+                room: "live".into(),
+                text: "stopped thread follow-up".into(),
+                parent: Some(root_seq),
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let state_after_reject = load_state(&relay.home).unwrap();
+        let wb_rt = state_after_reject.bots.get("wb").unwrap();
+        assert!(!wb_rt.paused, "relay Rejected must not pause bot");
+        assert_eq!(wb_rt.consecutive_failures, 0);
+
+        // Verify metadata-only log contains zero message plaintext.
+        let log_raw = fs::read_to_string(relay.home.path("logs").join("bot-daemon.jsonl")).unwrap();
+        assert!(!log_raw.contains("please reply now"));
+        assert!(!log_raw.contains("instant bot answer"));
+
+        tx.send_replace(true);
+        daemon.await.unwrap().unwrap();
+        ok_srv.abort();
+
+        // Now point the bot at a failing HTTP 500 endpoint with max_consecutive_failures = 1:
+        // msg A fails -> paused = true; msg B arrives -> held BEFORE Claim so cursor stays before B!
+        let (fail_url, fail_srv) = spawn_webhook_responder(500, "down".into()).await;
+        cfg.bots.get_mut("wb").unwrap().driver = BotDriver::Webhook {
+            url: fail_url,
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        };
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        let msg_a = admin
+            .call(Action::Send {
+                room: "live".into(),
+                text: "will fail".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        let msg_b = admin
+            .call(Action::Send {
+                room: "live".into(),
+                text: "must stay held before claim".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+
+        let (_, rx_once) = watch::channel(false);
+        run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: None,
+                once: true,
+            },
+            rx_once,
+        )
+        .await
+        .unwrap();
+        fail_srv.abort();
+
+        let paused_state = load_state(&relay.home).unwrap();
+        let wb_paused = paused_state.bots.get("wb").unwrap();
+        assert!(wb_paused.paused, "bot should pause after failure threshold");
+        assert!(
+            wb_paused.cursors.get("live").copied().unwrap_or(0) < msg_b,
+            "cursor must freeze strictly before msg_b ({msg_b}), got {:?}",
+            wb_paused.cursors.get("live")
+        );
+        assert!(
+            wb_paused.exhausted.contains(&format!("live:{msg_a}")),
+            "msg_a should be recorded in exhausted ledger"
+        );
+
+        // Recovery: fix webhook URL and run once again -> pause clears and msg_b is delivered!
+        let (rec_url, rec_srv) =
+            spawn_webhook_responder(200, json!({"reply": "recovered reply"}).to_string()).await;
+        cfg.bots.get_mut("wb").unwrap().driver = BotDriver::Webhook {
+            url: rec_url,
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        };
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+        let (_, rx_rec) = watch::channel(false);
+        run_daemon_with_shutdown(
+            &relay.home,
+            RunOptions {
+                config_path: None,
+                once: true,
+            },
+            rx_rec,
+        )
+        .await
+        .unwrap();
+        rec_srv.abort();
+
+        let hist = admin
+            .call(Action::History {
+                room: "live".into(),
+                after: msg_b,
+                thread: None,
+            })
+            .await
+            .unwrap();
+        assert!(
+            hist.as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["actor"] == "bot" && m["untrusted"]["text"] == "recovered reply"),
+            "held message msg_b must be delivered cleanly upon recovery without permit deadlock"
+        );
+
+        relay.shutdown().await;
+    }
+}
