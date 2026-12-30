@@ -880,28 +880,58 @@ pub(crate) fn managed(home: &Path, relative: &str) -> Result<PathBuf> {
 }
 
 fn open_private_lock(path: &Path) -> Result<File> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) => ensure!(
-            !meta.file_type().is_symlink() && meta.is_file(),
-            "lock path must be a regular non-symlink file: {}",
-            path.display()
-        ),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+    let prior_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "lock path must be a regular non-symlink file: {}",
+                path.display()
+            );
+            Some(meta)
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
         Err(error) => {
             return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
         }
-    }
+    };
     let mut options = File::options();
     // Windows LockFileEx rejects an append-only handle.
     options.create(true).read(true).write(true).truncate(false);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        options.mode(0o600).custom_flags(flags);
     }
-    options
+    let file = options
         .open(path)
-        .with_context(|| format!("cannot open {}", path.display()))
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file.metadata()?;
+        ensure!(fmeta.is_file(), "lock path must be a regular file");
+        if let Some(meta) = prior_meta {
+            ensure!(
+                fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                "lock file changed concurrently or resolved through symlink: {}",
+                path.display()
+            );
+        } else {
+            let cur = fs::symlink_metadata(path)?;
+            ensure!(
+                !cur.file_type().is_symlink()
+                    && cur.is_file()
+                    && fmeta.ino() == cur.ino()
+                    && fmeta.dev() == cur.dev(),
+                "lock file changed concurrently or resolved through symlink: {}",
+                path.display()
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = prior_meta;
+    Ok(file)
 }
 
 fn lock(home: &Path) -> Result<File> {
@@ -1075,7 +1105,10 @@ fn commit(staged: NamedTempFile, destination: &Path) -> Result<()> {
 }
 
 fn set_aside(path: &Path) -> Result<PathBuf> {
-    let aside = path.with_extension(format!("{}.old", process::id()));
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static ASIDE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = ASIDE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let aside = path.with_extension(format!("{}-{seq}.old", process::id()));
     fs::rename(path, &aside).with_context(|| format!("cannot move {}", path.display()))?;
     Ok(aside)
 }

@@ -251,8 +251,9 @@ fn read_bounded_ca_file(path: &Path, label: &str, max_bytes: usize) -> Result<Ve
 
 fn load_explicit_ca_file(roots: &mut RootCertStore, path: &Path, label: &str) -> Result<()> {
     let bytes = read_bounded_ca_file(path, label, MAX_CA_FILE_BYTES)?;
+    let pem = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let mut parsed = Vec::new();
-    for item in CertificateDer::pem_slice_iter(&bytes) {
+    for item in CertificateDer::pem_slice_iter(pem) {
         let cert = item
             .with_context(|| format!("invalid PEM certificate in {label} ({})", path.display()))?;
         parsed.push(cert);
@@ -329,8 +330,9 @@ fn load_explicit_ca_dirs(roots: &mut RootCertStore, raw_dirs: &OsStr) -> Result<
             files_read += 1;
             total_bytes += bytes.len();
 
+            let pem = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
             let mut parsed = Vec::new();
-            for item in CertificateDer::pem_slice_iter(&bytes) {
+            for item in CertificateDer::pem_slice_iter(pem) {
                 match item {
                     Ok(cert) => parsed.push(cert),
                     Err(_) => break,
@@ -526,26 +528,32 @@ fn matches_no_proxy_entry(target: &reqwest::Url, entry: &str) -> bool {
         return dst_ip == Some(entry_ip);
     }
 
-    // Domain suffix match (`example.com` and `.example.com` match both apex and subdomains).
+    // Domain suffix match (`example.com` and `.example.com` match apex + subdomains;
+    // `*.example.com` matches subdomains only, matching macOS/Windows/Kubernetes conventions).
     if dst_ip.is_some() {
         return false;
     }
     let Some(dst_host) = target.host_str() else {
         return false;
     };
-    let pat = host_part
-        .strip_prefix('.')
-        .unwrap_or(host_part)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if pat.is_empty() || pat.starts_with('.') {
+    let (wildcard_sub, raw_pat) = if let Some(rest) = host_part.strip_prefix("*.") {
+        (true, rest)
+    } else {
+        (false, host_part.strip_prefix('.').unwrap_or(host_part))
+    };
+    let pat = raw_pat.trim_end_matches('.').to_ascii_lowercase();
+    if pat.is_empty() || pat.starts_with('.') || pat.contains('*') {
         return false;
     }
     let dom = dst_host.trim_end_matches('.').to_ascii_lowercase();
-    dom == pat
-        || (dom.len() > pat.len()
-            && dom.ends_with(&pat)
-            && dom.as_bytes()[dom.len() - pat.len() - 1] == b'.')
+    let is_subdomain = dom.len() > pat.len()
+        && dom.ends_with(&pat)
+        && dom.as_bytes()[dom.len() - pat.len() - 1] == b'.';
+    if wildcard_sub {
+        is_subdomain
+    } else {
+        dom == pat || is_subdomain
+    }
 }
 
 /// Returns `true` if `target` matches any curl-compatible rule in `no_proxy`.
@@ -973,7 +981,7 @@ pub(crate) async fn connect_websocket_with_parts(
 
     let (ws, _) = timeout(
         connect_timeout,
-        client_async_tls_with_config(ws_url, stream, Some(config), Some(connector)),
+        client_async_tls_with_config(parsed.as_str(), stream, Some(config), Some(connector)),
     )
     .await
     .context("timed out completing WebSocket handshake")??;

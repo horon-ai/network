@@ -419,7 +419,8 @@ impl Home {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+            options.mode(0o600).custom_flags(flags);
         }
         let file = options.open(&path)?;
         #[cfg(unix)]

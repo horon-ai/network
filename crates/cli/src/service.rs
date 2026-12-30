@@ -610,7 +610,8 @@ $Action = New-ScheduledTaskAction -Execute {exe} -Argument {args}\r\n\
 $Trigger = New-ScheduledTaskTrigger -AtLogOn -User $TargetUser\r\n\
 $Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\r\n\
 $Settings.ExecutionTimeLimit = 'PT0S'\r\n\
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null\r\n\
+$Principal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Limited\r\n\
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Principal $Principal -Force | Out-Null\r\n\
 Start-ScheduledTask -TaskName $TaskName\r\n\
 Write-Host \"Registered and started scheduled task: $TaskName for $TargetUser\"\r\n",
         task = powershell_single_quote(&task_name),
@@ -855,43 +856,80 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                 {
                     let domain = macos_gui_domain()?;
                     let service_ref = format!("{domain}/{}", launchd_label(&home.0));
-                    unloaded = launchctl_bootout_and_wait(&service_ref)?;
+                    match launchctl_bootout_and_wait(&service_ref) {
+                        Ok(was_loaded) => {
+                            unloaded = was_loaded;
+                        }
+                        Err(err) => {
+                            // Headless/SSH macOS sessions without an Aqua GUI domain return
+                            // `launchctl bootout` exit 5/125 even when nothing is loaded; allow
+                            // removing the plist only when `launchctl print` also fails AND
+                            // `bot-daemon.lock` is confirmed not held.
+                            if run_service_cmd("launchctl", &["print", &service_ref]).is_err()
+                                && !home.is_lock_held("bot-daemon.lock")
+                            {
+                                notes.push(format!(
+                                    "launchctl unload skipped in non-GUI/unloaded session ({err}); bot-daemon.lock is not held"
+                                ));
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
             }
             ServicePlatform::LinuxSystemdUser => {
                 #[cfg(target_os = "linux")]
                 {
                     let unit = systemd_unit_name(&home.0);
-                    let (code, stdout, stderr) = run_service_cmd_status(
+                    match run_service_cmd_status(
                         "systemctl",
                         &["--user", "disable", "--now", &unit],
-                    )?;
-                    if code == Some(0) {
-                        unloaded = true;
-                    } else {
-                        let detail = if stderr.is_empty() { stdout } else { stderr };
-                        let lower = detail.to_ascii_lowercase();
-                        let not_loaded = lower.contains("does not exist")
-                            || lower.contains("not found")
-                            || lower.contains("not loaded");
-                        if !not_loaded {
-                            // Try explicit stop before failing closed so we never delete the unit
-                            // file while systemd still has an active/activating instance or when
-                            // D-Bus is unavailable while bot-daemon.lock is held.
-                            let _ = run_service_cmd_status("systemctl", &["--user", "stop", &unit]);
-                            let (_, active_out, _) = run_service_cmd_status(
-                                "systemctl",
-                                &["--user", "is-active", &unit],
-                            )?;
-                            let confirmed_stopped =
-                                matches!(active_out.as_str(), "inactive" | "failed")
-                                    || (active_out.is_empty()
-                                        && !home.is_lock_held("bot-daemon.lock"));
+                    ) {
+                        Ok((Some(0), _, _)) => {
+                            unloaded = true;
+                        }
+                        Ok((_, stdout, stderr)) => {
+                            let detail = if stderr.is_empty() { stdout } else { stderr };
+                            let lower = detail.to_ascii_lowercase();
+                            let not_loaded = lower.contains("does not exist")
+                                || lower.contains("not found")
+                                || lower.contains("not loaded");
+                            if !not_loaded {
+                                // Try explicit stop before failing closed so we never delete the
+                                // unit file while systemd still has an active/activating instance
+                                // or when D-Bus is unavailable while bot-daemon.lock is held.
+                                let _ =
+                                    run_service_cmd_status("systemctl", &["--user", "stop", &unit]);
+                                let active_out = match run_service_cmd_status(
+                                    "systemctl",
+                                    &["--user", "is-active", &unit],
+                                ) {
+                                    Ok((_, out, _)) => out,
+                                    Err(_) => String::new(),
+                                };
+                                let confirmed_stopped =
+                                    matches!(active_out.as_str(), "inactive" | "failed")
+                                        || (active_out.is_empty()
+                                            && !home.is_lock_held("bot-daemon.lock"));
+                                ensure!(
+                                    confirmed_stopped,
+                                    "cannot confirm systemd unit `{unit}` is stopped (state=`{active_out}`, detail=`{detail}`); keeping manifest at {}",
+                                    target.display()
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            // Minimal containers/VMs without `systemctl` installed can still
+                            // uninstall cleanly when `bot-daemon.lock` is confirmed not held.
                             ensure!(
-                                confirmed_stopped,
-                                "cannot confirm systemd unit `{unit}` is stopped (state=`{active_out}`, detail=`{detail}`); keeping manifest at {}",
+                                !home.is_lock_held("bot-daemon.lock"),
+                                "cannot stop systemd unit `{unit}` ({err}) while bot-daemon.lock is held; keeping manifest at {}",
                                 target.display()
                             );
+                            notes.push(format!(
+                                "systemctl unavailable ({err}); bot-daemon.lock is not held, removing unit file"
+                            ));
                         }
                     }
                 }
@@ -1426,6 +1464,10 @@ mod tests {
         assert!(!unit.contains("network-online.target"));
         assert!(ps1.contains("#Requires -RunAsAdministrator"));
         assert!(ps1.contains("$TargetUser"));
+        assert!(ps1.contains(
+            "$Principal = New-ScheduledTaskPrincipal -UserId $TargetUser -LogonType Interactive -RunLevel Limited"
+        ));
+        assert!(ps1.contains("-Principal $Principal"));
         assert!(ps1.contains(r#"-Execute '"C:\Program Files\horon-network\horon-network.exe"'"#));
 
         let dotdot_home = Home(tmp.path().join("sub").join("..").join("with-bin"));

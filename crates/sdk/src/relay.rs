@@ -2,7 +2,7 @@ use super::{
     EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_PUSH_AAD, EVENTS_PUSH_KEY_LABEL, Identity,
     MAX_PACKET, RelayPushEvent, Request, Store, WS_CLOSE_UNAUTHORIZED, now,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
@@ -539,7 +539,7 @@ async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCo
                 .nonce
                 .bytes()
                 .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-            && (req.time - req_now).abs() <= 90;
+            && req_now.abs_diff(req.time) <= 90;
         let post_action = classify_post_action(&req);
         let result = {
             let mut store = state_bg
@@ -1726,14 +1726,49 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
                 .parent()
                 .filter(|p| !p.as_os_str().is_empty())
                 .unwrap_or_else(|| Path::new("."));
-            // Keep the staged name short to stay well within macOS sun_path (104 bytes), and set
-            // mode 0600 before moving into place so the socket is never exposed with umask permissions.
-            let staged = parent.join(format!(
-                ".s-{}-{}",
-                std::process::id(),
-                &super::random_id()[..8]
-            ));
-            let sock = tokio::net::UnixListener::bind(&staged)?;
+            // Keep the staged name compact (`.s<4hex>`, 6 bytes) so any valid Unix socket path
+            // within macOS sun_path (103 non-NUL bytes) or Linux sun_path (107 bytes) binds cleanly,
+            // and set mode 0600 before moving into place so umask never exposes the socket.
+            #[cfg(target_os = "linux")]
+            const MAX_SUN_PATH_BYTES: usize = 107;
+            #[cfg(not(target_os = "linux"))]
+            const MAX_SUN_PATH_BYTES: usize = 103;
+            let (sock, staged) = {
+                let mut bound = None;
+                let mut last_err = None;
+                for _ in 0..8 {
+                    let candidate = parent.join(format!(".s{}", &super::random_id()[..4]));
+                    if candidate.as_os_str().len() > MAX_SUN_PATH_BYTES {
+                        bail!(
+                            "Unix socket staging path {} exceeds platform sun_path limit ({MAX_SUN_PATH_BYTES} bytes); choose a shorter socket directory",
+                            candidate.display()
+                        );
+                    }
+                    match tokio::net::UnixListener::bind(&candidate) {
+                        Ok(listener) => {
+                            bound = Some((listener, candidate));
+                            break;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => {
+                            last_err = Some(err);
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
+                match bound {
+                    Some(pair) => pair,
+                    None => {
+                        return Err(last_err
+                            .unwrap_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::AddrInUse,
+                                    "cannot allocate unique Unix socket staging path",
+                                )
+                            })
+                            .into());
+                    }
+                }
+            };
             let bind_res: Result<u64> = (|| {
                 std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
                 let inode = std::fs::symlink_metadata(&staged)?.ino();

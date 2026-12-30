@@ -1365,3 +1365,48 @@ async fn security_websocket_connect_rejects_crlf_host() {
     .expect("CRLF in WebSocket URL must be rejected");
     assert!(format!("{err:#}").contains("control characters"));
 }
+
+#[test]
+fn round9_ca_pem_utf8_bom_and_no_proxy_wildcard_subdomains() {
+    let pki = EphemeralPki::generate();
+    let dir = tempfile::tempdir().unwrap();
+
+    // R9B-4: Windows PowerShell/Notepad PEM files often start with a UTF-8 BOM (`\xEF\xBB\xBF`).
+    // Both SSL_CERT_FILE and SSL_CERT_DIR must strip the BOM and load the first certificate.
+    let mut bom_pem = b"\xEF\xBB\xBF".to_vec();
+    bom_pem.extend_from_slice(pki.ca_pem.as_bytes());
+    let bom_file = dir.path().join("bom-ca.pem");
+    std::fs::write(&bom_file, &bom_pem).unwrap();
+    let _ = net::http_client_builder_with(
+        &CaEnv {
+            ssl_cert_file: Some(bom_file),
+            ..CaEnv::default()
+        },
+        &ProxyEnv::default(),
+    )
+    .expect("SSL_CERT_FILE with leading UTF-8 BOM must parse the first PEM certificate");
+
+    let bom_dir = dir.path().join("ca-dir");
+    std::fs::create_dir(&bom_dir).unwrap();
+    std::fs::write(bom_dir.join("01-bom.pem"), &bom_pem).unwrap();
+    let tls_cfg = net::build_tls_config(&CaEnv {
+        ssl_cert_dir: Some(bom_dir.into_os_string()),
+        ..CaEnv::default()
+    })
+    .expect("SSL_CERT_DIR with UTF-8 BOM PEM file must succeed");
+    let _ = tls_cfg;
+
+    // R9B-6: NO_PROXY `*.example.com` matches subdomains (and respects optional port) without
+    // matching apex or unrelated suffix-colliding domains.
+    let sub = reqwest::Url::parse("https://relay.corp.local/v1/rpc").unwrap();
+    let deep = reqwest::Url::parse("wss://a.b.corp.local:8443/v1/events").unwrap();
+    let apex = reqwest::Url::parse("https://corp.local/v1/rpc").unwrap();
+    let spoof = reqwest::Url::parse("https://evilcorp.local/v1/rpc").unwrap();
+
+    assert!(net::matches_no_proxy(&sub, "*.corp.local"));
+    assert!(net::matches_no_proxy(&deep, "*.corp.local"));
+    assert!(!net::matches_no_proxy(&apex, "*.corp.local"));
+    assert!(!net::matches_no_proxy(&spoof, "*.corp.local"));
+    assert!(net::matches_no_proxy(&deep, "*.corp.local:8443"));
+    assert!(!net::matches_no_proxy(&sub, "*.corp.local:8443"));
+}

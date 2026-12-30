@@ -56,6 +56,7 @@ fn sample_event(bot_name: &str, bot_actor: &str, text: &str) -> BotEvent {
             time: Some(1_699_999_900),
         }],
         permit: None,
+        retry_epoch: None,
     }
 }
 
@@ -1833,4 +1834,67 @@ async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_an
         .to_string();
         assert!(err.contains("chmod 700"), "unexpected error: {err}");
     }
+
+    // R9B-1: BotDriver::Builtin supports optional `env` allowlist (validating names & blocking
+    // `HORON_*`, surfacing in `required_env_vars`).
+    let builtin_spec = base_spec(
+        "omp-bot",
+        BotDriver::Builtin {
+            kind: "omp".into(),
+            env: vec!["ANTHROPIC_API_KEY".into()],
+        },
+    );
+    let mut bcfg = BotConfigFile::default();
+    bcfg.bots.insert("omp-bot".into(), builtin_spec.clone());
+    assert!(validate_bots_config(&bcfg).is_ok());
+    assert_eq!(
+        required_env_vars(&builtin_spec),
+        vec!["ANTHROPIC_API_KEY".to_owned()]
+    );
+    let mut bad_bcfg = BotConfigFile::default();
+    bad_bcfg.bots.insert(
+        "omp-bot".into(),
+        base_spec(
+            "omp-bot",
+            BotDriver::Builtin {
+                kind: "omp".into(),
+                env: vec!["HORON_ADMIN_KEY".into()],
+            },
+        ),
+    );
+    assert!(validate_bots_config(&bad_bcfg).is_err());
+
+    // R9A-5: Inbox event with `retry_epoch` appends a distinct `:req:<epoch>` delivery line so
+    // `RetryRequired` on a standalone Notify Inbox bot is never silently deduplicated away.
+    let retry_inbox_path = priv_inbox_dir.join("retry-req.jsonl");
+    let mut retry_inbox_spec = base_spec(
+        "muse",
+        BotDriver::Inbox {
+            path: retry_inbox_path.clone(),
+            wake_command: None,
+            wake_args: vec![],
+            wake_env: vec![],
+        },
+    );
+    retry_inbox_spec.reply_mode = Some(ReplyMode::Notify);
+    let base_ev = sample_event("muse", "muse", "please check");
+    invoke_bot(&retry_inbox_spec, &base_ev, &http, &ok_env, None)
+        .await
+        .unwrap();
+    let mut retry_ev = base_ev.clone();
+    retry_ev.retry_epoch = Some("0-2-1700000300-0".into());
+    invoke_bot(&retry_inbox_spec, &retry_ev, &http, &ok_env, None)
+        .await
+        .unwrap();
+    let lines: Vec<Value> = std::fs::read_to_string(&retry_inbox_path)
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect();
+    assert_eq!(lines.len(), 2);
+    assert_eq!(lines[0]["delivery_id"], "general:7:muse:muse");
+    assert_eq!(
+        lines[1]["delivery_id"],
+        "general:7:muse:muse:req:0-2-1700000300-0"
+    );
 }

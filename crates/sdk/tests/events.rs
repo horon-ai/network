@@ -2256,5 +2256,96 @@ async fn round8_rpc_cap_busy_bot_ws_session_init_cleanup_and_e2ee_future_epoch_d
     assert_eq!(retried["seq"], committed["seq"]);
     assert_eq!(retried["duplicate"], true);
 
+    // R9A-7: Unauthenticated sealed request with `time: i64::MIN` must NOT overflow/panic with
+    // HTTP 500; relay must return a normal sealed clock-skew error reply.
+    {
+        let bad_time_req = serde_json::to_vec(&Request {
+            actor: "other-bot".into(),
+            nonce: format!("{:064x}", 9200usize),
+            time: i64::MIN,
+            action: Action::Status { room: None },
+        })
+        .unwrap();
+        let (pkt, session) = request(&other_id, &relay.relay_pub, &bad_time_req).unwrap();
+        let resp = reqwest::Client::new()
+            .post(format!("http://{}/v1/rpc", relay.addr))
+            .body(serde_json::to_vec(&pkt).unwrap())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let mut body = resp.bytes().await.unwrap().to_vec();
+        session.open_in_place(&mut body).unwrap();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            parsed["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("clock")),
+            "expected clock error, got: {parsed}"
+        );
+    }
+
+    // R9B-7: Unix socket staging name `.s<4hex>` fits inside macOS 103-byte sun_path even when
+    // the parent directory is ~90 bytes long (where `.s-<pid>-<8hex>` previously failed).
+    #[cfg(unix)]
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base_len = dir.path().as_os_str().len();
+        let mut deep_dir = dir.path().to_path_buf();
+        // Grow parent path close to 90 bytes so `<parent>/r.sock` is ~97 bytes (<= 103) while
+        // the legacy 18-byte staging name would have exceeded 103 bytes.
+        let target_parent_len = 90usize;
+        if base_len + 2 < target_parent_len {
+            let pad = target_parent_len - base_len - 1;
+            deep_dir.push("d".repeat(pad));
+            std::fs::create_dir_all(&deep_dir).unwrap();
+        }
+        let sock_path = deep_dir.join("r.sock");
+        if sock_path.as_os_str().len() <= 100 {
+            let db_path = dir.path().join("deep-sock.db");
+            let r_id = Identity::generate();
+            let a_id = Identity::generate();
+            let st = Store::init(&db_path, [6u8; 32], &a_id.public().fingerprint()).unwrap();
+            let probe_bind = StdTcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = probe_bind.local_addr().unwrap();
+            drop(probe_bind);
+            let mut opts = ServeOptions::new(addr);
+            opts.socket = Some(sock_path.clone());
+            opts.db_path = Some(db_path);
+            let r_pub = r_id.public();
+            let task = tokio::spawn(async move { serve_with_options(st, r_id, opts).await });
+            let http = reqwest::Client::new();
+            let mut ready = false;
+            for _ in 0..80 {
+                if http
+                    .get(format!("http://{addr}/health"))
+                    .send()
+                    .await
+                    .is_ok()
+                {
+                    ready = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                ready,
+                "relay with ~97-byte Unix socket path must bind cleanly"
+            );
+            assert!(sock_path.exists());
+            let admin_c = Client::new(
+                Endpoint {
+                    url: format!("http://{addr}"),
+                    relay: r_pub,
+                },
+                "admin".into(),
+                a_id,
+            )
+            .unwrap();
+            let _ = admin_c.call(Action::Shutdown).await;
+            let _ = tokio::time::timeout(Duration::from_secs(5), task).await;
+        }
+    }
+
     relay.shutdown().await;
 }

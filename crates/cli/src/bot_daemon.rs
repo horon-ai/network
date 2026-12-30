@@ -407,18 +407,19 @@ impl DaemonLogger {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+            options.mode(0o600).custom_flags(flags);
         }
         let Ok(mut file) = options.open(&self.path) else {
             return;
         };
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             let Ok(fmeta) = file.metadata() else {
                 return;
             };
-            if !fmeta.is_file() {
+            if !fmeta.is_file() || fmeta.permissions().mode() & 0o077 != 0 {
                 return;
             }
             if let Some(ref meta) = prior_meta {
@@ -1562,6 +1563,49 @@ struct PendingRequiredTurn {
     attempts: i64,
     max_retries: i64,
     deadline: i64,
+    has_last_error: bool,
+}
+
+#[derive(Default)]
+struct PendingRequiredSnapshot {
+    turns: BTreeMap<i64, PendingRequiredTurn>,
+    /// Populated when `Action::RequiredStatus { room }` returned a saturated 50-row page so
+    /// `TriggerMode::Mention` can probe older unmentioned messages (`seq < min_seq`).
+    truncated_min_seq: Option<i64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SuppressionReason {
+    Standard,
+    E2eePastEpoch,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SuppressedTurnKey {
+    attempts: i64,
+    max_retries: i64,
+    deadline: i64,
+    has_last_error: bool,
+    reason: SuppressionReason,
+}
+
+impl SuppressedTurnKey {
+    fn from_turn(turn: PendingRequiredTurn, reason: SuppressionReason) -> Self {
+        Self {
+            attempts: turn.attempts,
+            max_retries: turn.max_retries,
+            deadline: turn.deadline,
+            has_last_error: turn.has_last_error,
+            reason,
+        }
+    }
+
+    fn matches(&self, turn: PendingRequiredTurn) -> bool {
+        self.attempts == turn.attempts
+            && self.max_retries == turn.max_retries
+            && self.deadline == turn.deadline
+            && self.has_last_error == turn.has_last_error
+    }
 }
 
 fn parse_single_required_task_for_actor(task: &Value, actor: &str) -> Option<PendingRequiredTurn> {
@@ -1591,10 +1635,36 @@ fn parse_single_required_task_for_actor(task: &Value, actor: &str) -> Option<Pen
                 attempts,
                 max_retries,
                 deadline,
+                has_last_error: !turn["last_error"].is_null(),
             });
         }
     }
     None
+}
+
+fn required_task_has_retryable_claimed_turn(task: &Value, actor: &str) -> bool {
+    if matches!(
+        task["status"].as_str(),
+        Some("completed" | "expired" | "stopped")
+    ) {
+        return false;
+    }
+    if !task["completed_at"].is_null() || !task["closed_reason"].is_null() {
+        return false;
+    }
+    let Some(max_retries) = task["max_retries"].as_i64() else {
+        return false;
+    };
+    let Some(turns) = task["turns"].as_array() else {
+        return false;
+    };
+    turns.iter().any(|turn| {
+        turn["actor"].as_str() == Some(actor)
+            && turn["status"].as_str() == Some("claimed")
+            && turn["attempts"]
+                .as_i64()
+                .is_some_and(|attempts| attempts < max_retries)
+    })
 }
 
 fn parse_pending_required_turns(val: &Value, actor: &str) -> BTreeMap<i64, PendingRequiredTurn> {
@@ -1641,8 +1711,8 @@ struct ActorContext {
     /// Non-blocking per-bot cooldown deadlines so one bot's cooldown never stalls siblings.
     bot_cooldown_until: HashMap<String, Instant>,
     /// Suppresses duplicate reconcile deliveries/skips for a specific required turn epoch
-    /// `(bot_name, room, target_seq) -> (attempts, max_retries, deadline)`.
-    suppressed_required_turns: HashMap<(String, String, i64), (i64, i64, i64)>,
+    /// `(bot_name, room, target_seq) -> SuppressedTurnKey`.
+    suppressed_required_turns: HashMap<(String, String, i64), SuppressedTurnKey>,
     /// Deduplicates `bot_paused_holding_cursor` warnings per `(bot_name, room)` while paused.
     logged_paused_rooms: HashSet<(String, String)>,
     /// Round-robin rotation offset for fair multi-room syncing.
@@ -1700,7 +1770,7 @@ impl ActorContext {
         bot_name: &str,
         room: &str,
         target_seq: i64,
-        epoch: (i64, i64, i64),
+        key: SuppressedTurnKey,
     ) {
         if self.suppressed_required_turns.len() >= MAX_SUPPRESSED_REQUIRED_TURNS
             && !self.suppressed_required_turns.contains_key(&(
@@ -1717,7 +1787,7 @@ impl ActorContext {
             self.suppressed_required_turns.remove(&oldest);
         }
         self.suppressed_required_turns
-            .insert((bot_name.to_owned(), room.to_owned(), target_seq), epoch);
+            .insert((bot_name.to_owned(), room.to_owned(), target_seq), key);
     }
 
     fn update_relay_clock(&mut self, relay_time: i64) {
@@ -2498,6 +2568,9 @@ async fn run_actor_supervisor(
                     {
                         for r in key_refresh_rooms {
                             client.clear_unavailable_past_epochs(&r).await;
+                            ctx.suppressed_required_turns.retain(|(_, room, _), key| {
+                                room != &r || key.reason != SuppressionReason::E2eePastEpoch
+                            });
                         }
                     }
 
@@ -3111,14 +3184,14 @@ async fn fetch_pending_required_turns(
     shared: &SharedRuntime,
     ctx: &mut ActorContext,
     room: &str,
-) -> std::result::Result<BTreeMap<i64, PendingRequiredTurn>, Option<Duration>> {
+) -> std::result::Result<PendingRequiredSnapshot, Option<Duration>> {
     if !ctx.supports_required_status {
-        return Ok(BTreeMap::new());
+        return Ok(PendingRequiredSnapshot::default());
     }
     let Ok(client) = ctx.client_ref() else {
-        return Ok(BTreeMap::new());
+        return Ok(PendingRequiredSnapshot::default());
     };
-    match client
+    let val = match client
         .call(Action::RequiredStatus {
             room: room.to_owned(),
             thread: None,
@@ -3126,15 +3199,15 @@ async fn fetch_pending_required_turns(
         })
         .await
     {
-        Ok(val) => Ok(parse_pending_required_turns(&val, &ctx.actor)),
+        Ok(val) => val,
         Err(err) if is_auth_rejection(&err) => {
             ctx.auth_revoked = true;
             pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
-            Err(None)
+            return Err(None);
         }
         Err(err) if is_unsupported_action_rejection(&err) => {
             ctx.supports_required_status = false;
-            Ok(BTreeMap::new())
+            return Ok(PendingRequiredSnapshot::default());
         }
         Err(err) => {
             if err.is::<Rejected>() {
@@ -3150,9 +3223,102 @@ async fn fetch_pending_required_turns(
                     Some(&format!("{err:#}")),
                 );
             }
-            Err(Some(Duration::from_secs(5)))
+            return Err(Some(Duration::from_secs(5)));
+        }
+    };
+
+    let mut turns = parse_pending_required_turns(&val, &ctx.actor);
+    let mut truncated_min_seq = None;
+
+    // Relay caps room-wide `Action::RequiredStatus` at 50 rows (newest first). When saturated,
+    // query `Action::Status { room: Some(room) }` to locate threads with incomplete required tasks
+    // and pull per-thread `RequiredStatus` so older reopened/retroactive required turns are found.
+    if let Some(rows) = val.as_array()
+        && rows.len() >= 50
+    {
+        truncated_min_seq = rows.iter().filter_map(|t| t["target_seq"].as_i64()).min();
+        if let Ok(status_val) = client
+            .call(Action::Status {
+                room: Some(room.to_owned()),
+            })
+            .await
+            && let Some(threads) = status_val.as_array()
+        {
+            for th in threads
+                .iter()
+                .filter(|th| {
+                    let total = th["required_tasks_total"].as_i64().unwrap_or(0);
+                    let completed = th["required_tasks_completed"].as_i64().unwrap_or(0);
+                    let alert = th["alert"].as_str();
+                    total > completed && !matches!(alert, Some("expired" | "stopped"))
+                })
+                .take(20)
+            {
+                let Some(root) = th["root"].as_i64() else {
+                    continue;
+                };
+                match client
+                    .call(Action::RequiredStatus {
+                        room: room.to_owned(),
+                        thread: Some(root),
+                        message: None,
+                    })
+                    .await
+                {
+                    Ok(th_val) => {
+                        for (seq, turn) in parse_pending_required_turns(&th_val, &ctx.actor) {
+                            turns.insert(seq, turn);
+                        }
+                    }
+                    Err(err) if is_auth_rejection(&err) => {
+                        ctx.auth_revoked = true;
+                        pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                        return Err(None);
+                    }
+                    Err(_) => {}
+                }
+            }
         }
     }
+
+    Ok(PendingRequiredSnapshot {
+        turns,
+        truncated_min_seq,
+    })
+}
+
+async fn finish_permit_with_retry(
+    client: &Client,
+    permit: String,
+    failed: bool,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> bool {
+    for attempt in 0..2u8 {
+        match tokio::time::timeout(
+            Duration::from_secs(2),
+            client.call(Action::Finish {
+                permit: permit.clone(),
+                failed,
+            }),
+        )
+        .await
+        {
+            Ok(Ok(_)) => return true,
+            Ok(Err(err)) if err.is::<Rejected>() => return true,
+            _ => {
+                if attempt == 0 && !*shutdown_rx.borrow() {
+                    wait_or_shutdown(shutdown_rx, Duration::from_millis(300)).await;
+                }
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RequiredRetryState {
+    Exhausted,
+    RetrySoon(Duration),
 }
 
 async fn required_turn_retry_available(
@@ -3160,12 +3326,13 @@ async fn required_turn_retry_available(
     ctx: &mut ActorContext,
     room: &str,
     seq: i64,
-) -> std::result::Result<bool, bool /* retry_later */> {
+    finish_confirmed: bool,
+) -> RequiredRetryState {
     if !ctx.supports_required_status {
-        return Ok(false);
+        return RequiredRetryState::Exhausted;
     }
     let Ok(client) = ctx.client_ref() else {
-        return Err(true);
+        return RequiredRetryState::RetrySoon(Duration::from_secs(5));
     };
     match tokio::time::timeout(
         Duration::from_secs(2),
@@ -3177,18 +3344,31 @@ async fn required_turn_retry_available(
     )
     .await
     {
-        Ok(Ok(task)) => Ok(parse_single_required_task_for_actor(&task, &ctx.actor).is_some()),
+        Ok(Ok(task)) => {
+            if parse_single_required_task_for_actor(&task, &ctx.actor).is_some() {
+                RequiredRetryState::RetrySoon(Duration::from_secs(2))
+            } else if required_task_has_retryable_claimed_turn(&task, &ctx.actor) {
+                // `Action::Finish` did not land yet (e.g. timed out or transiently deferred);
+                // hold without marking exhausted so remaining attempts run once the lease settles.
+                RequiredRetryState::RetrySoon(Duration::from_secs(5))
+            } else {
+                RequiredRetryState::Exhausted
+            }
+        }
         Ok(Err(err)) if is_auth_rejection(&err) => {
             ctx.auth_revoked = true;
             pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
-            Err(false)
+            RequiredRetryState::Exhausted
         }
         Ok(Err(err)) if is_unsupported_action_rejection(&err) => {
             ctx.supports_required_status = false;
-            Ok(false)
+            RequiredRetryState::Exhausted
         }
-        Ok(Err(err)) if err.is::<Rejected>() => Ok(false),
-        Ok(Err(_)) | Err(_) => Err(true),
+        Ok(Err(err)) if err.is::<Rejected>() => RequiredRetryState::Exhausted,
+        Ok(Err(_)) | Err(_) => {
+            let _ = finish_confirmed;
+            RequiredRetryState::RetrySoon(Duration::from_secs(5))
+        }
     }
 }
 
@@ -3203,8 +3383,14 @@ async fn sync_single_room(
         return RoomSyncStatus::default();
     };
     let bots_snapshot = ctx.bots.clone();
+    let has_reply_bot = bots_snapshot.iter().any(|(_, spec)| {
+        bot_watches_room(spec, room)
+            && spec.effective_reply_mode() == ReplyMode::Reply
+            && role == "writer"
+    });
     let mut agg = RoomSyncStatus::default();
     let mut active_bots = Vec::new();
+    let mut has_unseeded_bot = false;
 
     // Check pause and per-bot cooldown BEFORE making any History/RequiredStatus RPCs so
     // paused bots and burst traffic never amplify RPC load toward the 240 RPM relay limit.
@@ -3261,6 +3447,9 @@ async fn sync_single_room(
             };
             continue;
         }
+        if existing_cursor.is_none() {
+            has_unseeded_bot = true;
+        }
         active_bots.push((bot_name, spec));
     }
 
@@ -3268,30 +3457,47 @@ async fn sync_single_room(
         return agg;
     }
 
-    let pending_required = match fetch_pending_required_turns(shared, ctx, room).await {
-        Ok(map) => map,
-        Err(retry_after) => {
-            agg.retry_after = match (agg.retry_after, retry_after) {
-                (Some(a), Some(b)) => Some(a.min(b)),
-                (Some(a), None) => Some(a),
-                (None, Some(b)) => Some(b),
-                (None, None) => None,
-            };
-            return agg;
+    let need_required_status = active_bots
+        .iter()
+        .any(|(_, spec)| !has_reply_bot || spec.effective_reply_mode() == ReplyMode::Reply);
+    let pending_required = if need_required_status {
+        match fetch_pending_required_turns(shared, ctx, room).await {
+            Ok(snap) => snap,
+            Err(retry_after) => {
+                agg.unseeded |= has_unseeded_bot;
+                agg.retry_after = match (agg.retry_after, retry_after) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+                return agg;
+            }
         }
+    } else {
+        PendingRequiredSnapshot::default()
     };
+    let empty_required = PendingRequiredSnapshot::default();
 
     for (bot_name, spec) in active_bots {
         if *shutdown_rx.borrow() || ctx.auth_revoked {
             break;
         }
+        // When a `Reply` bot shares this actor and room with an auxiliary `Notify` bot (e.g.
+        // audit webhook/inbox), scope required-turn retries strictly to the `Reply` bot so the
+        // `Notify` observer never receives duplicate notifications per retry or stale snapshots.
+        let bot_required = if has_reply_bot && spec.effective_reply_mode() == ReplyMode::Notify {
+            &empty_required
+        } else {
+            &pending_required
+        };
         let st = sync_bot_room(
             shared,
             ctx,
             &bot_name,
             &spec,
             room,
-            &pending_required,
+            bot_required,
             shutdown_rx,
             drain_fully,
         )
@@ -3315,7 +3521,7 @@ async fn sync_bot_room(
     bot_name: &str,
     spec: &BotSpec,
     room: &str,
-    pending_required: &BTreeMap<i64, PendingRequiredTurn>,
+    pending_required: &PendingRequiredSnapshot,
     shutdown_rx: &mut watch::Receiver<bool>,
     drain_fully: bool,
 ) -> RoomSyncStatus {
@@ -3387,13 +3593,15 @@ async fn sync_bot_room(
 
     // Drop suppression entries for required turns that are no longer pending on the relay so
     // any future `RetryRequired` reopening the turn is picked up immediately.
-    ctx.suppressed_required_turns
-        .retain(|(b, r, seq), _| b != bot_name || r != room || pending_required.contains_key(seq));
+    ctx.suppressed_required_turns.retain(|(b, r, seq), _| {
+        b != bot_name || r != room || pending_required.turns.contains_key(seq)
+    });
 
     // Process pending required turns at or below `cursor` (e.g., `Action::RetryRequired`,
     // retroactive `Action::SetPolicy --require/--require-all`, or `StartMode::Latest` fast-forward
     // / `reader -> writer` promotion) without regressing `cursor`.
     let retroactive_turns: Vec<PendingRequiredTurn> = pending_required
+        .turns
         .values()
         .copied()
         .filter(|turn| turn.target_seq <= cursor)
@@ -3402,12 +3610,10 @@ async fn sync_bot_room(
         if *shutdown_rx.borrow() || ctx.auth_revoked {
             return RoomSyncStatus::default();
         }
-        let epoch = (turn.attempts, turn.max_retries, turn.deadline);
-        if ctx.suppressed_required_turns.get(&(
-            bot_name.to_owned(),
-            room.to_owned(),
-            turn.target_seq,
-        )) == Some(&epoch)
+        if ctx
+            .suppressed_required_turns
+            .get(&(bot_name.to_owned(), room.to_owned(), turn.target_seq))
+            .is_some_and(|key| key.matches(turn))
         {
             continue;
         }
@@ -3487,7 +3693,12 @@ async fn sync_bot_room(
             rows.iter()
                 .find(|r| r["seq"].as_i64() == Some(turn.target_seq))
         }) else {
-            ctx.record_suppressed_required_turn(bot_name, room, turn.target_seq, epoch);
+            ctx.record_suppressed_required_turn(
+                bot_name,
+                room,
+                turn.target_seq,
+                SuppressedTurnKey::from_turn(turn, SuppressionReason::Standard),
+            );
             continue;
         };
         let sender = msg["actor"].as_str().unwrap_or("");
@@ -3509,7 +3720,17 @@ async fn sync_bot_room(
                     None,
                     Some("skipping permanently undecryptable E2EE required message"),
                 );
-                ctx.record_suppressed_required_turn(bot_name, room, turn.target_seq, epoch);
+                let reason = if decrypt_error == Some("unavailable_past_epoch") {
+                    SuppressionReason::E2eePastEpoch
+                } else {
+                    SuppressionReason::Standard
+                };
+                ctx.record_suppressed_required_turn(
+                    bot_name,
+                    room,
+                    turn.target_seq,
+                    SuppressedTurnKey::from_turn(turn, reason),
+                );
                 continue;
             }
             shared.logger.log(
@@ -3533,9 +3754,23 @@ async fn sync_bot_room(
         let valid_sender = valid_id(sender).is_ok();
         let clean_text = !text.contains('\0') && text.len() <= MAX_REPLY_TEXT_BYTES;
         if !valid_sender || !clean_text || sender == spec.actor || text.trim().is_empty() {
-            ctx.record_suppressed_required_turn(bot_name, room, turn.target_seq, epoch);
+            ctx.record_suppressed_required_turn(
+                bot_name,
+                room,
+                turn.target_seq,
+                SuppressedTurnKey::from_turn(turn, SuppressionReason::Standard),
+            );
             continue;
         }
+        let retry_epoch = (spec.effective_reply_mode() == ReplyMode::Notify).then(|| {
+            format!(
+                "{}-{}-{}-{}",
+                turn.attempts,
+                turn.max_retries,
+                turn.deadline,
+                u8::from(turn.has_last_error)
+            )
+        });
         let event = BotEvent {
             bot_name: bot_name.to_owned(),
             bot_actor: spec.actor.clone(),
@@ -3548,19 +3783,31 @@ async fn sync_bot_room(
             time: msg["time"].as_i64(),
             e2ee: is_e2ee,
             permit: None,
+            retry_epoch,
             system_prompt: spec.system_prompt.clone(),
             history: ctx.recent_context(bot_name, room, turn.target_seq, spec.context_messages),
         };
-        let (handled, claimed_attempt) =
-            process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
-        match handled {
+        let res = process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
+        match res.action {
             EventAction::Advance => {
-                let next_epoch = (
-                    claimed_attempt.unwrap_or(turn.attempts),
-                    turn.max_retries,
-                    turn.deadline,
-                );
-                ctx.record_suppressed_required_turn(bot_name, room, turn.target_seq, next_epoch);
+                if let RequiredTurnSuppression::Suppress {
+                    attempts_override,
+                    expect_last_error,
+                } = res.suppression
+                {
+                    ctx.record_suppressed_required_turn(
+                        bot_name,
+                        room,
+                        turn.target_seq,
+                        SuppressedTurnKey {
+                            attempts: attempts_override.unwrap_or(turn.attempts),
+                            max_retries: turn.max_retries,
+                            deadline: turn.deadline,
+                            has_last_error: expect_last_error.unwrap_or(turn.has_last_error),
+                            reason: SuppressionReason::Standard,
+                        },
+                    );
+                }
                 handled_in_slice += 1;
                 if !shared.persist_state_and_status() {
                     return RoomSyncStatus {
@@ -3646,13 +3893,12 @@ async fn sync_bot_room(
                 continue;
             }
             let ledger_key = format!("{room}:{seq}");
-            let required_turn = pending_required.get(&seq).copied();
+            let mut required_turn = pending_required.turns.get(&seq).copied();
             let already_done = match required_turn {
-                Some(turn) => {
-                    ctx.suppressed_required_turns
-                        .get(&(bot_name.to_owned(), room.to_owned(), seq))
-                        == Some(&(turn.attempts, turn.max_retries, turn.deadline))
-                }
+                Some(turn) => ctx
+                    .suppressed_required_turns
+                    .get(&(bot_name.to_owned(), room.to_owned(), seq))
+                    .is_some_and(|key| key.matches(turn)),
                 None => shared.state.lock().ok().is_some_and(|s| {
                     s.bots
                         .get(bot_name)
@@ -3783,7 +4029,54 @@ async fn sync_bot_room(
                     }
                 },
                 TriggerMode::Mention => {
-                    matches_mention(&text, bot_name, &spec.actor) || required_turn.is_some()
+                    if matches_mention(&text, bot_name, &spec.actor) || required_turn.is_some() {
+                        true
+                    } else if ctx.supports_required_status
+                        && pending_required
+                            .truncated_min_seq
+                            .is_some_and(|min_seq| seq < min_seq)
+                    {
+                        // Room-wide `RequiredStatus` was truncated at 50 rows; probe this older
+                        // message directly before skipping an unmentioned `--require` turn.
+                        let Ok(client) = ctx.client_ref() else {
+                            return RoomSyncStatus::default();
+                        };
+                        match client
+                            .call(Action::RequiredStatus {
+                                room: room.to_owned(),
+                                thread: None,
+                                message: Some(seq),
+                            })
+                            .await
+                        {
+                            Ok(task) => {
+                                required_turn =
+                                    parse_single_required_task_for_actor(&task, &ctx.actor);
+                                required_turn.is_some()
+                            }
+                            Err(err) if is_auth_rejection(&err) => {
+                                if dirty_cursor {
+                                    shared.persist_state_and_status();
+                                }
+                                ctx.auth_revoked = true;
+                                pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                                return RoomSyncStatus::default();
+                            }
+                            Err(err) if err.is::<Rejected>() => false,
+                            Err(_) => {
+                                if dirty_cursor {
+                                    shared.persist_state_and_status();
+                                }
+                                return RoomSyncStatus {
+                                    more_pending: false,
+                                    retry_after: Some(Duration::from_secs(5)),
+                                    unseeded: false,
+                                };
+                            }
+                        }
+                    } else {
+                        false
+                    }
                 }
                 TriggerMode::All => true,
             };
@@ -3873,21 +4166,32 @@ async fn sync_bot_room(
                 time: msg["time"].as_i64(),
                 e2ee: is_e2ee,
                 permit: None,
+                retry_epoch: None,
                 system_prompt: spec.system_prompt.clone(),
                 history: ctx.recent_context(bot_name, room, seq, spec.context_messages),
             };
 
-            let (handled, claimed_attempt) =
-                process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
-            match handled {
+            let res = process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
+            match res.action {
                 EventAction::Advance => {
-                    if let Some(turn) = required_turn {
-                        let next_epoch = (
-                            claimed_attempt.unwrap_or(turn.attempts),
-                            turn.max_retries,
-                            turn.deadline,
+                    if let Some(turn) = required_turn
+                        && let RequiredTurnSuppression::Suppress {
+                            attempts_override,
+                            expect_last_error,
+                        } = res.suppression
+                    {
+                        ctx.record_suppressed_required_turn(
+                            bot_name,
+                            room,
+                            seq,
+                            SuppressedTurnKey {
+                                attempts: attempts_override.unwrap_or(turn.attempts),
+                                max_retries: turn.max_retries,
+                                deadline: turn.deadline,
+                                has_last_error: expect_last_error.unwrap_or(turn.has_last_error),
+                                reason: SuppressionReason::Standard,
+                            },
                         );
-                        ctx.record_suppressed_required_turn(bot_name, room, seq, next_epoch);
                     }
                     let persisted = advance_cursor(shared, bot_name, room, seq);
                     cursor = seq;
@@ -3990,6 +4294,46 @@ fn record_adapter_failure(
     now_paused
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RequiredTurnSuppression {
+    None,
+    Suppress {
+        attempts_override: Option<i64>,
+        expect_last_error: Option<bool>,
+    },
+}
+
+struct ProcessResult {
+    action: EventAction,
+    suppression: RequiredTurnSuppression,
+}
+
+impl ProcessResult {
+    fn advance() -> Self {
+        Self {
+            action: EventAction::Advance,
+            suppression: RequiredTurnSuppression::None,
+        }
+    }
+
+    fn advance_suppressed(attempts_override: Option<i64>, expect_last_error: Option<bool>) -> Self {
+        Self {
+            action: EventAction::Advance,
+            suppression: RequiredTurnSuppression::Suppress {
+                attempts_override,
+                expect_last_error,
+            },
+        }
+    }
+
+    fn hold(retry_after: Option<Duration>) -> Self {
+        Self {
+            action: EventAction::Hold { retry_after },
+            suppression: RequiredTurnSuppression::None,
+        }
+    }
+}
+
 async fn process_bot_event(
     shared: &SharedRuntime,
     ctx: &mut ActorContext,
@@ -3997,7 +4341,7 @@ async fn process_bot_event(
     spec: &BotSpec,
     event: &BotEvent,
     shutdown_rx: &mut watch::Receiver<bool>,
-) -> (EventAction, Option<i64>) {
+) -> ProcessResult {
     let started = Instant::now();
     let ledger_key = format!("{}:{}", event.room, event.seq);
 
@@ -4025,7 +4369,7 @@ async fn process_bot_event(
                 Some(started.elapsed().as_millis() as u64),
                 Some(&msg),
             );
-            return (EventAction::Advance, None);
+            return ProcessResult::advance_suppressed(None, None);
         }
         let paused = record_adapter_failure(shared, bot_name, spec, &msg);
         shared.logger.log(
@@ -4039,12 +4383,7 @@ async fn process_bot_event(
             Some(started.elapsed().as_millis() as u64),
             Some(&msg),
         );
-        return (
-            EventAction::Hold {
-                retry_after: (!paused).then_some(Duration::from_secs(5)),
-            },
-            None,
-        );
+        return ProcessResult::hold((!paused).then_some(Duration::from_secs(5)));
     }
 
     // Notify mode: no relay Claim permit needed. Retry up to max_retries within NOTIFY_EVENT_BUDGET;
@@ -4054,7 +4393,7 @@ async fn process_bot_event(
         let mut last_err = String::new();
         for attempt in 0..=spec.max_retries {
             if *shutdown_rx.borrow() {
-                return (EventAction::Hold { retry_after: None }, None);
+                return ProcessResult::hold(None);
             }
             let Some(remaining) = NOTIFY_EVENT_BUDGET.checked_sub(notify_started.elapsed()) else {
                 last_err = "notify delivery budget exhausted".to_owned();
@@ -4066,7 +4405,7 @@ async fn process_bot_event(
             }
             let call_limit = remaining.min(Duration::from_secs(spec.timeout_secs));
             let call_res = tokio::select! {
-                _ = wait_for_shutdown(shutdown_rx) => return (EventAction::Hold { retry_after: None }, None),
+                _ = wait_for_shutdown(shutdown_rx) => return ProcessResult::hold(None),
                 res = invoke_bot(spec, event, &shared.http, &shared.secret_env, Some(call_limit)) => res,
             };
             match call_res {
@@ -4096,7 +4435,7 @@ async fn process_bot_event(
                             Instant::now() + Duration::from_secs(spec.cooldown_secs),
                         );
                     }
-                    return (EventAction::Advance, None);
+                    return ProcessResult::advance_suppressed(None, None);
                 }
                 Err(err) => {
                     last_err = format!("{err:#}");
@@ -4129,23 +4468,13 @@ async fn process_bot_event(
             Some(started.elapsed().as_millis() as u64),
             Some(&last_err),
         );
-        return (
-            EventAction::Hold {
-                retry_after: (!paused).then_some(Duration::from_secs(5)),
-            },
-            None,
-        );
+        return ProcessResult::hold((!paused).then_some(Duration::from_secs(5)));
     }
 
     // Reply mode: verify current E2EE epoch key BEFORE acquiring a non-refundable Claim permit
     // (if the room epoch rotated before the owner ran `sync-keys`, hold without burning `Claim`).
     let Ok(client) = ctx.client_ref() else {
-        return (
-            EventAction::Hold {
-                retry_after: Some(Duration::from_secs(5)),
-            },
-            None,
-        );
+        return ProcessResult::hold(Some(Duration::from_secs(5)));
     };
     if event.e2ee {
         match client.has_current_e2ee_key(&event.room).await {
@@ -4162,18 +4491,13 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     Some("current E2EE room epoch key unavailable; holding before Claim"),
                 );
-                return (
-                    EventAction::Hold {
-                        retry_after: Some(Duration::from_secs(5)),
-                    },
-                    None,
-                );
+                return ProcessResult::hold(Some(Duration::from_secs(5)));
             }
             Err(err) if is_auth_rejection(&err) => {
                 let err_str = format!("{err:#}");
                 ctx.auth_revoked = true;
                 pause_actor_bots(shared, &ctx.bots, &err_str, true);
-                return (EventAction::Hold { retry_after: None }, None);
+                return ProcessResult::hold(None);
             }
             Err(err) => {
                 shared.logger.log(
@@ -4187,12 +4511,7 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     Some(&format!("{err:#}")),
                 );
-                return (
-                    EventAction::Hold {
-                        retry_after: Some(Duration::from_secs(5)),
-                    },
-                    None,
-                );
+                return ProcessResult::hold(Some(Duration::from_secs(5)));
             }
         }
     }
@@ -4204,7 +4523,7 @@ async fn process_bot_event(
     let mut claim_started = Instant::now();
     for claim_try in 0..3u8 {
         if *shutdown_rx.borrow() {
-            return (EventAction::Hold { retry_after: None }, None);
+            return ProcessResult::hold(None);
         }
         claim_started = Instant::now();
         match client
@@ -4222,12 +4541,7 @@ async fn process_bot_event(
                     break;
                 }
                 None => {
-                    return (
-                        EventAction::Hold {
-                            retry_after: Some(Duration::from_secs(5)),
-                        },
-                        None,
-                    );
+                    return ProcessResult::hold(Some(Duration::from_secs(5)));
                 }
             },
             Err(err) if err.is::<Rejected>() => {
@@ -4246,7 +4560,7 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&err_str),
                     );
-                    return (EventAction::Hold { retry_after: None }, None);
+                    return ProcessResult::hold(None);
                 }
                 if is_membership_rejection(&err) {
                     shared.logger.log(
@@ -4260,12 +4574,7 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&err_str),
                     );
-                    return (
-                        EventAction::Hold {
-                            retry_after: Some(Duration::from_secs(5)),
-                        },
-                        None,
-                    );
+                    return ProcessResult::hold(Some(Duration::from_secs(5)));
                 }
                 if is_cooldown_rejection(&err) {
                     if claim_try < 2 {
@@ -4283,12 +4592,7 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&err_str),
                     );
-                    return (
-                        EventAction::Hold {
-                            retry_after: Some(Duration::from_secs(2)),
-                        },
-                        None,
-                    );
+                    return ProcessResult::hold(Some(Duration::from_secs(2)));
                 }
                 // Terminal relay policy denial (already claimed, stopped thread, budget/depth/policy,
                 // expired message): NOT an adapter failure and must never pause the bot.
@@ -4307,7 +4611,7 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     Some(&err_str),
                 );
-                return (EventAction::Advance, None);
+                return ProcessResult::advance_suppressed(None, None);
             }
             Err(err) => {
                 // Transient transport error before Claim succeeded -> hold cursor and retry soon.
@@ -4322,22 +4626,12 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     Some(&format!("{err:#}")),
                 );
-                return (
-                    EventAction::Hold {
-                        retry_after: Some(Duration::from_secs(5)),
-                    },
-                    None,
-                );
+                return ProcessResult::hold(Some(Duration::from_secs(5)));
             }
         }
     }
     let Some(permit) = permit_opt else {
-        return (
-            EventAction::Hold {
-                retry_after: Some(Duration::from_secs(2)),
-            },
-            None,
-        );
+        return ProcessResult::hold(Some(Duration::from_secs(2)));
     };
     let is_required_turn = claimed_attempt.is_some();
 
@@ -4411,24 +4705,17 @@ async fn process_bot_event(
                 || reply_text.contains('\0')
             {
                 let detail = "adapter returned invalid reply text (empty, NUL, or >8192 bytes)";
-                let _ = tokio::time::timeout(
-                    Duration::from_secs(2),
-                    client.call(Action::Finish {
-                        permit,
-                        failed: false,
-                    }),
-                )
-                .await;
+                let finish_ok = finish_permit_with_retry(client, permit, false, shutdown_rx).await;
                 let paused = record_adapter_failure(shared, bot_name, spec, detail);
-                let retry_available = if is_required_turn {
-                    match required_turn_retry_available(shared, ctx, &event.room, event.seq).await {
-                        Ok(avail) => avail,
-                        Err(retry_later) => retry_later,
-                    }
+                let retry_state = if is_required_turn {
+                    required_turn_retry_available(shared, ctx, &event.room, event.seq, finish_ok)
+                        .await
                 } else {
-                    false
+                    RequiredRetryState::Exhausted
                 };
-                if !retry_available && let Ok(mut st) = shared.state.lock() {
+                if retry_state == RequiredRetryState::Exhausted
+                    && let Ok(mut st) = shared.state.lock()
+                {
                     st.bots
                         .entry(bot_name.to_owned())
                         .or_default()
@@ -4443,7 +4730,7 @@ async fn process_bot_event(
                     Some(event.seq),
                     Some(if paused {
                         "paused"
-                    } else if retry_available {
+                    } else if matches!(retry_state, RequiredRetryState::RetrySoon(_)) {
                         "retry_required"
                     } else {
                         "invalid_reply"
@@ -4451,16 +4738,10 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     Some(detail),
                 );
-                if retry_available {
-                    return (
-                        EventAction::Hold {
-                            retry_after: (!paused && !ctx.auth_revoked)
-                                .then_some(Duration::from_secs(2)),
-                        },
-                        claimed_attempt,
-                    );
+                if let RequiredRetryState::RetrySoon(delay) = retry_state {
+                    return ProcessResult::hold((!paused && !ctx.auth_revoked).then_some(delay));
                 }
-                return (EventAction::Advance, claimed_attempt);
+                return ProcessResult::advance();
             }
 
             let client_id =
@@ -4560,22 +4841,15 @@ async fn process_bot_event(
                             Instant::now() + Duration::from_secs(spec.cooldown_secs),
                         );
                     }
-                    (EventAction::Advance, claimed_attempt)
+                    ProcessResult::advance()
                 }
                 None => {
                     // Interrupted by shutdown while sending; release permit cleanly without
                     // tripping the relay thread failure circuit breaker or marking exhausted
                     // (so reply-policy required retries remain available upon restart).
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        client.call(Action::Finish {
-                            permit,
-                            failed: false,
-                        }),
-                    )
-                    .await;
+                    let _ = finish_permit_with_retry(client, permit, false, shutdown_rx).await;
                     shared.persist_state_and_status();
-                    (EventAction::Hold { retry_after: None }, claimed_attempt)
+                    ProcessResult::hold(None)
                 }
                 Some(Err(err)) if is_auth_rejection(&err) => {
                     let detail = format!("{err:#}");
@@ -4592,7 +4866,7 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&detail),
                     );
-                    (EventAction::Hold { retry_after: None }, claimed_attempt)
+                    ProcessResult::hold(None)
                 }
                 Some(Err(err)) => {
                     let detail = format!("{err:#}");
@@ -4601,27 +4875,28 @@ async fn process_bot_event(
                     let is_policy_reject = err.is::<Rejected>();
                     // Never trip the relay's 2-failure thread circuit breaker for E2EE key sync
                     // lag or relay policy rejections (e.g., reply-policy / expired deadline).
-                    let _ = tokio::time::timeout(
-                        Duration::from_secs(2),
-                        client.call(Action::Finish {
-                            permit,
-                            failed: !missing_e2ee_key && !is_policy_reject,
-                        }),
+                    let finish_ok = finish_permit_with_retry(
+                        client,
+                        permit,
+                        !missing_e2ee_key && !is_policy_reject,
+                        shutdown_rx,
                     )
                     .await;
-                    let retry_available = if is_required_turn {
-                        match required_turn_retry_available(shared, ctx, &event.room, event.seq)
-                            .await
-                        {
-                            Ok(avail) => avail,
-                            Err(retry_later) => retry_later,
-                        }
+                    let retry_state = if is_required_turn {
+                        required_turn_retry_available(
+                            shared,
+                            ctx,
+                            &event.room,
+                            event.seq,
+                            finish_ok,
+                        )
+                        .await
                     } else {
-                        false
+                        RequiredRetryState::Exhausted
                     };
                     if let Ok(mut st) = shared.state.lock() {
                         let entry = st.bots.entry(bot_name.to_owned()).or_default();
-                        if !retry_available {
+                        if retry_state == RequiredRetryState::Exhausted {
                             entry.record_exhausted(ledger_key);
                         }
                         entry.last_error = Some(sanitize_detail(&detail));
@@ -4635,7 +4910,7 @@ async fn process_bot_event(
                         Some(event.seq),
                         Some(if missing_e2ee_key {
                             "e2ee_key_missing"
-                        } else if retry_available {
+                        } else if matches!(retry_state, RequiredRetryState::RetrySoon(_)) {
                             "retry_required"
                         } else {
                             "send_failed"
@@ -4643,26 +4918,23 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&detail),
                     );
-                    if retry_available {
-                        let delay = if missing_e2ee_key {
-                            Duration::from_secs(5)
+                    if let RequiredRetryState::RetrySoon(delay) = retry_state {
+                        let wait = if missing_e2ee_key {
+                            delay.max(Duration::from_secs(5))
                         } else {
-                            Duration::from_secs(2)
+                            delay
                         };
-                        return (
-                            EventAction::Hold {
-                                retry_after: (!ctx.auth_revoked).then_some(delay),
-                            },
-                            claimed_attempt,
-                        );
+                        return ProcessResult::hold((!ctx.auth_revoked).then_some(wait));
                     }
-                    (EventAction::Advance, claimed_attempt)
+                    ProcessResult::advance()
                 }
             }
         }
         Some(BotOutcome::Notified) => {
             // Async webhook `202 {"accepted":true}` in Reply mode received `event.permit` and
-            // now owns the lease until it replies or calls `finish` directly.
+            // now owns the lease until it replies or calls `finish` directly. Do NOT suppress
+            // required turns here: the relay already marks the turn `claimed` while the lease is
+            // active, and if the async worker later fails via `Finish`, the daemon must retry.
             if let Ok(mut st) = shared.state.lock() {
                 let entry = st.bots.entry(bot_name.to_owned()).or_default();
                 entry.consecutive_failures = 0;
@@ -4688,17 +4960,10 @@ async fn process_bot_event(
                     Instant::now() + Duration::from_secs(spec.cooldown_secs),
                 );
             }
-            (EventAction::Advance, claimed_attempt)
+            ProcessResult::advance()
         }
         Some(BotOutcome::Ignore) => {
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                client.call(Action::Finish {
-                    permit,
-                    failed: false,
-                }),
-            )
-            .await;
+            let _ = finish_permit_with_retry(client, permit, false, shutdown_rx).await;
             if let Ok(mut st) = shared.state.lock() {
                 let entry = st.bots.entry(bot_name.to_owned()).or_default();
                 entry.consecutive_failures = 0;
@@ -4718,19 +4983,16 @@ async fn process_bot_event(
                 Some(started.elapsed().as_millis() as u64),
                 None,
             );
-            (EventAction::Advance, claimed_attempt)
+            // Relay records `last_error = "closed without reply; retry available"` when Finish
+            // closes a required turn without reply; `RetryRequired` clears `last_error` to NULL,
+            // which breaks suppression even when `--extend-deadline` is omitted.
+            ProcessResult::advance_suppressed(claimed_attempt, Some(true))
         }
         None => {
             // Release permit promptly on failure or shutdown; on clean shutdown use `failed: false`
             // so `SIGTERM`/`bot restart` never trips the relay's 2-failure circuit breaker.
-            let _ = tokio::time::timeout(
-                Duration::from_secs(2),
-                client.call(Action::Finish {
-                    permit,
-                    failed: !shutdown_aborted,
-                }),
-            )
-            .await;
+            let finish_ok =
+                finish_permit_with_retry(client, permit, !shutdown_aborted, shutdown_rx).await;
             if shutdown_aborted {
                 shared.persist_state_and_status();
                 shared.logger.log(
@@ -4744,18 +5006,17 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     None,
                 );
-                return (EventAction::Hold { retry_after: None }, claimed_attempt);
+                return ProcessResult::hold(None);
             }
             let paused = record_adapter_failure(shared, bot_name, spec, &last_err);
-            let retry_available = if is_required_turn {
-                match required_turn_retry_available(shared, ctx, &event.room, event.seq).await {
-                    Ok(avail) => avail,
-                    Err(retry_later) => retry_later,
-                }
+            let retry_state = if is_required_turn {
+                required_turn_retry_available(shared, ctx, &event.room, event.seq, finish_ok).await
             } else {
-                false
+                RequiredRetryState::Exhausted
             };
-            if !retry_available && let Ok(mut st) = shared.state.lock() {
+            if retry_state == RequiredRetryState::Exhausted
+                && let Ok(mut st) = shared.state.lock()
+            {
                 st.bots
                     .entry(bot_name.to_owned())
                     .or_default()
@@ -4770,7 +5031,7 @@ async fn process_bot_event(
                 Some(event.seq),
                 Some(if paused {
                     "paused"
-                } else if retry_available {
+                } else if matches!(retry_state, RequiredRetryState::RetrySoon(_)) {
                     "retry_required"
                 } else {
                     "exhausted"
@@ -4778,16 +5039,10 @@ async fn process_bot_event(
                 Some(started.elapsed().as_millis() as u64),
                 Some(&last_err),
             );
-            if retry_available {
-                return (
-                    EventAction::Hold {
-                        retry_after: (!paused && !ctx.auth_revoked)
-                            .then_some(Duration::from_secs(2)),
-                    },
-                    claimed_attempt,
-                );
+            if let RequiredRetryState::RetrySoon(delay) = retry_state {
+                return ProcessResult::hold((!paused && !ctx.auth_revoked).then_some(delay));
             }
-            (EventAction::Advance, claimed_attempt)
+            ProcessResult::advance()
         }
     }
 }
@@ -7455,6 +7710,349 @@ mod tests {
                 "burst message seq={s} must be answered cleanly under scoped per-room retry"
             );
         }
+
+        tx.send_replace(true);
+        daemon.await.unwrap().unwrap();
+        wh_srv.abort();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn round9_async_202_required_retry_ignore_reopen_without_deadline_and_coexisting_notify()
+    {
+        use std::sync::atomic::AtomicUsize;
+
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+
+        admin
+            .call(Action::Create {
+                room: "r9".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "r9".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join { room: "r9".into() })
+            .await
+            .unwrap();
+
+        // Track invocations for:
+        // - `async-202`: returns 202 {"accepted": true} on call 1 (and captures `permit`), then
+        //   returns 200 {"reply": "recovered-from-202"} on call 2 (R9A-1).
+        // - `ignore-then-reopen`: returns 200 {"ignore": true} on call 1, then 200
+        //   {"reply": "reopened-no-deadline"} on call 2 after RetryRequired without
+        //   --extend-deadline (R9A-4a).
+        // - `audit` Notify webhook sharing actor `bot` in room `r9` counts calls per seq (R9A-5).
+        let async_202_calls = Arc::new(AtomicUsize::new(0));
+        let ignore_calls = Arc::new(AtomicUsize::new(0));
+        let captured_permit: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+        let notify_seen: Arc<Mutex<HashMap<i64, usize>>> = Arc::new(Mutex::new(HashMap::new()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_addr = listener.local_addr().unwrap();
+        let a202 = Arc::clone(&async_202_calls);
+        let ign = Arc::clone(&ignore_calls);
+        let cap_p = Arc::clone(&captured_permit);
+        let n_seen = Arc::clone(&notify_seen);
+        let wh_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let a202 = Arc::clone(&a202);
+                let ign = Arc::clone(&ign);
+                let cap_p = Arc::clone(&cap_p);
+                let n_seen = Arc::clone(&n_seen);
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 4096];
+                    let header_end = loop {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let headers = String::from_utf8_lossy(&buf[..header_end]);
+                    let is_audit = headers.lines().next().unwrap_or("").contains("/audit");
+                    let content_len: usize = headers
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    while buf.len() < header_end + content_len {
+                        let Ok(n) = stream.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                    }
+                    let body: Value =
+                        serde_json::from_slice(&buf[header_end..]).unwrap_or_default();
+                    let seq = body["seq"].as_i64().unwrap_or(0);
+                    let text = body["text"].as_str().unwrap_or("");
+                    let (status, resp_body) = if is_audit {
+                        *n_seen.lock().unwrap().entry(seq).or_insert(0) += 1;
+                        ("200 OK", json!({"ok": true}))
+                    } else if text.contains("async-202") {
+                        let n = a202.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            if let Some(p) = body["permit"].as_str() {
+                                *cap_p.lock().unwrap() = Some(p.to_owned());
+                            }
+                            ("202 Accepted", json!({"accepted": true}))
+                        } else {
+                            ("200 OK", json!({"reply": format!("recovered-202:{seq}")}))
+                        }
+                    } else if text.contains("ignore-reopen") {
+                        let n = ign.fetch_add(1, Ordering::SeqCst);
+                        if n == 0 {
+                            ("200 OK", json!({"ignore": true}))
+                        } else {
+                            ("200 OK", json!({"reply": format!("reopened-no-ext:{seq}")}))
+                        }
+                    } else {
+                        ("200 OK", json!({"reply": format!("ok:{seq}")}))
+                    };
+                    let payload = resp_body.to_string();
+                    let raw = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len()
+                    );
+                    let _ = stream.write_all(raw.as_bytes()).await;
+                });
+            }
+        });
+
+        let mut cfg = BotConfigFile {
+            reconcile_interval_secs: Some(5),
+            ..Default::default()
+        };
+        // Notice lexicographical ordering: `audit` (Notify) runs BEFORE `responder` (Reply) on
+        // the SAME actor `bot` in the SAME room `r9` (R9A-5).
+        cfg.bots.insert(
+            "audit".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["r9".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Webhook {
+                    url: format!("http://{wh_addr}/audit"),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Notify),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 5,
+            },
+        );
+        cfg.bots.insert(
+            "responder".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["r9".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Webhook {
+                    url: format!("http://{wh_addr}/reply"),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 5,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let home_bg = relay.home.clone();
+        let daemon = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
+        });
+
+        // 1. R9A-1 & R9A-5: Required turn handed off to 202 async webhook -> async worker fails
+        // via Finish { failed: true } -> daemon MUST retry attempt 2 (not suppressed!) AND
+        // coexisting `audit` Notify bot MUST only receive the message ONCE.
+        let seq_202 = admin
+            .call(Action::Send {
+                room: "r9".into(),
+                text: "async-202 required".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: Some(vec!["bot".into()]),
+                no_require: false,
+                deadline: Some(300),
+                max_retries: Some(3),
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        let mut permit = None;
+        for _ in 0..80 {
+            if let Some(p) = captured_permit.lock().unwrap().clone() {
+                permit = Some(p);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let permit = permit.expect("async 202 webhook must receive active permit");
+        // Simulate async worker failing and releasing the permit -> relay resets turn to pending.
+        bot_client
+            .call(Action::Finish {
+                permit,
+                failed: true,
+            })
+            .await
+            .unwrap();
+        // Wait for cooldown (2s) + reconcile tick (5s) -> attempt 2 must succeed!
+        let mut recovered_202 = false;
+        for _ in 0..220 {
+            let hist = admin
+                .call(Action::History {
+                    room: "r9".into(),
+                    after: 0,
+                    thread: None,
+                })
+                .await
+                .unwrap();
+            if hist.as_array().unwrap().iter().any(|m| {
+                m["actor"] == "bot" && m["untrusted"]["text"] == format!("recovered-202:{seq_202}")
+            }) {
+                recovered_202 = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            recovered_202,
+            "Reply-mode 202 async webhook required turn must retry after async Finish(failed:true)"
+        );
+        assert_eq!(
+            notify_seen.lock().unwrap().get(&seq_202).copied(),
+            Some(1),
+            "coexisting Notify bot must not receive duplicate notifications when Reply bot retries"
+        );
+
+        // 2. R9A-4a: Required turn where adapter returns `Ignore` on attempt 1 -> admin calls
+        // `Action::RetryRequired` WITHOUT `--extend-deadline` -> daemon MUST retry and fulfill!
+        let seq_ign = admin
+            .call(Action::Send {
+                room: "r9".into(),
+                text: "ignore-reopen required".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: Some(vec!["bot".into()]),
+                no_require: false,
+                deadline: Some(300),
+                max_retries: Some(3),
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        for _ in 0..80 {
+            if ignore_calls.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(ignore_calls.load(Ordering::SeqCst), 1);
+        // Wait briefly for relay 2s cooldown before RetryRequired wakes the daemon.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        admin
+            .call(Action::RetryRequired {
+                room: "r9".into(),
+                seq: seq_ign,
+                actor: Some("bot".into()),
+                extend_deadline: None,
+            })
+            .await
+            .unwrap();
+        let mut reopened_ok = false;
+        for _ in 0..160 {
+            let hist = admin
+                .call(Action::History {
+                    room: "r9".into(),
+                    after: 0,
+                    thread: None,
+                })
+                .await
+                .unwrap();
+            if hist.as_array().unwrap().iter().any(|m| {
+                m["actor"] == "bot"
+                    && m["untrusted"]["text"] == format!("reopened-no-ext:{seq_ign}")
+            }) {
+                reopened_ok = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            reopened_ok,
+            "RetryRequired without --extend-deadline must break Ignore suppression via last_error=NULL"
+        );
 
         tx.send_replace(true);
         daemon.await.unwrap().unwrap();

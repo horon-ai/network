@@ -49,6 +49,15 @@ impl Agent {
     }
 
     pub async fn run(self, workdir: &Path, prompt: &str) -> Result<String> {
+        self.run_with_env(workdir, prompt, &[]).await
+    }
+
+    pub async fn run_with_env(
+        self,
+        workdir: &Path,
+        prompt: &str,
+        extra_env: &[(String, zeroize::Zeroizing<String>)],
+    ) -> Result<String> {
         // The fixed first line keeps a message from being read as a command.
         let message = format!(
             "Reply to the message below.\n\n{}",
@@ -62,7 +71,7 @@ impl Agent {
         }
         match self {
             Self::Horon => {
-                let mut command = command("horon-agent", workdir);
+                let mut command = command_with_env("horon-agent", workdir, extra_env);
                 command
                     .env("HORON_AGENT_MEMORY_BACKEND", "off")
                     .env("HORON_AGENT_DISABLE_CLAUDE_MCP", "1")
@@ -74,7 +83,7 @@ impl Agent {
                 parse_horon(&execute(command, b"").await?.text()?)
             }
             Self::Omp => {
-                let mut command = command("omp", workdir);
+                let mut command = command_with_env("omp", workdir, extra_env);
                 command
                     .args(["--print", "--mode", "text", "--no-session", "--no-title"])
                     .args(["--no-tools", "--no-lsp", "--no-extensions"])
@@ -82,7 +91,7 @@ impl Agent {
                 execute(command, message.as_bytes()).await?.text()
             }
             Self::Claude => {
-                let mut command = command("claude", workdir);
+                let mut command = command_with_env("claude", workdir, extra_env);
                 command
                     .args(["--print", "--output-format", "text", "--safe-mode"])
                     // The Read rule also covers `@file` attachments.
@@ -93,7 +102,7 @@ impl Agent {
                 execute(command, message.as_bytes()).await?.text()
             }
             Self::Codex => {
-                let mut command = command("codex", workdir);
+                let mut command = command_with_env("codex", workdir, extra_env);
                 command
                     .args(["exec", "--ephemeral", "--skip-git-repo-check"])
                     .args(["--ignore-user-config", "--ignore-rules", "--color", "never"])
@@ -117,7 +126,7 @@ impl Agent {
                 command.arg("-");
                 execute(command, message.as_bytes()).await?.text()
             }
-            Self::Omo => run_omo(workdir, &message).await,
+            Self::Omo => run_omo(workdir, &message, extra_env).await,
         }
     }
 }
@@ -138,7 +147,11 @@ fn is_blocked_env(name: &str) -> bool {
     })
 }
 
-fn command(program: &str, workdir: &Path) -> Command {
+fn command_with_env(
+    program: &str,
+    workdir: &Path,
+    extra_env: &[(String, zeroize::Zeroizing<String>)],
+) -> Command {
     let mut command = Command::new(program);
     command.current_dir(workdir);
     for (name, _) in std::env::vars_os() {
@@ -146,14 +159,23 @@ fn command(program: &str, workdir: &Path) -> Command {
             command.env_remove(name);
         }
     }
+    for (name, value) in extra_env {
+        if !is_blocked_env(name) {
+            command.env(name, value.as_str());
+        }
+    }
     command
 }
 
 /// `omo run --json` reports only a 200 character summary, so the reply is read
 /// from the stored session.
-async fn run_omo(workdir: &Path, message: &str) -> Result<String> {
+async fn run_omo(
+    workdir: &Path,
+    message: &str,
+    extra_env: &[(String, zeroize::Zeroizing<String>)],
+) -> Result<String> {
     let opencode_command = |program| {
-        let mut command = command(program, workdir);
+        let mut command = command_with_env(program, workdir, extra_env);
         command
             .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#)
             .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")

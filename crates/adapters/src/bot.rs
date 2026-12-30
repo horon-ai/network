@@ -50,7 +50,37 @@ const MIN_INBOX_DEDUP_WINDOW: u64 = 512 * 1024;
 const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
 const MAX_CONTEXT_MESSAGES: usize = 32;
 const MAX_TIMEOUT_SECS: u64 = 3600;
-const BASE_SUBPROCESS_ENV: [&str; 3] = ["PATH", "HOME", "SystemRoot"];
+#[cfg(windows)]
+const BASE_SUBPROCESS_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "SystemDrive",
+    "PATHEXT",
+    "WINDIR",
+];
+#[cfg(not(windows))]
+const BASE_SUBPROCESS_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
+
+const NETWORK_SUBPROCESS_ENV: &[&str] = &[
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "CURL_CA_BUNDLE",
+    "HTTP_PROXY",
+    "http_proxy",
+    "HTTPS_PROXY",
+    "https_proxy",
+    "ALL_PROXY",
+    "all_proxy",
+    "NO_PROXY",
+    "no_proxy",
+];
 
 const fn default_true() -> bool {
     true
@@ -208,7 +238,11 @@ impl BotSpec {
 #[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
 pub enum BotDriver {
     /// Built-in CLI assistant (`horon-agent`, `omp`, `claude`, `codex`, `omo`).
-    Builtin { kind: String },
+    Builtin {
+        kind: String,
+        #[serde(default)]
+        env: Vec<String>,
+    },
     /// Existing Horon NDJSON protocol v1 executable (with additive metadata fields).
     Ndjson {
         command: PathBuf,
@@ -308,6 +342,10 @@ pub struct BotEvent {
     /// can submit their own `Action::Send { permit }` or `Action::Finish { permit }`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub permit: Option<String>,
+    /// Present when re-delivering a required reply turn (e.g. `RetryRequired` or retroactive
+    /// `SetPolicy`) in `notify` mode so `Inbox` deduplication appends a new actionable line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_epoch: Option<String>,
 }
 
 /// Outcome returned by [`invoke_bot`].
@@ -646,11 +684,14 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
     );
 
     match &spec.driver {
-        BotDriver::Builtin { kind } => {
+        BotDriver::Builtin { kind, env } => {
             ensure!(
                 Agent::from_kind(kind).is_some(),
                 "bot `{name}` unknown built-in agent kind `{kind}`"
             );
+            for var in env {
+                validate_subprocess_env_name(var, name)?;
+            }
         }
         BotDriver::Ndjson {
             command, args, env, ..
@@ -779,7 +820,9 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
 pub fn required_env_vars(spec: &BotSpec) -> Vec<String> {
     let mut vars = Vec::new();
     match &spec.driver {
-        BotDriver::Builtin { .. } => {}
+        BotDriver::Builtin { env, .. } => {
+            vars.extend(env.iter().cloned());
+        }
         BotDriver::Ndjson { env, .. } | BotDriver::Command { env, .. } => {
             vars.extend(env.iter().cloned());
         }
@@ -955,6 +998,7 @@ pub fn preset_bot_in_home(
         "omp" | "horon-agent" | "claude" | "codex" | "omo" => base(
             BotDriver::Builtin {
                 kind: preset.to_owned(),
+                env: Vec::new(),
             },
             Some(ReplyMode::Reply),
             None,
@@ -1077,7 +1121,7 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
         Ok(())
     };
     match &spec.driver {
-        BotDriver::Builtin { kind } => {
+        BotDriver::Builtin { kind, .. } => {
             let agent = Agent::from_kind(kind).context("unknown built-in agent kind")?;
             let _ = format_bounded_text_prompt(event, agent.passes_prompt_as_argv())?;
         }
@@ -1169,11 +1213,17 @@ async fn invoke_inner(
 ) -> Result<BotOutcome> {
     let reply_mode = spec.effective_reply_mode();
     match &spec.driver {
-        BotDriver::Builtin { kind } => {
+        BotDriver::Builtin {
+            kind,
+            env: env_names,
+        } => {
             let agent = Agent::from_kind(kind).context("unknown built-in agent kind")?;
             let workdir = tempfile::tempdir().context("cannot create adapter working directory")?;
             let formatted = format_bounded_text_prompt(event, agent.passes_prompt_as_argv())?;
-            let text = agent.run(workdir.path(), &formatted).await?;
+            let extra_env = build_builtin_extra_env(env_names, env);
+            let text = agent
+                .run_with_env(workdir.path(), &formatted, &extra_env)
+                .await?;
             Ok(if reply_mode == ReplyMode::Notify {
                 BotOutcome::Notified
             } else {
@@ -1814,10 +1864,16 @@ fn append_inbox_event(
     // synchronized with daemon appends.
     acquire_bounded_lock(&file, path, cancel, deadline)?;
 
-    let delivery_id = format!(
-        "{}:{}:{}:{}",
-        event.room, event.seq, event.bot_actor, event.bot_name
-    );
+    let delivery_id = match event.retry_epoch.as_deref() {
+        Some(epoch) if !epoch.is_empty() => format!(
+            "{}:{}:{}:{}:req:{}",
+            event.room, event.seq, event.bot_actor, event.bot_name, epoch
+        ),
+        _ => format!(
+            "{}:{}:{}:{}",
+            event.room, event.seq, event.bot_actor, event.bot_name
+        ),
+    };
     let mut line = serde_json::to_string(&json!({
         "protocol": 1,
         "event": "message",
@@ -2112,6 +2168,39 @@ fn parse_env_value(raw: &str, line_no: usize) -> Result<Zeroizing<String>> {
         return Ok(out);
     }
     Ok(Zeroizing::new(raw.to_owned()))
+}
+
+/// Builds the bounded per-bot `extra_env` passed to `BotDriver::Builtin` subprocesses:
+/// 1) CA/proxy network variables from `SecretEnv` (`bot.env`) only when unset/empty in the parent
+///    process environment (preserving process-env precedence), and
+/// 2) explicitly allowlisted `env_names` resolved via `SecretEnv` (never `HORON_*`), preventing
+///    cross-bot secret leakage when multiple bots share one daemon process.
+pub(crate) fn build_builtin_extra_env(
+    env_names: &[String],
+    env: &SecretEnv,
+) -> Vec<(String, Zeroizing<String>)> {
+    let mut out: Vec<(String, Zeroizing<String>)> = Vec::new();
+    for &net_var in NETWORK_SUBPROCESS_ENV {
+        let process_has = std::env::var_os(net_var).is_some_and(|v| !v.is_empty());
+        if !process_has
+            && let Some(val) = env.vars.get(net_var)
+            && !val.trim().is_empty()
+        {
+            out.push((net_var.to_owned(), val.clone()));
+        }
+    }
+    for name in env_names {
+        if !is_blocked_env(name)
+            && let Some(val) = env.get(name)
+        {
+            if let Some(existing) = out.iter_mut().find(|(k, _)| k == name) {
+                existing.1 = val;
+            } else {
+                out.push((name.clone(), val));
+            }
+        }
+    }
+    out
 }
 
 fn build_subprocess_command(

@@ -12,7 +12,22 @@ use tokio::process::Command;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
-const BASE_ENV: [&str; 3] = ["PATH", "HOME", "SystemRoot"];
+#[cfg(windows)]
+const BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "SystemDrive",
+    "PATHEXT",
+    "WINDIR",
+];
+#[cfg(not(windows))]
+const BASE_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -119,7 +134,8 @@ pub(crate) async fn run(config: &Path, kind: &str, workdir: &Path, prompt: &str)
     let mut command = Command::new(&plugin.command);
     command.args(&plugin.args).current_dir(workdir).env_clear();
     for name in BASE_ENV
-        .into_iter()
+        .iter()
+        .copied()
         .chain(plugin.env.iter().map(String::as_str))
     {
         if !crate::bot::is_protected_horon_env(name)
