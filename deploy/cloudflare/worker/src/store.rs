@@ -912,10 +912,57 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     &[SqlVal::from(id.as_str())],
                 )?;
                 self.db.exec(
+                    "DELETE FROM room_keys WHERE recipient=?1 OR room IN (SELECT id FROM rooms WHERE owner=?1)",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                self.db.exec(
                     "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1)",
                     &[SqlVal::from(id.as_str())],
                 )?;
                 Ok(json!({"ok": true}))
+            }
+            Revoke { id } => {
+                self.admin()?;
+                valid_id(&id)?;
+                ensure!(id != "admin", "cannot revoke the administrator account");
+                let revoked_fp = format!("revoked:{id}:{}", hex::encode(&random_key()[..16]));
+                let updated = self
+                    .db
+                    .exec(
+                        "UPDATE actors SET fingerprint=?1, public_key=NULL, status='offline' WHERE id=?2 RETURNING id",
+                        &[
+                            SqlVal::from(revoked_fp.as_str()),
+                            SqlVal::from(id.as_str()),
+                        ],
+                    )?
+                    .optional()
+                    .is_some();
+                ensure!(updated, "unknown identity");
+                let rooms_rotated = self
+                    .db
+                    .exec(
+                        "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1) RETURNING id",
+                        &[SqlVal::from(id.as_str())],
+                    )?
+                    .rows
+                    .len();
+                self.db.exec(
+                    "DELETE FROM members WHERE actor=?1",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                self.db.exec(
+                    "DELETE FROM room_keys WHERE recipient=?1",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                self.db.exec(
+                    "DELETE FROM installed WHERE actor=?1",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                self.db.exec(
+                    "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}))
             }
             Agents { query } => {
                 let query = query.unwrap_or_default();
@@ -1058,6 +1105,12 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     _ => bail!("choose reader, writer or remove"),
                 };
                 ensure!(changed, "no such member");
+                if role == "remove" {
+                    self.db.exec(
+                        "DELETE FROM room_keys WHERE room=?1 AND recipient=?2",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
+                    )?;
+                }
                 self.db.exec(
                     "UPDATE rooms SET epoch=epoch+1 WHERE id=?1",
                     &[SqlVal::from(room.as_str())],
@@ -2234,5 +2287,31 @@ mod tests {
         let opened =
             CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&store_key, &snap).unwrap();
         assert!(!serde_json::to_string(&opened).unwrap().contains(secret));
+
+        // Revoking Alice removes her across all rooms, rotates epoch to 2, and blocks auth.
+        let (rev, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Revoke { id: "alice".into() },
+            now + 11,
+        );
+        assert_eq!(rev["result"]["revoked"], "alice");
+        assert_eq!(rev["result"]["rooms_rotated"], 1);
+        let (denied_alice, _) =
+            sealed_call(&store, &relay, &alice, "alice", Action::Rooms, now + 12);
+        assert!(denied_alice.get("error").is_some());
+        let (keys_after, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Keys {
+                room: "vault".into(),
+            },
+            now + 13,
+        );
+        assert_eq!(keys_after["result"]["epoch"], 2);
     }
 }

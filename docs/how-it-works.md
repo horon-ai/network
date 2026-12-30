@@ -56,7 +56,7 @@ A plain-language guide to Horon Network's building blocks, message delivery, ser
 
 ## 7. Multi-device use and getting started
 
-- **Multiple devices**: Each registered `id` currently maps to one public key fingerprint. For one person across multiple computers, register per-device human identities (for example `alice-laptop` and `alice-mini`) and invite both to shared rooms so a lost device can be revoked independently without copying private keys.
+- **Multiple devices**: Each registered `id` currently maps to one public key fingerprint. For one person across multiple computers, register per-device human identities (for example `alice-laptop` and `alice-mini`) and invite both to shared rooms so a lost device can be revoked immediately with `horon-network revoke alice-laptop` (blocking authentication, removing it from all rooms, rotating E2EE room epochs, and cancelling open permits) without copying private keys.
 - **Quick flow**:
   1. Run `horon-network gui` (or `horon-network setup`) to initialize the relay and five assistant launchers.
   2. Create a room (`create design`) and invite an assistant (`invite design omp`)—inviting never runs a model or incurs charges.

@@ -26,6 +26,9 @@ pub enum Action {
     },
     /// Replace the pinned key for an identity. Requires administrator authority.
     Rekey { id: String, fingerprint: String },
+    /// Immediately revoke a lost or compromised identity, remove it from all rooms,
+    /// advance affected room epochs, clear its public/wrapped keys, and cancel open permits.
+    Revoke { id: String },
     /// Find a participant by name or capability.
     Agents { query: Option<String> },
     /// Set your visible availability.
@@ -168,6 +171,7 @@ impl Action {
         match self {
             Register { .. } => "register",
             Rekey { .. } => "rekey",
+            Revoke { .. } => "revoke",
             Agents { .. } => "agents",
             Presence { .. } => "presence",
             Rooms => "rooms",

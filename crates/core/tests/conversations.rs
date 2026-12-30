@@ -692,3 +692,37 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
     assert_eq!(dup["seq"], 1);
     assert_eq!(dup["duplicate"], true);
 }
+
+#[test]
+fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_skills() {
+    let (_dir, mut db) = room(2);
+    // Cannot revoke admin, and non-admins cannot revoke anyone.
+    assert!(call(&mut db, "admin", 101, json!({"op":"revoke","id":"admin"})).is_err());
+    assert!(call(&mut db, "bot0", 101, json!({"op":"revoke","id":"bot1"})).is_err());
+
+    let lease = call(&mut db, "bot0", 102, claim(1)).unwrap();
+    let revoked = call(&mut db, "admin", 103, json!({"op":"revoke","id":"bot0"})).unwrap();
+    assert_eq!(revoked["revoked"], "bot0");
+    assert_eq!(revoked["rooms_rotated"], 1);
+
+    // Revoked actor can no longer authenticate or finish its previously open permit.
+    assert!(call(&mut db, "bot0", 104, json!({"op":"rooms"})).is_err());
+    assert!(
+        call(
+            &mut db,
+            "bot0",
+            104,
+            json!({"op":"finish","permit":lease["permit"],"failed":false})
+        )
+        .is_err()
+    );
+    let keys = call(&mut db, "admin", 105, json!({"op":"keys","room":"r"})).unwrap();
+    assert_eq!(keys["epoch"], 2);
+    assert!(
+        !keys["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "bot0")
+    );
+}

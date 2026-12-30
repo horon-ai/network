@@ -360,6 +360,11 @@ impl Client {
                 }
                 Ok(out)
             }
+            Action::Rekey { .. } | Action::Revoke { .. } => {
+                let out = self.raw_call(action).await?;
+                self.e2ee.lock().await.room_epoch.clear();
+                Ok(out)
+            }
             Action::Role { ref room, .. } | Action::Join { ref room } => {
                 let room_name = room.clone();
                 let out = self.raw_call(action).await?;

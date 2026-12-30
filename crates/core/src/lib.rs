@@ -5,7 +5,7 @@ mod policy;
 mod skills;
 pub use action::{Action, Request};
 use anyhow::{Context, Result, bail, ensure};
-use horon_network_crypto::{Public, WrappedRoomKey, derive, open, seal};
+use horon_network_crypto::{Public, WrappedRoomKey, derive, open, random_key, seal};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
@@ -391,9 +391,43 @@ impl ContextTx<'_> {
                 )?
                 .execute([&id])?;
                 db.prepare_cached(
+                    "DELETE FROM room_keys WHERE recipient=?1 OR room IN (SELECT id FROM rooms WHERE owner=?1)",
+                )?
+                .execute([&id])?;
+                db.prepare_cached(
                     "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1)",
                 )?
                 .execute([id])?;
+            }
+            Revoke { id } => {
+                self.admin()?;
+                valid_id(&id)?;
+                ensure!(id != "admin", "cannot revoke the administrator account");
+                let revoked_fp = format!("revoked:{id}:{}", hex::encode(&random_key()[..16]));
+                ensure!(
+                    db.prepare_cached(
+                        "UPDATE actors SET fingerprint=?1, public_key=NULL, status='offline' WHERE id=?2",
+                    )?
+                    .execute(params![revoked_fp, id])?
+                        == 1,
+                    "unknown identity"
+                );
+                let rooms_rotated = db
+                    .prepare_cached(
+                        "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1)",
+                    )?
+                    .execute([&id])?;
+                db.prepare_cached("DELETE FROM members WHERE actor=?1")?
+                    .execute([&id])?;
+                db.prepare_cached("DELETE FROM room_keys WHERE recipient=?1")?
+                    .execute([&id])?;
+                db.prepare_cached("DELETE FROM installed WHERE actor=?1")?
+                    .execute([&id])?;
+                db.prepare_cached(
+                    "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
+                )?
+                .execute([&id])?;
+                return Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}));
             }
             Agents { query } => {
                 let query = query.unwrap_or_default();
@@ -496,6 +530,10 @@ impl ContextTx<'_> {
                     _ => bail!("choose reader, writer or remove"),
                 };
                 ensure!(changed == 1, "no such member");
+                if role == "remove" {
+                    db.prepare_cached("DELETE FROM room_keys WHERE room=?1 AND recipient=?2")?
+                        .execute(params![room, peer])?;
+                }
                 db.prepare_cached("UPDATE rooms SET epoch=epoch+1 WHERE id=?1")?
                     .execute([&room])?;
                 db.prepare_cached(

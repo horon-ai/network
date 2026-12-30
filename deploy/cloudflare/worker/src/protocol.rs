@@ -55,6 +55,9 @@ pub enum Action {
         id: String,
         fingerprint: String,
     },
+    Revoke {
+        id: String,
+    },
     Agents {
         query: Option<String>,
     },
@@ -195,6 +198,7 @@ impl Action {
         match self {
             Register { .. } => "register",
             Rekey { .. } => "rekey",
+            Revoke { .. } => "revoke",
             Agents { .. } => "agents",
             Presence { .. } => "presence",
             Rooms => "rooms",

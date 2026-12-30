@@ -447,3 +447,131 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
         );
     }
 }
+
+#[tokio::test]
+async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let laptop_id = Identity::generate();
+    let bob_id = Identity::generate();
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    let laptop = Client::new(endpoint.clone(), "laptop".into(), laptop_id.clone()).unwrap();
+    let bob = Client::new(endpoint.clone(), "bob".into(), bob_id.clone()).unwrap();
+
+    for (name, id) in [("laptop", &laptop_id), ("bob", &bob_id)] {
+        admin
+            .call(Action::Register {
+                id: name.into(),
+                fingerprint: id.public().fingerprint(),
+                human: true,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+    for room in ["vault-a", "vault-b"] {
+        admin
+            .call(Action::Create {
+                room: room.into(),
+                e2ee: true,
+            })
+            .await
+            .unwrap();
+        for peer in ["laptop", "bob"] {
+            admin
+                .call(Action::Invite {
+                    room: room.into(),
+                    peer: peer.into(),
+                })
+                .await
+                .unwrap();
+        }
+        laptop
+            .call(Action::Join { room: room.into() })
+            .await
+            .unwrap();
+        bob.call(Action::Join { room: room.into() }).await.unwrap();
+    }
+
+    // Revoke the lost laptop across all rooms in one atomic admin call.
+    let revoked = admin
+        .call(Action::Revoke {
+            id: "laptop".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(revoked["revoked"], "laptop");
+    assert_eq!(revoked["rooms_rotated"], 2);
+    assert!(laptop.call(Action::Rooms).await.is_err());
+
+    // Remaining member Bob transparently receives the newly rotated epoch-2 key on send.
+    admin
+        .call(Action::Send {
+            room: "vault-a".into(),
+            text: "post-revoke-secret".into(),
+            parent: None,
+            id: Some("after-revoke-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    let bob_hist = bob
+        .call(Action::History {
+            room: "vault-a".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bob_hist[0]["epoch"], 2);
+    assert_eq!(bob_hist[0]["decrypted"], true);
+    assert_eq!(bob_hist[0]["untrusted"]["text"], "post-revoke-secret");
+
+    // Rotating Bob's identity purges stale wrapped keys so Bob's new keypair cleanly
+    // receives epoch-3 keys without choking on epoch-2 keys wrapped to his old X-Wing key.
+    let bob_new_id = Identity::generate();
+    admin
+        .call(Action::Rekey {
+            id: "bob".into(),
+            fingerprint: bob_new_id.public().fingerprint(),
+        })
+        .await
+        .unwrap();
+    assert!(bob.call(Action::Rooms).await.is_err());
+    let bob_new = Client::new(endpoint, "bob".into(), bob_new_id).unwrap();
+    bob_new.call(Action::Rooms).await.unwrap();
+    admin
+        .call(Action::Send {
+            room: "vault-a".into(),
+            text: "post-rekey-secret".into(),
+            parent: None,
+            id: Some("after-rekey-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    let bob_new_hist = bob_new
+        .call(Action::History {
+            room: "vault-a".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bob_new_hist[0]["decrypted"], false);
+    assert_eq!(bob_new_hist[1]["epoch"], 3);
+    assert_eq!(bob_new_hist[1]["decrypted"], true);
+    assert_eq!(bob_new_hist[1]["untrusted"]["text"], "post-rekey-secret");
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
