@@ -852,6 +852,13 @@ fn spawn_replacement(
     let log_path = {
         use std::os::unix::fs::OpenOptionsExt;
         let path = home.path("daemon-upgrade.log");
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "upgrade log path must be a regular non-symlink file: {}",
+                path.display()
+            );
+        }
         let file = OpenOptions::new()
             .create(true)
             .write(true)

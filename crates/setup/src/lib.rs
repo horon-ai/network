@@ -449,13 +449,7 @@ pub fn acquire_upgrade_lock(home: &Path) -> Result<File> {
     let (home, _) = absolute_home(home)?;
     create_private_dir(&home)?;
     let path = home.join("upgrade.lock");
-    let file = File::options()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
+    let file = open_private_lock(&path)?;
     file.try_lock()
         .context("another upgrade or rollback is already in progress")?;
     Ok(file)
@@ -731,16 +725,34 @@ pub(crate) fn managed(home: &Path, relative: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+fn open_private_lock(path: &Path) -> Result<File> {
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "lock path must be a regular non-symlink file: {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+    }
+    let mut options = File::options();
+    // Windows LockFileEx rejects an append-only handle.
+    options.create(true).read(true).write(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options
+        .open(path)
+        .with_context(|| format!("cannot open {}", path.display()))
+}
+
 fn lock(home: &Path) -> Result<File> {
     let path = home.join("setup.lock");
-    // Windows LockFileEx rejects an append-only handle.
-    let file = File::options()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&path)
-        .with_context(|| format!("cannot open {}", path.display()))?;
+    let file = open_private_lock(&path)?;
     file.lock()
         .with_context(|| format!("cannot lock {}", path.display()))?;
     Ok(file)

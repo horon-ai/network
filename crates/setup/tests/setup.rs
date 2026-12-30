@@ -358,5 +358,14 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
         };
         assert!(append_upgrade_audit(temp.path(), &event).is_err());
         assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+
+        // Upgrade lock refuses a symlinked lock path.
+        let lock_dir = tempfile::tempdir().unwrap();
+        let outside_lock = lock_dir.path().join("outside.lock");
+        fs::write(&outside_lock, "untouched").unwrap();
+        let lock_home = lock_dir.path().join("home");
+        fs::create_dir_all(&lock_home).unwrap();
+        std::os::unix::fs::symlink(&outside_lock, lock_home.join("upgrade.lock")).unwrap();
+        assert!(acquire_upgrade_lock(&lock_home).is_err());
     }
 }

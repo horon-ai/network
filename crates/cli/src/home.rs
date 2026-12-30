@@ -166,6 +166,18 @@ impl Home {
         Ok(json!({"pinned":fingerprint}))
     }
     fn exclusive(&self, name: &str) -> Result<File> {
+        let path = self.path(name);
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "lock file must be a regular non-symlink file: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+            }
+        }
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
@@ -173,7 +185,7 @@ impl Home {
             use std::os::unix::fs::OpenOptionsExt;
             options.mode(0o600);
         }
-        let file = options.open(self.path(name))?;
+        let file = options.open(&path)?;
         file.try_lock()
             .context("another operation holds the lock, stop the daemon before restoring")?;
         Ok(file)
@@ -458,6 +470,13 @@ impl Home {
         let log_path = {
             use std::os::unix::fs::OpenOptionsExt;
             let path = self.path("daemon-start.log");
+            if let Ok(meta) = fs::symlink_metadata(&path) {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "daemon log path must be a regular non-symlink file: {}",
+                    path.display()
+                );
+            }
             let file = OpenOptions::new()
                 .create(true)
                 .write(true)
