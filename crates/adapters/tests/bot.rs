@@ -1,8 +1,8 @@
 use horon_network_adapters::bot::{
     BotConfigFile, BotDriver, BotEvent, BotOutcome, BotSpec, CommandInputFormat, ContextMessage,
-    ReplyMode, SecretEnv, StartMode, TriggerMode, invoke_bot, load_bots_config,
-    parse_bots_config_bytes, preset_bot, preset_names, required_env_vars, sign_webhook_payload,
-    validate_bot_spec, validate_invocation,
+    ReplyMode, SecretEnv, StartMode, TriggerMode, invoke_bot, load_bots_config, preset_bot,
+    preset_names, required_env_vars, sign_webhook_payload, validate_bot_spec, validate_bots_config,
+    validate_invocation,
 };
 use serde_json::{Value, json};
 use std::{
@@ -138,7 +138,21 @@ async fn spawn_http_mock(
 fn shipped_bots_example_and_all_presets_validate_cleanly() {
     let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bots.example.json");
     let raw = std::fs::read(&example_path).unwrap();
-    let cfg: BotConfigFile = parse_bots_config_bytes(&raw).unwrap();
+    let cfg: BotConfigFile = {
+        let parsed: BotConfigFile = serde_json::from_slice(&raw).unwrap();
+        #[cfg(windows)]
+        let parsed = {
+            let mut parsed = parsed;
+            if let Some(muse) = parsed.bots.get_mut("muse")
+                && let BotDriver::Inbox { path, .. } = &mut muse.driver
+            {
+                *path = std::env::temp_dir().join("horon-muse-inbox.jsonl");
+            }
+            parsed
+        };
+        parsed
+    };
+    validate_bots_config(&cfg).unwrap();
     for expected in ["pickle", "grok-bot", "muse", "claude-duet", "omp-local"] {
         assert!(cfg.bots.contains_key(expected), "missing {expected}");
     }

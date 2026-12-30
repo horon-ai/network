@@ -1470,21 +1470,55 @@ async fn setup_bot_daemon_non_admin_home_cli_lifecycle_and_backward_compat() {
     assert_eq!(bridge_tmpl["preset"], "muse");
 
     cli_ok(&admin_home, &["create", "watchroom"]);
+    cli_ok(
+        &admin_home,
+        &["send", "watchroom", "realtime-watch-warmup", "--id", "w-0"],
+    );
     let mut watch_cmd = cli_cmd(&admin_home);
-    watch_cmd.args(["watch", "watchroom", "--after", "0"]);
-    let mut watch_child = ChildGuard::spawn(watch_cmd);
-    tokio::time::sleep(Duration::from_millis(250)).await;
+    watch_cmd
+        .args(["watch", "watchroom", "--after", "0"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut watch_raw = watch_cmd.spawn().expect("spawn watch");
+    let watch_stdout_pipe = watch_raw.stdout.take().unwrap();
+    let (line_tx, line_rx) = std::sync::mpsc::channel::<String>();
+    std::thread::spawn(move || {
+        use std::io::{BufRead, BufReader};
+        for line in BufReader::new(watch_stdout_pipe)
+            .lines()
+            .map_while(Result::ok)
+        {
+            if line_tx.send(line).is_err() {
+                break;
+            }
+        }
+    });
+    let mut watch_child = ChildGuard(Some(watch_raw));
+    // Wait deterministically for initial catchup line so we know `/v1/events` is connected.
+    let first_line = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("watch must print warmup message after connecting");
+    assert!(first_line.contains("realtime-watch-warmup"), "{first_line}");
+
+    // Now send a live message and verify `watch` pushes it promptly without fixed sleeps.
+    let push_started = Instant::now();
     cli_ok(
         &admin_home,
         &["send", "watchroom", "realtime-watch-probe", "--id", "w-1"],
     );
-    tokio::time::sleep(Duration::from_millis(250)).await;
-    let watch_out = watch_child.stop_cleanly().unwrap();
-    let watch_stdout = String::from_utf8_lossy(&watch_out.stdout);
+    let second_line = line_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("watch must receive live push message promptly");
     assert!(
-        watch_stdout.contains("realtime-watch-probe"),
-        "upgraded `watch` must deliver via /v1/events push; got: {watch_stdout}"
+        second_line.contains("realtime-watch-probe"),
+        "{second_line}"
     );
+    eprintln!(
+        "[E2E latency] watch /v1/events push delivery={}ms",
+        push_started.elapsed().as_millis()
+    );
+    watch_child.stop_cleanly();
 
     // 6. `horon-network uninstall` stops relay and cleans managed files without deleting keys.
     let uninst_all = cli_ok(&admin_home, &["uninstall"]);
@@ -1633,18 +1667,27 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
     }
     assert!(saw_unauth, "revoked bot must pause immediately");
 
-    // Clean SIGTERM shutdown marks bot-status.json running=false and exits 0 on Unix.
-    let output = daemon.stop_cleanly().unwrap();
+    // Clean SIGTERM shutdown marks bot-status.json running=false and exits 0 on Unix;
+    // on Windows TerminateProcess releases bot-daemon.lock so `bot status` reports running=false.
     #[cfg(unix)]
-    assert!(
-        output.status.success(),
-        "SIGTERM should exit cleanly: {:?}",
-        output.status
-    );
-    let final_st: Value =
-        serde_json::from_str(&fs::read_to_string(relay.home.join("bot-status.json")).unwrap())
-            .unwrap();
-    assert_eq!(final_st["running"], false);
+    {
+        let output = daemon.stop_cleanly().unwrap();
+        assert!(
+            output.status.success(),
+            "SIGTERM should exit cleanly: {:?}",
+            output.status
+        );
+        let final_st: Value =
+            serde_json::from_str(&fs::read_to_string(relay.home.join("bot-status.json")).unwrap())
+                .unwrap();
+        assert_eq!(final_st["running"], false);
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = daemon.stop_cleanly();
+        let st = cli_ok_async(&relay.home, &["bot", "status"]).await;
+        assert_eq!(st["running"], false);
+    }
 
     // Rekey actor -> live bot stream closes immediately with 4003 Unauthorized and pauses bot.
     let rekey_key = relay.register_agent("rekeybot").await;

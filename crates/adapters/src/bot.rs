@@ -715,6 +715,17 @@ pub const fn preset_names() -> &'static [&'static str] {
     ]
 }
 
+fn default_plugin_path(name: &str) -> PathBuf {
+    #[cfg(windows)]
+    {
+        PathBuf::from(format!(r"C:\Program Files\horon-network\{name}.exe"))
+    }
+    #[cfg(not(windows))]
+    {
+        PathBuf::from(format!("/usr/local/bin/{name}"))
+    }
+}
+
 /// Builds a ready-to-customize `(bot_name, BotSpec)` preset for the named bot or driver.
 pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(String, BotSpec)> {
     validate_identifier(actor, "bot actor")?;
@@ -764,7 +775,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "muse" => base(
             BotDriver::Inbox {
-                path: PathBuf::from("/tmp/horon-muse-inbox.jsonl"),
+                path: std::env::temp_dir().join("horon-muse-inbox.jsonl"),
                 wake_command: None,
                 wake_args: Vec::new(),
                 wake_env: Vec::new(),
@@ -829,7 +840,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "ndjson" => base(
             BotDriver::Ndjson {
-                command: PathBuf::from("/usr/local/bin/horon-bot-ndjson"),
+                command: default_plugin_path("horon-bot-ndjson"),
                 args: Vec::new(),
                 env: Vec::new(),
             },
@@ -838,7 +849,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "command" => base(
             BotDriver::Command {
-                command: PathBuf::from("/usr/local/bin/horon-bot-cmd"),
+                command: default_plugin_path("horon-bot-cmd"),
                 args: Vec::new(),
                 env: Vec::new(),
                 input_format: CommandInputFormat::Text,
@@ -848,7 +859,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "inbox" => base(
             BotDriver::Inbox {
-                path: PathBuf::from("/tmp/horon-bot-inbox.jsonl"),
+                path: std::env::temp_dir().join("horon-bot-inbox.jsonl"),
                 wake_command: None,
                 wake_args: Vec::new(),
                 wake_env: Vec::new(),

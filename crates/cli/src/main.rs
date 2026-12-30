@@ -775,29 +775,46 @@ async fn execute(
             let mut polling_only = false;
             let mut delay = 1u64;
 
+            enum WatchDrainError {
+                Fatal(anyhow::Error),
+                Transient,
+            }
+
             async fn drain_watch_room(
                 client: &Client,
                 room: &str,
                 after: &mut i64,
                 compact: bool,
-            ) -> Result<()> {
+            ) -> std::result::Result<(), WatchDrainError> {
                 loop {
-                    let page = client
+                    let page = match client
                         .call(Action::History {
                             room: room.to_owned(),
                             after: *after,
                             thread: None,
                         })
-                        .await?;
-                    let rows = page.as_array().context("invalid history")?;
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) if e.is::<Rejected>() => return Err(WatchDrainError::Fatal(e)),
+                        Err(_) => return Err(WatchDrainError::Transient),
+                    };
+                    let rows = page
+                        .as_array()
+                        .context("invalid history")
+                        .map_err(WatchDrainError::Fatal)?;
                     let full_page = rows.len() >= 32;
                     for msg in rows {
-                        let seq = msg["seq"].as_i64().context("no cursor")?;
-                        ensure!(
-                            seq > *after,
-                            "relay returned non-monotonic message cursor {seq} <= {}",
-                            *after
-                        );
+                        let seq = msg["seq"]
+                            .as_i64()
+                            .context("no cursor")
+                            .map_err(WatchDrainError::Fatal)?;
+                        if seq <= *after {
+                            return Err(WatchDrainError::Fatal(anyhow::anyhow!(
+                                "relay returned non-monotonic message cursor {seq} <= {}",
+                                *after
+                            )));
+                        }
                         *after = seq;
                         print_result(msg.clone(), compact);
                     }
@@ -815,8 +832,8 @@ async fn execute(
                     };
                     match response {
                         Ok(()) => delay = 1,
-                        Err(e) if e.is::<Rejected>() => return Err(e),
-                        Err(_) => {
+                        Err(WatchDrainError::Fatal(e)) => return Err(e),
+                        Err(WatchDrainError::Transient) => {
                             delay = (delay * 2).min(30);
                             eprintln!("relay unavailable, retrying in {delay}s from {after}");
                         }
@@ -834,7 +851,6 @@ async fn execute(
                 };
                 match connect {
                     Ok((_, mut stream)) => {
-                        delay = 1;
                         let catchup = tokio::select! {
                             _ = tokio::signal::ctrl_c() => {
                                 stream.close().await;
@@ -842,12 +858,25 @@ async fn execute(
                             }
                             r = drain_watch_room(&client, &room, &mut after, compact) => r,
                         };
-                        if let Err(e) = catchup
-                            && e.is::<Rejected>()
-                        {
-                            stream.close().await;
-                            return Err(e);
+                        match catchup {
+                            Ok(()) => delay = 1,
+                            Err(WatchDrainError::Fatal(e)) => {
+                                stream.close().await;
+                                return Err(e);
+                            }
+                            Err(WatchDrainError::Transient) => {
+                                stream.close().await;
+                                delay = (delay * 2).min(30);
+                                eprintln!("relay unavailable, retrying in {delay}s from {after}");
+                                tokio::select! {
+                                    _ = tokio::signal::ctrl_c() => break 'outer,
+                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                                }
+                                continue;
+                            }
                         }
+
+                        let mut need_backoff = false;
                         loop {
                             let ev = tokio::select! {
                                 _ = tokio::signal::ctrl_c() => {
@@ -858,28 +887,46 @@ async fn execute(
                             };
                             match ev {
                                 Ok(RelayPushEvent::Message { room: r, .. }) if r == room => {
-                                    match drain_watch_room(&client, &room, &mut after, compact)
-                                        .await
-                                    {
+                                    let res = tokio::select! {
+                                        _ = tokio::signal::ctrl_c() => {
+                                            stream.close().await;
+                                            break 'outer;
+                                        }
+                                        r = drain_watch_room(&client, &room, &mut after, compact) => r,
+                                    };
+                                    match res {
                                         Ok(()) => {}
-                                        Err(e) if e.is::<Rejected>() => {
+                                        Err(WatchDrainError::Fatal(e)) => {
                                             stream.close().await;
                                             return Err(e);
                                         }
-                                        Err(_) => break,
+                                        Err(WatchDrainError::Transient) => {
+                                            stream.close().await;
+                                            need_backoff = true;
+                                            break;
+                                        }
                                     }
                                 }
                                 Ok(RelayPushEvent::RoomsChanged { .. })
                                 | Ok(RelayPushEvent::Resync) => {
-                                    match drain_watch_room(&client, &room, &mut after, compact)
-                                        .await
-                                    {
+                                    let res = tokio::select! {
+                                        _ = tokio::signal::ctrl_c() => {
+                                            stream.close().await;
+                                            break 'outer;
+                                        }
+                                        r = drain_watch_room(&client, &room, &mut after, compact) => r,
+                                    };
+                                    match res {
                                         Ok(()) => {}
-                                        Err(e) if e.is::<Rejected>() => {
+                                        Err(WatchDrainError::Fatal(e)) => {
                                             stream.close().await;
                                             return Err(e);
                                         }
-                                        Err(_) => break,
+                                        Err(WatchDrainError::Transient) => {
+                                            stream.close().await;
+                                            need_backoff = true;
+                                            break;
+                                        }
                                     }
                                 }
                                 Ok(RelayPushEvent::Message { .. }) => {}
@@ -890,7 +937,20 @@ async fn execute(
                                 Err(EventStreamError::Unauthorized(reason)) => {
                                     return Err(Rejected(reason).into());
                                 }
-                                Err(_) => break,
+                                Err(_) => {
+                                    need_backoff = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if need_backoff {
+                            delay = (delay * 2).min(30);
+                            eprintln!(
+                                "relay stream interrupted, retrying in {delay}s from {after}"
+                            );
+                            tokio::select! {
+                                _ = tokio::signal::ctrl_c() => break 'outer,
+                                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
                             }
                         }
                     }
