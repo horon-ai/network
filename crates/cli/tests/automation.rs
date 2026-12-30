@@ -799,7 +799,7 @@ fn e2ee_adapter_built_in_isolation_and_mcp_work_end_to_end() {
     let stub_dir = tempfile::tempdir().unwrap();
     let omp_stdin_capture = stub_dir.path().join("omp-stdin.txt");
     let omo_cleanup_marker = stub_dir.path().join("omo-deleted.flag");
-    let env_guard = r#"[ -z "${HORON_NETWORK_SECRET:-}" ] && [ -z "${HORON_RELAY_STORE_KEY:-}" ] && [ -z "${HORON_RELEASE_SIGNING_KEY:-}" ] || { echo leaked-secret >&2; exit 9; }"#;
+    let env_guard = r#"[ -z "${HORON_NETWORK_SECRET:-}" ] && [ -z "${HORON_RELAY_STORE_KEY:-}" ] && [ -z "${HORON_RELEASE_SIGNING_KEY:-}" ] && [ -z "${HORON_STORE_KEY:-}" ] && [ -z "${HORON_ADMIN_FINGERPRINT:-}" ] && [ -z "${HORON_BACKUP_RETENTION:-}" ] || { echo leaked-secret >&2; exit 9; }"#;
 
     let write_stub = |name: &str, body: &str| {
         let path = stub_dir.path().join(name);
@@ -845,6 +845,9 @@ fi"#,
             .env("HORON_NETWORK_SECRET", "must-not-leak-1")
             .env("HORON_RELAY_STORE_KEY", "must-not-leak-2")
             .env("HORON_RELEASE_SIGNING_KEY", "must-not-leak-3")
+            .env("HORON_STORE_KEY", "must-not-leak-4")
+            .env("HORON_ADMIN_FINGERPRINT", "must-not-leak-5")
+            .env("HORON_BACKUP_RETENTION", "must-not-leak-6")
             .env("OMP_STDIN_CAPTURE", &omp_stdin_capture)
             .env("OMO_CLEANUP_MARKER", &omo_cleanup_marker)
             .args(["--as", actor, "adapter", kind, "vault", &parent.to_string()])
@@ -911,10 +914,20 @@ fi"#,
     );
     assert_eq!(zero_parent["result"]["isError"], true);
 
-    let mcp_reply = rpc(
+    // NUL-containing MCP send fails before reserving the single per-parent permit for m5.
+    let nul_send = rpc(
         &mut stdin,
         &mut stdout,
         3,
+        "tools/call",
+        json!({"name": "send", "arguments": {"room": "vault", "parent": m5, "text": "bad\0nul"}}),
+    );
+    assert_eq!(nul_send["result"]["isError"], true);
+
+    let mcp_reply = rpc(
+        &mut stdin,
+        &mut stdout,
+        4,
         "tools/call",
         json!({"name": "send", "arguments": {"room": "vault", "parent": m5, "text": "MCP-E2EE-REPLY-994"}}),
     );

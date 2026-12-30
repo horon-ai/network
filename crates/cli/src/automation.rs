@@ -59,7 +59,7 @@ pub async fn adapter(
         r=tokio::time::timeout(Duration::from_secs(90),horon_network_adapters::run(&config,kind,prompt))=>r.context("agent timeout").and_then(|v|v),
     };
     let result = match answer {
-        Ok(text) if text.len() <= 8192 => {
+        Ok(text) if text.len() <= 8192 && !text.contains('\0') => {
             client
                 .call(response(room.into(), parent, text, permit.clone()))
                 .await
@@ -139,7 +139,7 @@ async fn handle(home: &Home, client: &Client, name: &str, args: Value) -> Result
             let parent = parent()?;
             let text = s("text")?;
             ensure!(
-                !text.trim().is_empty() && text.len() <= 8192,
+                !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
                 "invalid message length"
             );
             let permit = reserve(client, room, parent, "reply").await?;
