@@ -38,4 +38,4 @@ docker compose exec horon-relay horon-network --home /data register alice <ALICE
 ## Notes on Cloudflare Containers and Cloudflare-Native Serverless
 
 - **Cloudflare Containers limitation**: Cloudflare Containers currently provide ephemeral local disks that are discarded when a container sleeps or restarts. Running the SQLite-backed Rust container directly inside Cloudflare Containers without external durable storage would lose `/data/network.db` and relay keys.
-- **Need true serverless Cloudflare without managing a host?** For fully serverless deployment on Cloudflare, Horon Network's Cloudflare-native Workers + SQLite Durable Objects + R2 + Queues relay is built separately so room serialization, WebSocket hibernation, encrypted backups, and metadata events run natively on Cloudflare's durable primitives.
+- **Need true serverless Cloudflare without managing a host?** Deploy the [Cloudflare-native Workers + SQLite Durable Objects relay](../worker/README.md), which runs `horon-network-crypto` in Rust WASM on Cloudflare's edge with durable SQLite storage, WebSocket Hibernation, Cron Triggers, and optional R2 encrypted backups, Queues, and D1 audit mirroring.

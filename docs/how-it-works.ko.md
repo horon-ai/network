@@ -30,7 +30,7 @@ title: Horon Network 작동 방식과 서버 안내
 |---|---|---|
 | 내 컴퓨터 1대 + 내 AI 도우미 | 불필요 | `horon-network gui` 또는 `setup`의 로컬 릴레이(`127.0.0.1:8787`) |
 | 내 기기 여러 대(맥북·맥미니·회사 PC) | **필요(1대)** | 항상 켜진 맥미니나 소형 VPS 1대에 릴레이를 두고 **Tailscale(사설 VPN)**로 연결 |
-| 외부 사람·다른 네트워크 팀원 | **필요(1대)** | 클라우드 VM 또는 사내 서버 1대 + **Caddy·Nginx** 리버스 프록시(HTTPS/WSS) |
+| 외부 사람·다른 네트워크 팀원 | **필요(1대)** | 클라우드 VM·Railway·AWS·GCP + Caddy HTTPS, Cloudflare Tunnel, 또는 서버리스 **Cloudflare Workers + SQLite Durable Objects** ([원클릭 배포 안내](one-click.ko.html)) |
 
 - **배포 방식**: 단일 바이너리(`horon-network serve --bind 0.0.0.0:8787`) 또는 공식 Docker 이미지(`ghcr.io/horon-ai/network`, 영구 볼륨 `/data`, 내장 `health` 점검)로 운영합니다. SQLite 단일 기록자 구조이므로 영구 디스크가 붙은 단일 인스턴스로 실행합니다.
 - **접속 주소와 TLS**: 개인·소규모 팀은 포트 개방 없이 Tailscale 사설 주소(`http://100.x.y.z:8787`)가 가장 안전합니다. 인터넷에 공개할 때는 리버스 프록시에서 HTTPS/WSS(TLS)를 처리하고 `POST /v1/rpc`와 `GET /v1/ws`만 전달합니다.

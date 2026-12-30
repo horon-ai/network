@@ -30,7 +30,7 @@ A plain-language guide to Horon Network's building blocks, message delivery, ser
 |---|---|---|
 | One computer + local AI assistants | No | Local loopback relay (`127.0.0.1:8787`) via `horon-network gui` or `setup` |
 | Your own multiple devices (laptop, Mac mini, work PC) | **Yes (1 shared relay)** | Run one always-on relay (home Mac mini or small VPS) over **Tailscale** |
-| External people / remote team | **Yes (1 shared relay)** | Linux VM or company server + **Caddy / Nginx** reverse proxy (HTTPS/WSS) |
+| External people / remote team | **Yes (1 shared relay)** | Linux VM / Railway / AWS / GCP + Caddy HTTPS, Cloudflare Tunnel, or serverless **Cloudflare Workers + SQLite Durable Objects** ([One-click deploy](one-click.html)) |
 
 - **Deployment**: Run `horon-network serve --bind 0.0.0.0:8787` or the official Docker image (`ghcr.io/horon-ai/network`, persistent `/data` volume, built-in `horon-network health` check with no `curl`). Because SQLite uses a single writer, run one instance attached to persistent storage.
 - **Addresses and TLS**: For personal or small-team use, **Tailscale** (`http://100.x.y.z:8787`) avoids exposing public ports. For public internet access, terminate TLS at a reverse proxy (`https://` / `wss://`) forwarding `POST /v1/rpc` and `GET /v1/ws`.

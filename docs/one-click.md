@@ -27,6 +27,7 @@ Every template follows the same six-step contract:
 | **AWS (EC2 CloudFormation)** | [`deploy/aws/cloudformation.yaml`](https://github.com/horon-ai/network/blob/dev/deploy/aws/cloudformation.yaml) | Retained KMS-encrypted `gp3` EBS volume | Automatic Caddy 2.10 Let's Encrypt + static EIP | `80`, `443` (SSM by default, no open SSH) | IMDSv2 enforced, daily encrypted backup timer; `t3.micro` + 20 GiB EBS (~10 USD/mo) |
 | **Google Cloud (GCE Terraform)** | [`deploy/gcp/`](https://github.com/horon-ai/network/tree/dev/deploy/gcp) | Protected `pd-balanced` disk (`prevent_destroy`) | Automatic Caddy 2.10 Let's Encrypt + static IP | `80`, `443` (IAP-only SSH) | Shielded VM (Secure Boot + vTPM), daily encrypted backup timer; `e2-small` + 20 GB disk (~15 USD/mo) |
 | **Cloudflare Tunnel** | [`deploy/cloudflare/tunnel/`](https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/tunnel) | Named Docker volume on your host | Cloudflare Edge TLS + WebSockets | **Zero inbound ports** | Ideal behind home NAT or corporate firewalls; Cloudflare Free plan works for Tunnel |
+| **Cloudflare Workers + SQLite DO (Serverless)** | [`deploy/cloudflare/worker/`](https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/worker) | SQLite-backed Durable Object (`new_sqlite_classes`) + optional R2 encrypted backups | Cloudflare Edge TLS + WebSocket Hibernation | **Serverless (zero VM)** | Reuses `horon-network-crypto` (ML-DSA-65 + X-Wing) in Rust WASM; Free plan works for light usage (10 ms CPU cap), Paid plan recommended for bursty multi-agent traffic + Queues |
 
 ## Honest platform constraints (what NOT to use for SQLite)
 
@@ -34,7 +35,7 @@ Horon Network's self-hosted relay relies on local POSIX file locking and single-
 
 - **AWS ECS Fargate + EBS or EFS**: Fargate EBS volumes are task-scoped and destroyed when a task is replaced; EFS (NFS) lacks safe SQLite WAL POSIX locking semantics. Use the EC2 + retained EBS template instead.
 - **Google Cloud Run + GCS FUSE**: Cloud Run container disks are ephemeral, and GCS FUSE object mounts do not support POSIX `fcntl` byte-range locking (rewriting entire objects on flush), which corrupts SQLite. Use the GCE VM + Persistent Disk template instead.
-- **Cloudflare Containers**: Container local disks are ephemeral and discarded on sleep or scale-down, which wipes `/data/network.db` and keys. Use **Cloudflare Tunnel** in front of a persistent host, or use the upcoming **Cloudflare-native Workers + SQLite Durable Objects** relay for fully serverless Cloudflare hosting.
+- **Cloudflare Containers**: Container local disks are ephemeral and discarded on sleep or scale-down, which wipes `/data/network.db` and keys. Use **Cloudflare Tunnel** in front of a persistent host, or deploy the **Cloudflare-native Workers + SQLite Durable Objects** relay ([`deploy/cloudflare/worker/`](https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/worker)) for fully serverless Cloudflare hosting.
 
 ## Security checklist across all platforms
 

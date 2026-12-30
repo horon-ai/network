@@ -173,7 +173,8 @@ jobs:
             scripts/tag-release.sh \
             deploy/docker-compose/backup.sh \
             deploy/railway/setup-railway.sh \
-            deploy/gcp/startup.sh
+            deploy/gcp/startup.sh \
+            deploy/cloudflare/worker/setup-secrets.sh
           jq --exit-status '
             .build.builder == "DOCKERFILE" and
             .build.dockerfilePath == "Dockerfile" and
@@ -200,6 +201,54 @@ jobs:
           terraform fmt -check -recursive deploy/gcp
           terraform -chdir=deploy/gcp init -backend=false -input=false
           terraform -chdir=deploy/gcp validate
+
+  cloudflare-worker:
+    name: Cloudflare Workers Rust WASM relay
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: deploy/cloudflare/worker
+      - name: Lint and test Cloudflare relay store natively
+        run: |
+          set -euo pipefail
+          cargo fmt --manifest-path deploy/cloudflare/worker/Cargo.toml --check
+          cargo clippy --manifest-path deploy/cloudflare/worker/Cargo.toml --all-targets -- -D warnings
+          cargo test --manifest-path deploy/cloudflare/worker/Cargo.toml
+      - name: Check and clippy wasm32-unknown-unknown Worker target
+        run: |
+          set -euo pipefail
+          cargo check --manifest-path deploy/cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown
+          cargo clippy --manifest-path deploy/cloudflare/worker/Cargo.toml --target wasm32-unknown-unknown -- -D warnings
+      - name: Build Cloudflare Workers WASM bundle with worker-build
+        run: |
+          set -euo pipefail
+          cargo install --locked worker-build --version 0.10.0
+          cd deploy/cloudflare/worker
+          worker-build --release
+          wasm_file=$(find build -maxdepth 2 -name '*.wasm' | head -n 1)
+          test -n "$wasm_file"
+          raw_bytes=$(wc -c < "$wasm_file")
+          gzip_bytes=$(gzip -c "$wasm_file" | wc -c)
+          {
+            echo '### Cloudflare Workers WASM Bundle'
+            echo "- Raw WASM: **${raw_bytes}** bytes"
+            echo "- Gzipped WASM: **${gzip_bytes}** bytes (Workers Free limit: 3,145,728 bytes)"
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cloudflare-worker-bundle
+          path: deploy/cloudflare/worker/build
+          if-no-files-found: error
 
   benchmark:
     name: Release benchmark and binary size

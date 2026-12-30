@@ -27,6 +27,7 @@ Docker Compose, Railway, AWS, Google Cloud, Cloudflare Tunnel 어디서든 같�
 | **AWS (EC2 CloudFormation)** | [`deploy/aws/cloudformation.yaml`](https://github.com/horon-ai/network/blob/dev/deploy/aws/cloudformation.yaml) | 삭제 방지(`Retain`) 암호화 `gp3` EBS | Caddy 2.10 자동 Let's Encrypt + 고정 EIP | `80`, `443` (기본 SSH 닫힘, SSM 사용) | IMDSv2 강제, 일일 암호화 백업 타이머 포함, `t3.micro` + 20 GiB EBS 기준 월 약 10달러 수준 |
 | **Google Cloud (GCE Terraform)** | [`deploy/gcp/`](https://github.com/horon-ai/network/tree/dev/deploy/gcp) | 삭제 보호(`prevent_destroy`) `pd-balanced` | Caddy 2.10 자동 Let's Encrypt + 고정 IP | `80`, `443` (IAP 전용 SSH) | Shielded VM(Secure Boot + vTPM), 일일 암호화 백업 타이머 포함, `e2-small` + 20 GB 디스크 기준 월 약 15달러 수준 |
 | **Cloudflare Tunnel** | [`deploy/cloudflare/tunnel/`](https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/tunnel) | 내 호스트 Docker 명명 볼륨 | Cloudflare Edge TLS + WebSocket | **인바운드 포트 0개** | 집·사내 NAT 뒤 장비에 적합, Cloudflare 무료 플랜에서 Tunnel 사용 가능 |
+| **Cloudflare Workers + SQLite DO (서버리스)** | [`deploy/cloudflare/worker/`](https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/worker) | SQLite Durable Object (`new_sqlite_classes`) + 선택 R2 암호화 백업 | Cloudflare Edge TLS + WebSocket Hibernation | **서버리스 (VM 없음)** | `horon-network-crypto`(ML-DSA-65 + X-Wing)를 Rust WASM으로 직접 실행, 가벼운 사용은 무료 플랜 가능(10ms CPU 상한), 다중 에이전트·Queues는 Paid 플랜 권장 |
 
 ## SQLite 기반 컨테이너를 쓰면 안 되는 환경 (정직한 제약 안내)
 
@@ -34,7 +35,7 @@ Docker Compose, Railway, AWS, Google Cloud, Cloudflare Tunnel 어디서든 같�
 
 - **AWS ECS Fargate + EBS 또는 EFS**: Fargate EBS 볼륨은 태스크가 교체될 때 삭제되며, EFS(NFS)는 SQLite WAL에 안전한 로컬 POSIX 파일 잠금을 보장하지 못합니다. AWS에서는 EC2 + 삭제 보호 EBS 템플릿을 사용하세요.
 - **Google Cloud Run + GCS FUSE**: Cloud Run 컨테이너 디스크는 재시작·축소 시 사라지며, GCS FUSE 객체 마운트는 POSIX `fcntl` 바이트 범위 잠금을 지원하지 않고 flush마다 전체 객체를 덮어써 SQLite를 손상시킵니다. GCP에서는 GCE VM + 영구 디스크 템플릿을 사용하세요.
-- **Cloudflare Containers**: 로컬 디스크가 비영구적이라 컨테이너가 슬립되거나 재시작되면 `/data/network.db`와 키가 사라집니다. Cloudflare에서는 영구 호스트 앞단의 **Cloudflare Tunnel**을 쓰거나, Cloudflare 영구 서비스(Workers + SQLite Durable Objects)로 구현되는 네이티브 서버리스 릴레이를 사용하세요.
+- **Cloudflare Containers**: 로컬 디스크가 비영구적이라 컨테이너가 슬립되거나 재시작되면 `/data/network.db`와 키가 사라집니다. Cloudflare에서는 영구 호스트 앞단의 **Cloudflare Tunnel**을 쓰거나, 서버리스 전용 **Cloudflare Workers + SQLite Durable Objects** 릴레이([`deploy/cloudflare/worker/`](https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/worker))를 배포하세요.
 
 ## 모든 플랫폼 공통 보안 수칙
 
