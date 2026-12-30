@@ -95,19 +95,27 @@ impl Agent {
     }
 }
 
+fn is_blocked_env(name: &str) -> bool {
+    [
+        "HORON_NETWORK_",
+        "HORON_RELAY_",
+        "HORON_RELEASE_",
+        "HORON_STORE_",
+        "HORON_ADMIN_",
+        "HORON_BACKUP_",
+    ]
+    .iter()
+    .any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
 fn command(program: &str, workdir: &Path) -> Command {
     let mut command = Command::new(program);
     command.current_dir(workdir);
     for (name, _) in std::env::vars_os() {
-        let lossy = name.to_string_lossy();
-        let blocked = ["HORON_NETWORK_", "HORON_RELAY_", "HORON_RELEASE_"]
-            .iter()
-            .any(|prefix| {
-                lossy
-                    .get(..prefix.len())
-                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
-            });
-        if blocked {
+        if is_blocked_env(&name.to_string_lossy()) {
             command.env_remove(name);
         }
     }
@@ -284,5 +292,23 @@ mod tests {
         assert!(parse_omo_result(&output(empty)).is_err());
         let oversized = format!(r#"{{"sessionId":"{}","success":true}}"#, "a".repeat(129));
         assert!(parse_omo_result(&output(&oversized)).is_err());
+    }
+
+    #[test]
+    fn blocked_env_strips_horon_secrets_while_keeping_agent_runtime_vars() {
+        for secret in [
+            "HORON_NETWORK_HOME",
+            "horon_network_url",
+            "HORON_RELAY_IDENTITY",
+            "HORON_RELEASE_SIGNING_KEY",
+            "HORON_STORE_KEY",
+            "HORON_ADMIN_FINGERPRINT",
+            "HORON_BACKUP_RETENTION",
+        ] {
+            assert!(is_blocked_env(secret), "should strip {secret}");
+        }
+        for allowed in ["PATH", "HOME", "HORON_HOME", "HORON_AGENT_MEMORY_BACKEND"] {
+            assert!(!is_blocked_env(allowed), "should keep {allowed}");
+        }
     }
 }

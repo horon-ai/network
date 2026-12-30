@@ -18,8 +18,8 @@
 //! Each is started with tools, context files, skills, rules and session
 //! persistence turned off as far as its command line allows. They inherit the
 //! caller's environment so their own authentication works, except variables
-//! named `HORON_NETWORK_*`, `HORON_RELAY_*`, and `HORON_RELEASE_*`. They are
-//! limited to [`DEFAULT_TIMEOUT`].
+//! named `HORON_NETWORK_*`, `HORON_RELAY_*`, `HORON_RELEASE_*`, `HORON_STORE_*`,
+//! `HORON_ADMIN_*`, and `HORON_BACKUP_*`. They are limited to [`DEFAULT_TIMEOUT`].
 //!
 //! Known gaps: `codex` can only be confined to a read-only sandbox with its tool
 //! features disabled. `omo` has no tool switch; it is given

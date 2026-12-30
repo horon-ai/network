@@ -74,10 +74,10 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
             .all(|name| crate::agents::Agent::from_kind(name).is_none()),
         "plugin config redefines a built-in kind"
     );
-    let plugin = config
-        .plugins
-        .remove(kind)
-        .with_context(|| format!("unknown adapter kind `{kind}`"))?;
+    let plugin = config.plugins.remove(kind).with_context(|| {
+        let safe_kind: String = kind.chars().filter(|c| !c.is_control()).take(64).collect();
+        format!("unknown adapter kind `{safe_kind}`")
+    })?;
     ensure!(
         plugin.command.is_absolute(),
         "plugin command must be an absolute path"
