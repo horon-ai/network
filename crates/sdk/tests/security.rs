@@ -453,19 +453,21 @@ async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
     let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
     let laptop_id = Identity::generate();
     let bob_id = Identity::generate();
+    let laptop_fp = laptop_id.public().fingerprint();
+    let bob_fp = bob_id.public().fingerprint();
     let endpoint = Endpoint {
         url: format!("http://{addr}"),
         relay: relay_pub,
     };
     let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
-    let laptop = Client::new(endpoint.clone(), "laptop".into(), laptop_id.clone()).unwrap();
-    let bob = Client::new(endpoint.clone(), "bob".into(), bob_id.clone()).unwrap();
+    let laptop = Client::new(endpoint.clone(), "laptop".into(), laptop_id).unwrap();
+    let bob = Client::new(endpoint.clone(), "bob".into(), bob_id).unwrap();
 
-    for (name, id) in [("laptop", &laptop_id), ("bob", &bob_id)] {
+    for (name, fp) in [("laptop", laptop_fp), ("bob", bob_fp)] {
         admin
             .call(Action::Register {
                 id: name.into(),
-                fingerprint: id.public().fingerprint(),
+                fingerprint: fp,
                 human: true,
                 capability: "chat".into(),
             })
