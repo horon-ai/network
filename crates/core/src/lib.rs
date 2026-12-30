@@ -520,6 +520,10 @@ impl ContextTx<'_> {
                     "unknown identity"
                 );
                 db.prepare_cached(
+                    "UPDATE permits SET status='expired' WHERE actor=?1 AND status='open' AND stamp<=?2",
+                )?
+                .execute(params![&id, self.at - policy::PERMIT_LEASE_SECS])?;
+                db.prepare_cached(
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
                 )?
                 .execute([&id])?;
@@ -557,6 +561,11 @@ impl ContextTx<'_> {
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM installed WHERE actor=?1")?
                     .execute([&id])?;
+                db.prepare_cached(
+                    "UPDATE permits SET status='expired' WHERE actor=?1 AND status='open' AND stamp<=?2",
+                )?
+                .execute(params![&id, self.at - policy::PERMIT_LEASE_SECS])?;
+                self.reconcile_expired_required_turns(Some(&id), None)?;
                 db.prepare_cached(
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
                 )?
@@ -750,10 +759,15 @@ impl ContextTx<'_> {
                         .execute([&room])?;
                 }
                 db.prepare_cached(
-                    "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
+                    "UPDATE permits SET status='expired' WHERE actor=?1 AND status='open' AND stamp<=?3 AND root IN (SELECT seq FROM messages WHERE room=?2)",
                 )?
-                .execute(params![peer, room])?;
+                .execute(params![peer, room, self.at - policy::PERMIT_LEASE_SECS])?;
                 if matches!(role.as_str(), "remove" | "reader") {
+                    self.reconcile_expired_required_turns(Some(&peer), Some(&room))?;
+                    db.prepare_cached(
+                        "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
+                    )?
+                    .execute(params![peer, room])?;
                     db.prepare_cached(
                         "DELETE FROM reply_policy_actors WHERE room=?1 AND actor=?2",
                     )?
@@ -771,6 +785,10 @@ impl ContextTx<'_> {
                     )?
                     .execute(params![peer, room, self.at])?;
                 } else {
+                    db.prepare_cached(
+                        "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
+                    )?
+                    .execute(params![peer, room])?;
                     self.reconcile_revoked_required_turns(Some(&peer), Some(&room))?;
                 }
             }

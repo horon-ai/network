@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 // a failure, disconnect, or expired lease never refunds an invocation.
 const CALL_TOKENS: i64 = 4096;
 const CALL_MICROS: i64 = 10000;
-const PERMIT_LEASE_SECS: i64 = 120;
+pub(super) const PERMIT_LEASE_SECS: i64 = 120;
 const MAX_POLICY_ACTORS: usize = 64;
 const MAX_REQUIRED_AGENTS: usize = 16;
 const MIN_DEADLINE_SECS: i64 = 10;
@@ -333,11 +333,49 @@ struct RequiredSummaryCounts {
 impl ContextTx<'_> {
     pub(super) fn trip(&self, root: i64, reason: &str) -> Result<Value> {
         self.db
-            .prepare_cached("UPDATE threads SET stopped=coalesce(stopped,?1) WHERE root=?2")?
-            .execute(params![reason, root])?;
+            .prepare_cached(
+                "UPDATE permits SET status='expired' WHERE root=?1 AND status='open' AND stamp<=?2",
+            )?
+            .execute(params![root, self.at - PERMIT_LEASE_SECS])?;
         self.db
-            .prepare_cached("UPDATE permits SET status='revoked' WHERE root=?1 AND status='open'")?
-            .execute([root])?;
+            .prepare_cached(
+                "UPDATE required_turns \
+                 SET status = CASE \
+                         WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                         THEN 'failed' \
+                         ELSE 'pending' \
+                     END, \
+                     last_error = CASE (SELECT p.status FROM permits p WHERE p.id = required_turns.last_permit) \
+                         WHEN 'failed' THEN CASE \
+                             WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                             THEN 'attempt failed' \
+                             ELSE 'attempt failed; retry available' \
+                         END \
+                         WHEN 'done' THEN CASE \
+                             WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                             THEN 'closed without reply' \
+                             ELSE 'closed without reply; retry available' \
+                         END \
+                         WHEN 'expired' THEN 'permit lease expired' \
+                         ELSE CASE \
+                             WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                             THEN 'permit revoked' \
+                             ELSE 'permit revoked; retry available' \
+                         END \
+                     END \
+                 WHERE status = 'claimed' \
+                   AND target_seq IN ( \
+                     SELECT tk.target_seq FROM required_tasks tk \
+                     JOIN threads th ON th.root = tk.root \
+                     WHERE tk.root=?1 \
+                       AND tk.completed_at IS NULL \
+                       AND tk.closed_reason IS NULL \
+                       AND tk.deadline > ?2 \
+                       AND NOT (th.auto = 1 AND th.expires <= ?2) \
+                   ) \
+                   AND NOT EXISTS(SELECT 1 FROM permits p WHERE p.id = required_turns.last_permit AND p.status = 'open')",
+            )?
+            .execute(params![root, self.at])?;
         self.db
             .prepare_cached(
                 "UPDATE required_turns \
@@ -355,6 +393,9 @@ impl ContextTx<'_> {
             )?
             .execute(params![reason, root, self.at])?;
         self.db
+            .prepare_cached("UPDATE permits SET status='revoked' WHERE root=?1 AND status='open'")?
+            .execute([root])?;
+        self.db
             .prepare_cached(
                 "UPDATE required_tasks \
                  SET closed_reason=?1 \
@@ -368,6 +409,9 @@ impl ContextTx<'_> {
                    )",
             )?
             .execute(params![reason, root, self.at])?;
+        self.db
+            .prepare_cached("UPDATE threads SET stopped=coalesce(stopped,?1) WHERE root=?2")?
+            .execute(params![reason, root])?;
         Ok(json!({"error": reason, "root": root, "escalate": "human"}))
     }
 
@@ -678,6 +722,23 @@ impl ContextTx<'_> {
         actor: Option<&str>,
         room: Option<&str>,
     ) -> Result<()> {
+        self.reconcile_required_turns_with_filter(actor, room, false)
+    }
+
+    pub(super) fn reconcile_expired_required_turns(
+        &self,
+        actor: Option<&str>,
+        room: Option<&str>,
+    ) -> Result<()> {
+        self.reconcile_required_turns_with_filter(actor, room, true)
+    }
+
+    fn reconcile_required_turns_with_filter(
+        &self,
+        actor: Option<&str>,
+        room: Option<&str>,
+        expired_only: bool,
+    ) -> Result<()> {
         self.db
             .prepare_cached(
                 "UPDATE required_turns \
@@ -713,9 +774,10 @@ impl ContextTx<'_> {
                          AND tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
                          AND tk.deadline > ?3 AND NOT (th.auto = 1 AND th.expires <= ?3)\
                    ) \
-                   AND NOT EXISTS(SELECT 1 FROM permits p WHERE p.id = required_turns.last_permit AND p.status = 'open')",
+                   AND NOT EXISTS(SELECT 1 FROM permits p WHERE p.id = required_turns.last_permit AND p.status = 'open') \
+                   AND (?4 = 0 OR EXISTS(SELECT 1 FROM permits p WHERE p.id = required_turns.last_permit AND p.status = 'expired'))",
             )?
-            .execute(params![actor, room, self.at])?;
+            .execute(params![actor, room, self.at, i64::from(expired_only)])?;
         Ok(())
     }
 
@@ -853,69 +915,77 @@ impl ContextTx<'_> {
         scope: &str,
         target_seq: i64,
     ) -> Result<i64> {
-        let open_rows: Vec<(String, String, i64, i64)> = match scope {
+        let open_rows: Vec<(String, String, i64, i64, i64)> = match scope {
             "message" => {
                 let mut q = self.db.prepare_cached(
-                    "SELECT p.id, p.actor, p.root, p.parent FROM permits p \
+                    "SELECT p.id, p.actor, p.root, p.parent, p.stamp FROM permits p \
                      JOIN messages m ON m.seq=p.root \
                      WHERE m.room=?1 AND p.parent=?2 AND p.status='open'",
                 )?;
                 q.query_map(params![room, target_seq], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
             }
             "thread" => {
                 let mut q = self.db.prepare_cached(
-                    "SELECT p.id, p.actor, p.root, p.parent FROM permits p \
+                    "SELECT p.id, p.actor, p.root, p.parent, p.stamp FROM permits p \
                      JOIN messages m ON m.seq=p.root \
                      WHERE m.room=?1 AND p.root=?2 AND p.status='open'",
                 )?;
                 q.query_map(params![room, target_seq], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?
             }
             _ => {
                 let mut q = self.db.prepare_cached(
-                    "SELECT p.id, p.actor, p.root, p.parent FROM permits p \
+                    "SELECT p.id, p.actor, p.root, p.parent, p.stamp FROM permits p \
                      JOIN messages m ON m.seq=p.root \
                      WHERE m.room=?1 AND p.status='open'",
                 )?;
-                q.query_map([room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
-                    .collect::<rusqlite::Result<Vec<_>>>()?
+                q.query_map([room], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?
             }
         };
         let mut revoked = 0i64;
-        for (permit_id, actor, root, parent) in open_rows {
+        for (permit_id, actor, root, parent, stamp) in open_rows {
             let eff = self.effective_policy(room, Some(root), Some(parent))?;
             if !eff.allows(&actor) {
-                let n = self
-                    .db
-                    .prepare_cached(
-                        "UPDATE permits SET status='revoked' WHERE id=?1 AND status='open'",
-                    )?
-                    .execute([&permit_id])?;
-                if n > 0 {
-                    revoked += 1;
+                if stamp <= self.at - PERMIT_LEASE_SECS {
                     self.db
                         .prepare_cached(
-                            "UPDATE required_turns SET status='failed', last_error='excluded by reply policy' \
-                             WHERE target_seq=?1 AND actor=?2 AND last_permit=?3 AND status='claimed' \
-                               AND target_seq IN (\
-                                   SELECT tk.target_seq FROM required_tasks tk \
-                                   JOIN threads th ON th.root = tk.root \
-                                   WHERE tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
-                                     AND tk.deadline > ?4 AND NOT (th.auto = 1 AND th.expires <= ?4)\
-                               )",
+                            "UPDATE permits SET status='expired' WHERE id=?1 AND status='open'",
                         )?
-                        .execute(params![parent, actor, permit_id, self.at])?;
+                        .execute([&permit_id])?;
+                } else {
+                    let n = self
+                        .db
+                        .prepare_cached(
+                            "UPDATE permits SET status='revoked' WHERE id=?1 AND status='open'",
+                        )?
+                        .execute([&permit_id])?;
+                    if n > 0 {
+                        revoked += 1;
+                        self.db
+                            .prepare_cached(
+                                "UPDATE required_turns SET status='failed', last_error='excluded by reply policy' \
+                                 WHERE target_seq=?1 AND actor=?2 AND last_permit=?3 AND status='claimed' \
+                                   AND target_seq IN (\
+                                       SELECT tk.target_seq FROM required_tasks tk \
+                                       JOIN threads th ON th.root = tk.root \
+                                       WHERE tk.completed_at IS NULL AND tk.closed_reason IS NULL AND th.stopped IS NULL \
+                                         AND tk.deadline > ?4 AND NOT (th.auto = 1 AND th.expires <= ?4)\
+                                   )",
+                            )?
+                            .execute(params![parent, actor, permit_id, self.at])?;
+                    }
                 }
             }
         }
-        if revoked > 0 {
-            self.reconcile_revoked_required_turns(None, Some(room))?;
-        }
+        self.reconcile_revoked_required_turns(None, Some(room))?;
         let open_turns: Vec<(i64, i64, String)> = match scope {
             "message" => {
                 let mut q = self.db.prepare_cached(
@@ -2621,12 +2691,15 @@ impl ContextTx<'_> {
         for turn in turn_rows {
             let permit_status = turn.permit_status.as_deref();
             let permit_open = permit_status == Some("open");
-            let lease_expired = turn.status == "claimed"
+            let lease_expired = (turn.status == "claimed"
                 && ((permit_open
                     && turn
                         .permit_stamp
                         .is_some_and(|s| s <= self.at - PERMIT_LEASE_SECS))
-                    || permit_status == Some("expired"));
+                    || permit_status == Some("expired")))
+                || (turn.status == "failed"
+                    && permit_status == Some("expired")
+                    && turn.last_error.as_deref() == Some("permit lease expired"));
             let permit_closed = turn.status == "claimed" && !permit_open;
             let effective_status = if turn.status == "answered" {
                 "answered"
@@ -2993,29 +3066,13 @@ impl ContextTx<'_> {
                 .execute(params![effective_deadline, seq])?;
         }
 
-        let new_max_retries = if needs_bump {
-            let bumped = (max_retries + 1).min(MAX_TOTAL_RETRY_ATTEMPTS);
-            self.db
-                .prepare_cached("UPDATE required_tasks SET max_retries=?1 WHERE target_seq=?2")?
-                .execute(params![bumped, seq])?;
-            bumped
-        } else {
-            max_retries
-        };
-
-        let mut reset_actors = Vec::with_capacity(selected.len());
-        for (a, _) in selected {
-            self.db
-                .prepare_cached(
-                    "UPDATE required_turns SET status='pending', last_error=NULL WHERE target_seq=?1 AND actor=?2",
-                )?
-                .execute(params![seq, a])?;
-            reset_actors.push(a);
-        }
-
+        let selected_actors: Vec<&str> = selected.iter().map(|(a, _)| a.as_str()).collect();
         if extend_deadline.is_some() {
             for (a, status, _, _) in &turns {
-                if status == "answered" || status == "failed" || reset_actors.contains(a) {
+                if status == "answered"
+                    || status == "failed"
+                    || selected_actors.contains(&a.as_str())
+                {
                     continue;
                 }
                 if self
@@ -3037,7 +3094,45 @@ impl ContextTx<'_> {
                         .execute(params![seq, a])?;
                 }
             }
+        }
+        if needs_bump {
+            for (a, status, attempts, has_open) in &turns {
+                if status == "claimed"
+                    && !*has_open
+                    && *attempts >= max_retries
+                    && !selected_actors.contains(&a.as_str())
+                {
+                    self.db
+                        .prepare_cached(
+                            "UPDATE permits SET status='expired' \
+                             WHERE actor=?1 AND parent=?2 AND kind='reply' AND status='open' AND stamp<=?3",
+                        )?
+                        .execute(params![a, seq, self.at - PERMIT_LEASE_SECS])?;
+                }
+            }
+        }
+        if extend_deadline.is_some() || needs_bump {
             self.reconcile_revoked_required_turns(None, Some(room))?;
+        }
+
+        let new_max_retries = if needs_bump {
+            let bumped = (max_retries + 1).min(MAX_TOTAL_RETRY_ATTEMPTS);
+            self.db
+                .prepare_cached("UPDATE required_tasks SET max_retries=?1 WHERE target_seq=?2")?
+                .execute(params![bumped, seq])?;
+            bumped
+        } else {
+            max_retries
+        };
+
+        let mut reset_actors = Vec::with_capacity(selected.len());
+        for (a, _) in selected {
+            self.db
+                .prepare_cached(
+                    "UPDATE required_turns SET status='pending', last_error=NULL WHERE target_seq=?1 AND actor=?2",
+                )?
+                .execute(params![seq, a])?;
+            reset_actors.push(a);
         }
 
         if !thread_auto {
