@@ -8,7 +8,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
     fs::{self, File, OpenOptions},
-    io::Write,
+    io::{Read, Write},
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -16,6 +16,9 @@ use std::{
     time::Duration,
 };
 use zeroize::Zeroizing;
+
+const MAX_SECRET_BYTES: usize = 64 * 1024;
+const MAX_STATE_BYTES: usize = 64 * 1024;
 
 pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
     serde_json::from_slice(
@@ -40,9 +43,25 @@ fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
             path.display()
         );
     }
-    Ok(Zeroizing::new(fs::read(path).with_context(|| {
-        format!("cannot open {}", path.display())
-    })?))
+    ensure!(
+        meta.len() <= MAX_SECRET_BYTES as u64,
+        "secret file exceeds {MAX_SECRET_BYTES} bytes: {}",
+        path.display()
+    );
+    let mut bytes = Zeroizing::new(Vec::with_capacity(
+        (meta.len() as usize).min(MAX_SECRET_BYTES),
+    ));
+    File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
+        .take(MAX_SECRET_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot open {}", path.display()))?;
+    ensure!(
+        bytes.len() <= MAX_SECRET_BYTES,
+        "secret file exceeds {MAX_SECRET_BYTES} bytes: {}",
+        path.display()
+    );
+    Ok(bytes)
 }
 fn read_secret<T: DeserializeOwned>(path: &Path) -> Result<T> {
     let bytes = read_secret_bytes(path)?;
@@ -315,18 +334,32 @@ impl Home {
     }
     pub fn read_daemon_state(&self) -> Result<Option<Value>> {
         let path = self.daemon_state_path();
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(
-                !meta.file_type().is_symlink() && meta.is_file(),
-                "daemon state must be a regular non-symlink file: {}",
-                path.display()
-            ),
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
             Err(error) => {
                 return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
             }
-        }
-        let bytes = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        };
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "daemon state must be a regular non-symlink file: {}",
+            path.display()
+        );
+        ensure!(
+            meta.len() <= MAX_STATE_BYTES as u64,
+            "daemon state exceeds {MAX_STATE_BYTES} bytes"
+        );
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_STATE_BYTES));
+        File::open(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?
+            .take(MAX_STATE_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        ensure!(
+            bytes.len() <= MAX_STATE_BYTES,
+            "daemon state exceeds {MAX_STATE_BYTES} bytes"
+        );
         Ok(Some(serde_json::from_slice(&bytes)?))
     }
     fn remove_state_if_owned(&self) {
@@ -504,11 +537,19 @@ impl Home {
         for _ in 0..160 {
             if let Some(status) = child.try_wait()? {
                 #[cfg(unix)]
-                let reason = fs::read_to_string(&log_path)
-                    .unwrap_or_default()
-                    .chars()
-                    .take(2048)
-                    .collect::<String>();
+                let reason = fs::symlink_metadata(&log_path)
+                    .ok()
+                    .filter(|m| !m.file_type().is_symlink() && m.is_file())
+                    .and_then(|_| File::open(&log_path).ok())
+                    .map(|file| {
+                        let mut buf = Vec::new();
+                        let _ = file.take(4096).read_to_end(&mut buf);
+                        String::from_utf8_lossy(&buf)
+                            .chars()
+                            .take(2048)
+                            .collect::<String>()
+                    })
+                    .unwrap_or_default();
                 #[cfg(not(unix))]
                 let reason = String::new();
                 bail!(
@@ -562,6 +603,13 @@ impl Home {
         let _setup = self.exclusive("lifecycle.lock")?;
         let _daemon = self.exclusive("daemon.lock")?;
         let _handover = self.exclusive("daemon-handover.lock")?;
+        let from_meta = fs::symlink_metadata(from)
+            .with_context(|| format!("cannot inspect {}", from.display()))?;
+        ensure!(
+            !from_meta.file_type().is_symlink() && from_meta.is_file(),
+            "backup file must be a regular non-symlink file: {}",
+            from.display()
+        );
         let key = self.storage()?;
         let tmp = tempfile::tempdir_in(&self.0)?;
         let path = tmp.path().join("snapshot");
@@ -709,9 +757,18 @@ impl Home {
                 continue;
             }
             let binding = format!("{actor}/{pin}/{}", id.to_string_lossy());
-            let bytes = fs::read(entry.path())?;
-            let action = open(&k, binding.as_bytes(), &bytes)
-                .and_then(|v| Ok(serde_json::from_slice::<Action>(&v)?));
+            let action = (|| -> Result<Action> {
+                let mut bytes = Vec::new();
+                File::open(entry.path())?
+                    .take(horon_network_sdk::MAX_PACKET as u64 + 1)
+                    .read_to_end(&mut bytes)?;
+                ensure!(
+                    bytes.len() <= horon_network_sdk::MAX_PACKET,
+                    "queued message exceeds frame limit"
+                );
+                let plain = Zeroizing::new(open(&k, binding.as_bytes(), &bytes)?);
+                Ok(serde_json::from_slice::<Action>(&plain)?)
+            })();
             let reason = match action {
                 Ok(a @ Action::Send { .. }) => match client.call(a).await {
                     Ok(_) => {
