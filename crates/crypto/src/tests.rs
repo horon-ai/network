@@ -89,4 +89,18 @@ fn e2ee_message_authenticates_metadata_and_rejects_tampering() {
     assert!(open_e2ee_message(&room_key, "vault", 1, "alice", "msg-2", None, &ct).is_err());
     assert!(open_e2ee_message(&room_key, "vault", 1, "alice", "msg-1", Some(1), &ct).is_err());
     assert!(open_e2ee_message(&random_key(), "vault", 1, "alice", "msg-1", None, &ct).is_err());
+
+    // Wire-compatibility invariant: multi-info HKDF matches canonical single-slice derive,
+    // and oversized metadata falls back to heap AAD cleanly.
+    assert_eq!(
+        *e2ee_message_key(&room_key, "vault", 42),
+        derive(&room_key, b"horon/e2ee/v1/msg/vault/42")
+    );
+    let long_room = "r".repeat(400);
+    let long_ct =
+        seal_e2ee_message(&room_key, &long_room, 7, "alice", "id-1", Some(3), b"hi").unwrap();
+    assert_eq!(
+        open_e2ee_message(&room_key, &long_room, 7, "alice", "id-1", Some(3), &long_ct).unwrap(),
+        b"hi"
+    );
 }

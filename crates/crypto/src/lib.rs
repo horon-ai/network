@@ -627,12 +627,19 @@ pub fn seal_e2ee_message(
     parent: Option<i64>,
     plain: &[u8],
 ) -> Result<String> {
-    let msg_key = Zeroizing::new(derive(
-        room_key,
-        format!("horon/e2ee/v1/msg/{room}/{epoch}").as_bytes(),
-    ));
-    let aad = e2ee_message_aad(room, epoch, actor, client_id, parent);
-    let sealed = seal(&msg_key, &aad, plain)?;
+    let msg_key = e2ee_message_key(room_key, room, epoch);
+    let mut aad_stack = [0u8; 320];
+    let mut aad_heap = Vec::new();
+    let aad = e2ee_message_aad(
+        room,
+        epoch,
+        actor,
+        client_id,
+        parent,
+        &mut aad_stack,
+        &mut aad_heap,
+    );
+    let sealed = seal(&msg_key, aad, plain)?;
     Ok(format!(
         "{E2EE_MSG_PREFIX}{}",
         Base64::encode_string(&sealed)
@@ -653,23 +660,67 @@ pub fn open_e2ee_message(
     let b64 = encoded
         .strip_prefix(E2EE_MSG_PREFIX)
         .context("unsupported E2EE ciphertext prefix")?;
-    let raw = Base64::decode_vec(b64).context("invalid E2EE ciphertext base64")?;
-    let msg_key = Zeroizing::new(derive(
-        room_key,
-        format!("horon/e2ee/v1/msg/{room}/{epoch}").as_bytes(),
-    ));
-    let aad = e2ee_message_aad(room, epoch, actor, client_id, parent);
-    open(&msg_key, &aad, &raw).context("E2EE message authentication failed")
+    let mut raw = Base64::decode_vec(b64).context("invalid E2EE ciphertext base64")?;
+    let msg_key = e2ee_message_key(room_key, room, epoch);
+    let mut aad_stack = [0u8; 320];
+    let mut aad_heap = Vec::new();
+    let aad = e2ee_message_aad(
+        room,
+        epoch,
+        actor,
+        client_id,
+        parent,
+        &mut aad_stack,
+        &mut aad_heap,
+    );
+    open_in_place(&msg_key, aad, &mut raw).context("E2EE message authentication failed")?;
+    Ok(raw)
 }
 
-fn e2ee_message_aad(
+fn e2ee_message_key(room_key: &[u8; 32], room: &str, epoch: i64) -> Zeroizing<[u8; 32]> {
+    use std::io::Write as _;
+    let mut epoch_buf = [0u8; 24];
+    let mut cursor = &mut epoch_buf[..];
+    let _ = write!(cursor, "{epoch}");
+    let len = 24 - cursor.len();
+    kdf(
+        DERIVE_SALT,
+        room_key,
+        &[
+            b"horon/e2ee/v1/msg/",
+            room.as_bytes(),
+            b"/",
+            &epoch_buf[..len],
+        ],
+    )
+}
+
+fn e2ee_message_aad<'a>(
     room: &str,
     epoch: i64,
     actor: &str,
     client_id: &str,
     parent: Option<i64>,
-) -> Vec<u8> {
-    format!("horon/e2ee/v1/aad/{room}/{epoch}/{actor}/{client_id}/{parent:?}").into_bytes()
+    stack: &'a mut [u8; 320],
+    heap: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    use std::io::Write as _;
+    let mut cursor = &mut stack[..];
+    if write!(
+        cursor,
+        "horon/e2ee/v1/aad/{room}/{epoch}/{actor}/{client_id}/{parent:?}"
+    )
+    .is_ok()
+    {
+        let len = 320 - cursor.len();
+        return &stack[..len];
+    }
+    heap.clear();
+    let _ = write!(
+        heap,
+        "horon/e2ee/v1/aad/{room}/{epoch}/{actor}/{client_id}/{parent:?}"
+    );
+    heap.as_slice()
 }
 
 fn e2ee_wrap_key(
