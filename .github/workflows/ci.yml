@@ -123,6 +123,7 @@ jobs:
       - name: Check both READMEs and release helper
         run: |
           python3 scripts/check-readmes.py
+          python3 -m py_compile scripts/test-gui.py
           bash -n scripts/tag-release.sh
           node --check crates/cli/gui/app.js
       - name: Lint workflows
@@ -181,6 +182,10 @@ jobs:
             .deploy.numReplicas == 1 and
             .deploy.healthcheckPath == "/health"
           ' railway.json >/dev/null
+          sed '/^[[:space:]]*\/\//d' deploy/cloudflare/worker/wrangler.jsonc | jq --exit-status '
+            .main == "build/index.js" and
+            (.migrations | any(.new_sqlite_classes | index("RelayObject") != null))
+          ' >/dev/null
       - name: Validate Docker Compose templates
         run: |
           set -euo pipefail

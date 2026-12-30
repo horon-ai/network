@@ -20,10 +20,11 @@
 //! | `skill_run` | `room: string`, `parent: integer`, `name: string`, `version: string`, `input: string` |
 //! | `tool_call` | `room: string`, `parent: integer`, `server: string`, `tool: string`, `arguments: object` |
 //!
-//! Integers are non-negative; identifiers and `text` are non-empty; extra
-//! arguments are rejected. The handler receives the tool name and the validated
-//! arguments object. **The handler owns authorization and budgets**: this crate
-//! grants nothing by itself.
+//! `parent` must be a positive 64-bit signed integer (`1..=i64::MAX`), `after`
+//! must be a non-negative 64-bit signed integer (`0..=i64::MAX`), identifiers
+//! and `text` are non-empty, and extra arguments are rejected. The handler
+//! receives the tool name and the validated arguments object. **The handler
+//! owns authorization and budgets**: this crate grants nothing by itself.
 //!
 //! Handler contract:
 //!

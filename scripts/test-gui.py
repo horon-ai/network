@@ -51,10 +51,13 @@ def test_gui(binary, home):
         call('rooms', 403, source='https://example.org')
         call('rooms', 403, key='')
         call('rooms', 403, extra_headers={'Sec-Fetch-Site': 'cross-site'})
+        call('rooms', 403, extra_headers={'Host': 'evil.example'})
         call('rooms', 200, extra_headers={'Sec-Fetch-Site': 'same-origin'})
         call('shutdown', 422)
         call('create', room='hello')
         call('create', 409, room='hello')
+        call('history', 400, room='hello', after=-1)
+        call('invite', 400, room='hello', peer='unknown')
         assert call('rooms')[0]['room'] == 'hello'
         message = dict(room='hello', text='안녕하세요', id='first')
         call('send', **message)
