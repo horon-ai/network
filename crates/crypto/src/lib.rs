@@ -79,6 +79,7 @@ use x_wing::{
     Ciphertext, DecapsulationKeyRejectNonContrib, Decapsulator as _, Encapsulate as _,
     EncapsulationKey, KeyExport as _, TryDecapsulate as _,
 };
+use zeroize::Zeroize as _;
 pub use zeroize::Zeroizing;
 
 #[cfg(test)]
@@ -319,12 +320,54 @@ pub struct Packet {
 
 /// An ML-DSA-65 signed, X-Wing encapsulated 32-byte E2EE room epoch key bound to
 /// a specific `(room, epoch, recipient)` tuple so the relay cannot read or retarget it.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "WrappedRoomKeyWire")]
 pub struct WrappedRoomKey {
+    kem: Vec<u8>,
+    sealed: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct WrappedRoomKeyWire {
     #[serde(with = "base64_bytes")]
     kem: Vec<u8>,
     #[serde(with = "base64_bytes")]
     sealed: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct WrappedRoomKeyWireRef<'a> {
+    #[serde(with = "base64_bytes")]
+    kem: &'a [u8],
+    #[serde(with = "base64_bytes")]
+    sealed: &'a [u8],
+}
+
+impl Serialize for WrappedRoomKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        WrappedRoomKeyWireRef {
+            kem: &self.kem,
+            sealed: &self.sealed,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<WrappedRoomKeyWire> for WrappedRoomKey {
+    type Error = anyhow::Error;
+
+    fn try_from(wire: WrappedRoomKeyWire) -> Result<Self> {
+        let _ =
+            Ciphertext::try_from(wire.kem.as_slice()).context("invalid KEM ciphertext length")?;
+        ensure!(
+            wire.sealed.len() == WRAPPED_ROOM_KEY_LEN,
+            "wrapped room key has invalid length"
+        );
+        Ok(Self {
+            kem: wire.kem,
+            sealed: wire.sealed,
+        })
+    }
 }
 
 /// Key for the single reply that belongs to one request.
@@ -397,7 +440,7 @@ pub fn request(sender: &Identity, relay: &Public, plain: &[u8]) -> Result<(Packe
 /// Returns the authenticated sender, the message and the reply session. The
 /// caller still has to authorize the sender and reject replays.
 pub fn accept(relay: &Identity, packet: Packet) -> Result<(Public, Vec<u8>, Session)> {
-    let Packet { kem, mut sealed } = packet;
+    let Packet { kem, sealed } = packet;
     ensure!(
         sealed.len() >= MIN_SEALED_PACKET_LEN,
         "request is too short"
@@ -413,6 +456,7 @@ pub fn accept(relay: &Identity, packet: Packet) -> Result<(Public, Vec<u8>, Sess
     let transcript = reply_transcript(&relay.public, &kem, &sealed);
 
     let key = request_key(&shared, &relay.public, &kem);
+    let mut sealed = Zeroizing::new(sealed);
     let body_end = decrypt_in_place_raw(&key, &[], &mut sealed)?;
     let plaintext = &sealed[NONCE_LEN..body_end];
     let (header, plain) = plaintext
@@ -432,9 +476,11 @@ pub fn accept(relay: &Identity, packet: Packet) -> Result<(Public, Vec<u8>, Sess
 
     let session = Session::from_transcript(&shared, &transcript);
     let start = NONCE_LEN + HEADER_LEN;
+    let plain_len = body_end - start;
     sealed.copy_within(start..body_end, 0);
-    sealed.truncate(body_end - start);
-    Ok((sender, sealed, session))
+    sealed[plain_len..].zeroize();
+    sealed.truncate(plain_len);
+    Ok((sender, std::mem::take(&mut *sealed), session))
 }
 
 /// Encrypts `plain` with `key`, authenticating `aad` without storing it.
@@ -868,11 +914,21 @@ fn decrypt_in_place_raw(key: &[u8; 32], aad: &[u8], buffer: &mut [u8]) -> Result
 
 /// Replaces `nonce || ciphertext || tag` in `buffer` with the authenticated plaintext in place.
 ///
-/// Fails without revealing unauthenticated plaintext if the key, `aad`, or any byte differs.
+/// Zeroizes and clears `buffer` if the key, `aad`, or any byte differs, and wipes trailing
+/// bytes before truncating on success.
 pub fn open_in_place(key: &[u8; 32], aad: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
-    let end = decrypt_in_place_raw(key, aad, buffer)?;
+    let end = match decrypt_in_place_raw(key, aad, buffer) {
+        Ok(end) => end,
+        Err(err) => {
+            buffer.as_mut_slice().zeroize();
+            buffer.clear();
+            return Err(err);
+        }
+    };
+    let plain_len = end - NONCE_LEN;
     buffer.copy_within(NONCE_LEN..end, 0);
-    buffer.truncate(end - NONCE_LEN);
+    buffer[plain_len..].zeroize();
+    buffer.truncate(plain_len);
     Ok(())
 }
 

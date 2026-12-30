@@ -1,6 +1,6 @@
 use horon_network_crypto::{
-    Identity, Packet, Public, accept, derive, open, random_key, request, seal, sign_manifest,
-    verify_manifest,
+    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, open_in_place, random_key,
+    request, seal, sign_manifest, verify_manifest,
 };
 use serde_json::{Value, json};
 
@@ -75,7 +75,14 @@ fn a_reply_opens_only_for_its_own_untouched_request() {
 
     assert!(second_waiting.open(&reply).is_err());
     *reply.last_mut().unwrap() ^= 1;
-    assert!(first_waiting.open(&reply).is_err());
+    let mut tampered_buf = reply.clone();
+    assert!(first_waiting.open_in_place(&mut tampered_buf).is_err());
+    assert!(tampered_buf.is_empty());
+
+    let (third, third_waiting) = request(&client, &relay.public(), b"third").unwrap();
+    let mut in_place = accept(&relay, third).unwrap().2.reply(b"direct").unwrap();
+    third_waiting.open_in_place(&mut in_place).unwrap();
+    assert_eq!(in_place, b"direct");
 }
 
 #[test]
@@ -102,6 +109,16 @@ fn malformed_input_is_an_error() {
         serde_json::from_value::<Identity>(json!({ "signing_seed": "AAAA", "kem_seed": "AAAA" }))
             .is_err()
     );
+    for bad_wrap in [
+        json!({ "kem": "", "sealed": "" }),
+        json!({ "kem": short, "sealed": "AAAA" }),
+        json!({ "kem": ciphertext, "sealed": "AAAA" }),
+    ] {
+        assert!(
+            serde_json::from_value::<WrappedRoomKey>(bad_wrap.clone()).is_err(),
+            "accepted malformed wrapped room key {bad_wrap}"
+        );
+    }
 }
 
 #[test]
@@ -155,6 +172,19 @@ fn sealed_storage_opens_only_with_the_same_key_and_context() {
     for length in [0, 11, 27] {
         assert!(open(&key, b"table:row", &sealed[..length]).is_err());
     }
+
+    // In-place decryption succeeds for valid input and clears the buffer on any error.
+    let mut ok_buf = sealed.clone();
+    open_in_place(&key, b"table:row", &mut ok_buf).unwrap();
+    assert_eq!(ok_buf, b"secret");
+
+    let mut wrong_aad = sealed.clone();
+    assert!(open_in_place(&key, b"table:other", &mut wrong_aad).is_err());
+    assert!(wrong_aad.is_empty());
+
+    let mut truncated = sealed[..27].to_vec();
+    assert!(open_in_place(&key, b"table:row", &mut truncated).is_err());
+    assert!(truncated.is_empty());
 }
 
 #[test]
