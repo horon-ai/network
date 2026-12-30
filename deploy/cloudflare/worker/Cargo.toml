@@ -3,7 +3,7 @@ resolver = "3"
 
 [package]
 name = "horon-network-cloudflare-worker"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 license = "MIT"
 description = "Cloudflare-native Horon Network relay using Rust WASM, SQLite Durable Objects, WebSocket Hibernation, R2 encrypted backups, Queues, D1, and Cron Triggers"

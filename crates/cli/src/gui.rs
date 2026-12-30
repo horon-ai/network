@@ -267,7 +267,7 @@ pub async fn serve(home: &Home, no_open: bool) -> Result<Value> {
     let token = Zeroizing::new(random_id());
     let url = format!("http://{host}/#{}", token.as_str());
     let local = Arc::new(Local {
-        client: home.client("admin")?,
+        client: home.local_client("admin")?,
         host_header,
         origin_header,
         token,

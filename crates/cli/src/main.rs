@@ -311,11 +311,6 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
         .or_else(|| home.endpoint().ok().map(|ep| ep.url))
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
     let trimmed = raw.trim_end_matches('/');
-    let base_builder = reqwest::Client::builder()
-        .no_proxy()
-        .redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(2))
-        .timeout(Duration::from_secs(3));
     let (builder, target_url) = if let Some(socket) = trimmed.strip_prefix("unix:") {
         #[cfg(unix)]
         {
@@ -324,7 +319,11 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
                 "use an absolute Unix socket path"
             );
             (
-                base_builder.unix_socket(PathBuf::from(socket)),
+                horon_network_sdk::net::local_http_client_builder()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .connect_timeout(Duration::from_secs(2))
+                    .timeout(Duration::from_secs(3))
+                    .unix_socket(PathBuf::from(socket)),
                 "http://localhost/health".to_owned(),
             )
         }
@@ -353,7 +352,10 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
             "health URL must use http/https with a host and without credentials, backslashes, query, or fragment"
         );
         (
-            base_builder,
+            horon_network_sdk::net::http_client_builder()?
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(2))
+                .timeout(Duration::from_secs(3)),
             format!("{}/health", normalized.trim_end_matches('/')),
         )
     };

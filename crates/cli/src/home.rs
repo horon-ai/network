@@ -202,6 +202,9 @@ impl Home {
         }
         Client::new(ep, id.to_owned(), self.identity(id)?)
     }
+    pub fn local_client(&self, id: &str) -> Result<Client> {
+        Client::new_direct(self.endpoint()?, id.to_owned(), self.identity(id)?)
+    }
     pub fn connect(&self, path: &Path, fingerprint: &str, url: String) -> Result<Value> {
         self.prepare()?;
         ensure!(
@@ -549,7 +552,7 @@ impl Home {
         )
     }
     pub async fn start(&self) -> Result<Value> {
-        let probe = Client::new(self.endpoint()?, "admin".into(), self.identity("admin")?)?;
+        let probe = self.local_client("admin")?;
         if self.endpoint_reachable().await
             && let Ok(v) = probe.call(Action::Status { room: None }).await
         {
@@ -632,7 +635,7 @@ impl Home {
         if self.is_daemon_stopped() {
             return Ok(());
         }
-        let local = Client::new(self.endpoint()?, "admin".into(), self.identity("admin")?)?;
+        let local = self.local_client("admin")?;
         local.call(Action::Shutdown).await?;
         self.await_stop().await
     }
