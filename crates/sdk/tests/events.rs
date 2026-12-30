@@ -1805,17 +1805,49 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         "switching actors on an authenticated /v1/ws socket must close with 4003"
     );
 
-    // MH-5: ProxyEnv Debug formatting must redact embedded proxy credentials.
+    // MH-5 + R14A-1: ProxyEnv Debug formatting must redact embedded proxy credentials,
+    // including scheme-less proxies, opaque URLs, file:// URLs, and query tokens.
     let secret_proxy = ProxyEnv {
         http_proxy: Some("http://user:top-secret-pw@proxy.example.com:8080".into()),
-        https_proxy: Some("https://user:another-secret@proxy.example.com:8443".into()),
-        all_proxy: None,
+        https_proxy: Some("alice:hunter2@proxy.corp:8080".into()),
+        all_proxy: Some("mailto:bob:opaque-secret@proxy.corp://foo".into()),
         no_proxy: Some("localhost".into()),
     };
     let dbg = format!("{secret_proxy:?}");
     assert!(!dbg.contains("top-secret-pw"), "password leaked: {dbg}");
-    assert!(!dbg.contains("another-secret"), "password leaked: {dbg}");
+    assert!(
+        !dbg.contains("hunter2"),
+        "scheme-less password leaked: {dbg}"
+    );
+    assert!(!dbg.contains("alice"), "scheme-less username leaked: {dbg}");
+    assert!(
+        !dbg.contains("opaque-secret"),
+        "opaque URL secret leaked: {dbg}"
+    );
     assert!(dbg.contains("REDACTED"), "expected REDACTED marker: {dbg}");
+    assert!(
+        dbg.contains("[invalid-proxy-url]"),
+        "opaque URL should be rejected in Debug output: {dbg}"
+    );
+    let edge_proxy = ProxyEnv {
+        http_proxy: Some("file://eve:file-secret@proxy.corp/etc/passwd".into()),
+        https_proxy: Some("https://proxy.corp:8443/?token=query-secret#frag-secret".into()),
+        all_proxy: Some("socks5://carol:socks-secret@proxy.corp:1080".into()),
+        no_proxy: None,
+    };
+    let edge_dbg = format!("{edge_proxy:?}");
+    assert!(
+        !edge_dbg.contains("file-secret") && !edge_dbg.contains("eve"),
+        "file:// credentials leaked: {edge_dbg}"
+    );
+    assert!(
+        !edge_dbg.contains("query-secret") && !edge_dbg.contains("frag-secret"),
+        "query/fragment secrets leaked: {edge_dbg}"
+    );
+    assert!(
+        !edge_dbg.contains("socks-secret") && !edge_dbg.contains("carol"),
+        "socks5:// credentials leaked: {edge_dbg}"
+    );
 
     // H-1: E2EE sent_ciphertexts cache must bind `parent` so retrying the same `id` with a
     // different parent after a rejected send produces a valid decryptable message.
@@ -2684,4 +2716,132 @@ async fn round11_revoke_clears_actor_filters_and_sqlite_busy_handshakes_defer() 
     drop(held_ws_clients);
 
     relay.shutdown().await;
+}
+
+#[tokio::test]
+async fn round14_ws_decode_error_discards_cached_socket() {
+    // R14A-2: If `/v1/ws` returns a binary frame that fails decryption (`open_in_place`) or
+    // decodes to a response missing `result`, `Client` must drop the cached socket even when the
+    // server keeps the connection open, so the next non-idempotent RPC opens a fresh socket.
+    let relay_id = Identity::generate();
+    let relay_pub = relay_id.public();
+    let alice_id = Identity::generate();
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let conn_seq = Arc::new(AtomicUsize::new(0));
+    let conn_seq_srv = Arc::clone(&conn_seq);
+
+    let server = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        for _ in 0..3 {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let idx = conn_seq_srv.fetch_add(1, Ordering::SeqCst);
+            let relay_copy = clone_identity(&relay_id);
+            tasks.push(tokio::spawn(async move {
+                let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                    return;
+                };
+                let Some(Ok(Message::Binary(req_bytes))) = ws.next().await else {
+                    return;
+                };
+                match idx {
+                    0 => {
+                        // Conn 0: reply with corrupt sealed bytes and keep socket open; a buggy
+                        // client that reuses conn 0 will receive another corrupt frame and fail.
+                        let _ = ws
+                            .send(Message::Binary(b"corrupt-frame".to_vec().into()))
+                            .await;
+                        while let Some(Ok(Message::Binary(_))) = ws.next().await {
+                            let _ = ws
+                                .send(Message::Binary(b"still-poisoned".to_vec().into()))
+                                .await;
+                        }
+                    }
+                    1 => {
+                        // Conn 1: reply with valid sealed JSON missing `"result"` and keep open.
+                        let packet: horon_network_crypto::Packet =
+                            serde_json::from_slice(&req_bytes).unwrap();
+                        let (_, _, session) =
+                            horon_network_crypto::accept(&relay_copy, packet).unwrap();
+                        let reply = session.reply(br#"{"unexpected":true}"#).unwrap();
+                        let _ = ws.send(Message::Binary(reply.into())).await;
+                        while let Some(Ok(Message::Binary(_))) = ws.next().await {
+                            let _ = ws
+                                .send(Message::Binary(b"still-poisoned".to_vec().into()))
+                                .await;
+                        }
+                    }
+                    _ => {
+                        // Conn 2: reply with valid sealed `{"result":{"ok":true}}`.
+                        let packet: horon_network_crypto::Packet =
+                            serde_json::from_slice(&req_bytes).unwrap();
+                        let (_, _, session) =
+                            horon_network_crypto::accept(&relay_copy, packet).unwrap();
+                        let reply = session.reply(br#"{"result":{"ok":true}}"#).unwrap();
+                        let _ = ws.send(Message::Binary(reply.into())).await;
+                    }
+                }
+            }));
+        }
+        for t in tasks {
+            let _ = t.await;
+        }
+    });
+
+    let ws_ep = Endpoint {
+        url: format!("ws://{addr}"),
+        relay: relay_pub,
+    };
+    let client = Client::new_direct(ws_ep, "alice".into(), alice_id).unwrap();
+
+    // Call 1 (non-idempotent Create): hits conn 0 -> corrupt binary frame -> open_in_place Err.
+    let err1 = client
+        .call(Action::Create {
+            room: "r14ws".into(),
+            e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .expect_err("corrupt sealed reply must fail");
+    assert!(!err1.to_string().is_empty());
+
+    // Call 2: must NOT reuse poisoned conn 0; opens conn 1 -> valid sealed JSON missing `result`.
+    let err2 = client
+        .call(Action::Create {
+            room: "r14ws".into(),
+            e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .expect_err("missing result field must fail");
+    assert!(
+        err2.to_string().contains("incomplete response"),
+        "call 2 should have opened conn 1 (missing result), not reused poisoned conn 0: {err2}"
+    );
+
+    // Call 3: must NOT reuse conn 1; opens conn 2 -> succeeds!
+    let ok = client
+        .call(Action::Create {
+            room: "r14ws".into(),
+            e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .expect("call 3 must discard conn 1 after incomplete response and succeed on fresh conn 2");
+    assert_eq!(ok["ok"], true);
+    assert_eq!(conn_seq.load(Ordering::SeqCst), 3);
+
+    drop(client);
+    let _ = tokio::time::timeout(Duration::from_secs(2), server).await;
 }

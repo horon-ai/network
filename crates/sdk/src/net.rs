@@ -80,11 +80,31 @@ pub struct ProxyEnv {
 }
 
 fn redact_proxy_url(raw: &str) -> String {
-    match reqwest::Url::parse(raw) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return "[invalid-proxy-url]".to_owned();
+    }
+    let normalized = if trimmed.contains("://") {
+        None
+    } else {
+        Some(Zeroizing::new(format!("http://{trimmed}")))
+    };
+    let candidate = normalized.as_deref().map_or(trimmed, String::as_str);
+    match reqwest::Url::parse(candidate) {
         Ok(mut parsed) => {
-            if !parsed.username().is_empty() || parsed.password().is_some() {
-                let _ = parsed.set_username("REDACTED");
-                let _ = parsed.set_password(None);
+            if parsed.cannot_be_a_base() || parsed.host_str().is_none_or(str::is_empty) {
+                return "[invalid-proxy-url]".to_owned();
+            }
+            if (!parsed.username().is_empty() || parsed.password().is_some())
+                && (parsed.set_username("REDACTED").is_err() || parsed.set_password(None).is_err())
+            {
+                return "[invalid-proxy-url]".to_owned();
+            }
+            if parsed.query().is_some() {
+                parsed.set_query(None);
+            }
+            if parsed.fragment().is_some() {
+                parsed.set_fragment(None);
             }
             parsed.to_string()
         }
@@ -578,8 +598,8 @@ fn parse_proxy_url(raw: &str) -> Result<reqwest::Url> {
     let parsed = if trimmed.contains("://") {
         reqwest::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
     } else {
-        reqwest::Url::parse(&format!("http://{trimmed}"))
-            .map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
+        let with_scheme = Zeroizing::new(format!("http://{trimmed}"));
+        reqwest::Url::parse(&with_scheme).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
     };
     ensure!(
         matches!(parsed.scheme(), "http" | "https"),

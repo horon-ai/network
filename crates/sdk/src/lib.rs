@@ -1040,21 +1040,26 @@ impl Client {
                 }
                 Err(elapsed) => return Err(elapsed.into()),
             });
-            session.open_in_place(&mut response)?;
-            let v: Value = serde_json::from_slice(&response)?;
-            if let Some(error) = v.get("error") {
-                // Server may close `/v1/ws` immediately after an error reply (`1013` / `4003`);
-                // drop any cached socket so a following non-idempotent RPC never writes into a
-                // server-closed stream.
-                if let Transport::Ws { conn, .. } = &self.transport {
-                    *conn.lock().await = None;
+            let decoded: Result<Value> = (|| {
+                session.open_in_place(&mut response)?;
+                let v: Value = serde_json::from_slice(&response)?;
+                if let Some(error) = v.get("error") {
+                    if v["retryable"] == true {
+                        bail!("relay deferred request: {error}")
+                    }
+                    return Err(Rejected(error.to_string()).into());
                 }
-                if v["retryable"] == true {
-                    bail!("relay deferred request: {error}")
-                }
-                return Err(Rejected(error.to_string()).into());
+                v.get("result").cloned().context("incomplete response")
+            })();
+            if decoded.is_err()
+                && let Transport::Ws { conn, .. } = &self.transport
+            {
+                // Drop any cached `/v1/ws` socket on decode/protocol/error replies (`1013` /
+                // `4003` / corrupt or out-of-sync frames) so a following non-idempotent RPC never
+                // writes into a server-closed or desynchronized stream.
+                *conn.lock().await = None;
             }
-            return v.get("result").cloned().context("incomplete response");
+            return decoded;
         }
     }
     async fn exchange(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
