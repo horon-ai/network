@@ -781,6 +781,40 @@ impl ContextTx<'_> {
         Ok(())
     }
 
+    fn reconcile_non_revoked_closed_required_turns(&self, target_seq: i64) -> Result<()> {
+        self.db
+            .prepare_cached(
+                "UPDATE required_turns \
+                 SET status = CASE \
+                         WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                         THEN 'failed' \
+                         ELSE 'pending' \
+                     END, \
+                     last_error = CASE (SELECT p.status FROM permits p WHERE p.id = required_turns.last_permit) \
+                         WHEN 'failed' THEN CASE \
+                             WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                             THEN 'attempt failed' \
+                             ELSE 'attempt failed; retry available' \
+                         END \
+                         WHEN 'done' THEN CASE \
+                             WHEN attempts >= (SELECT max_retries FROM required_tasks WHERE target_seq = required_turns.target_seq) \
+                             THEN 'closed without reply' \
+                             ELSE 'closed without reply; retry available' \
+                         END \
+                         ELSE 'permit lease expired' \
+                     END \
+                 WHERE target_seq = ?1 \
+                   AND status = 'claimed' \
+                   AND EXISTS( \
+                       SELECT 1 FROM permits p \
+                       WHERE p.id = required_turns.last_permit \
+                         AND p.status IN ('expired', 'failed', 'done') \
+                   )",
+            )?
+            .execute([target_seq])?;
+        Ok(())
+    }
+
     pub(super) fn normalize_empty_reply_policies(&self, room_filter: Option<&str>) -> Result<()> {
         self.db
             .prepare_cached(
@@ -2697,7 +2731,7 @@ impl ContextTx<'_> {
                         .permit_stamp
                         .is_some_and(|s| s <= self.at - PERMIT_LEASE_SECS))
                     || permit_status == Some("expired")))
-                || (turn.status == "failed"
+                || (matches!(turn.status.as_str(), "pending" | "failed")
                     && permit_status == Some("expired")
                     && turn.last_error.as_deref() == Some("permit lease expired"));
             let permit_closed = turn.status == "claimed" && !permit_open;
@@ -3064,6 +3098,7 @@ impl ContextTx<'_> {
             self.db
                 .prepare_cached("UPDATE required_tasks SET deadline=?1 WHERE target_seq=?2")?
                 .execute(params![effective_deadline, seq])?;
+            self.reconcile_non_revoked_closed_required_turns(seq)?;
         }
 
         let selected_actors: Vec<&str> = selected.iter().map(|(a, _)| a.as_str()).collect();
