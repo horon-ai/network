@@ -608,6 +608,88 @@ async fn bench_sdk() -> Result<Vec<Metric>> {
         wall.elapsed(),
     ));
 
+    // End-to-end E2EE WebSocket send (warm owner key cache) and 32-message decrypted history page.
+    ws_client
+        .call(Action::Create {
+            room: "bench-e2ee".into(),
+            e2ee: true,
+        })
+        .await?;
+    for i in 0..16usize {
+        black_box(
+            ws_client
+                .call(Action::Send {
+                    room: "bench-e2ee".into(),
+                    text: format!("warmup e2ee payload {i} with representative message length"),
+                    parent: None,
+                    id: Some(format!("e2ee-warm-{i}")),
+                    permit: None,
+                    link: None,
+                    attachment: None,
+                    ciphertext: None,
+                })
+                .await?,
+        );
+    }
+    let mut e2ee_send_samples = Vec::with_capacity(16);
+    let wall = Instant::now();
+    for i in 0..16usize {
+        let start = Instant::now();
+        black_box(
+            ws_client
+                .call(Action::Send {
+                    room: "bench-e2ee".into(),
+                    text: format!("measured e2ee payload {i} with representative message length"),
+                    parent: None,
+                    id: Some(format!("e2ee-bench-{i}")),
+                    permit: None,
+                    link: None,
+                    attachment: None,
+                    ciphertext: None,
+                })
+                .await?,
+        );
+        e2ee_send_samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    out.push(Metric::from_samples(
+        "sdk_e2ee_ws_send",
+        e2ee_send_samples,
+        wall.elapsed(),
+    ));
+
+    let verify_page = ws_client
+        .call(Action::History {
+            room: "bench-e2ee".into(),
+            after: 0,
+            thread: None,
+        })
+        .await?;
+    anyhow::ensure!(
+        verify_page.as_array().is_some_and(|rows| rows.len() == 32)
+            && verify_page[0]["decrypted"] == true,
+        "expected 32 decrypted E2EE messages in benchmark room"
+    );
+    let mut e2ee_hist_samples = Vec::with_capacity(20);
+    let wall = Instant::now();
+    for _ in 0..20 {
+        let start = Instant::now();
+        black_box(
+            ws_client
+                .call(Action::History {
+                    room: "bench-e2ee".into(),
+                    after: 0,
+                    thread: None,
+                })
+                .await?,
+        );
+        e2ee_hist_samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    out.push(Metric::from_samples(
+        "sdk_e2ee_ws_history_32",
+        e2ee_hist_samples,
+        wall.elapsed(),
+    ));
+
     // Concurrent 8-client HTTP RPC throughput (8 x 10 = 80 calls).
     let clients: Vec<Arc<Client>> = worker_ids
         .into_iter()
