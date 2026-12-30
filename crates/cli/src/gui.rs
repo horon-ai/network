@@ -65,7 +65,7 @@ async fn dispatch(
 ) -> Result<Json<Value>, StatusCode> {
     let action = match operation {
         Operation::Rooms => Action::Rooms,
-        Operation::Create { room } => Action::Create { room },
+        Operation::Create { room } => Action::Create { room, e2ee: false },
         Operation::History { room, after } => Action::History {
             room,
             after,
@@ -85,6 +85,7 @@ async fn dispatch(
             permit: None,
             link: None,
             attachment: None,
+            ciphertext: None,
         },
     };
     local.client.call(action).await.map(Json).map_err(|error| {

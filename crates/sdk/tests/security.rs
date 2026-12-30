@@ -246,3 +246,204 @@ async fn reuseport_handover_serves_new_instance_and_drains_old_gracefully() {
     ctrl2_client.call(Action::Shutdown).await.unwrap();
     task2.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() {
+    let (dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let admin_fp = admin_id.public().fingerprint();
+    let alice_id = Identity::generate();
+    let alice_fp = alice_id.public().fingerprint();
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    let alice = Client::new(endpoint, "alice".into(), alice_id).unwrap();
+
+    // Admin creates an E2EE room, enrolls Alice, and invites her.
+    admin
+        .call(Action::Create {
+            room: "vault".into(),
+            e2ee: true,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Register {
+            id: "alice".into(),
+            fingerprint: alice_fp,
+            human: true,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "vault".into(),
+            peer: "alice".into(),
+        })
+        .await
+        .unwrap();
+    // Joining authenticates Alice and registers her verified X-Wing/ML-DSA public key.
+    alice
+        .call(Action::Join {
+            room: "vault".into(),
+        })
+        .await
+        .unwrap();
+
+    // Admin sends a secret message; SDK wraps the epoch-1 key for Alice and encrypts client-side.
+    let secret_1 = "QUANTUM-E2EE-SECRET-ALPHA-9182";
+    let secret_2 = "ALICE-E2EE-REPLY-BETA-7364";
+    admin
+        .call(Action::Send {
+            room: "vault".into(),
+            text: secret_1.into(),
+            parent: None,
+            id: Some("e2ee-1".into()),
+            permit: None,
+            link: Some("https://secret.horon.example/spec".into()),
+            attachment: Some("blueprint.pdf".into()),
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+
+    // Alice transparently unwraps the epoch-1 key and decrypts the message.
+    let alice_hist = alice
+        .call(Action::History {
+            room: "vault".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_hist[0]["e2ee"], true);
+    assert_eq!(alice_hist[0]["decrypted"], true);
+    assert_eq!(alice_hist[0]["untrusted"]["text"], secret_1);
+    assert_eq!(
+        alice_hist[0]["untrusted"]["link"],
+        "https://secret.horon.example/spec"
+    );
+    assert_eq!(alice_hist[0]["untrusted"]["attachment"], "blueprint.pdf");
+
+    // Alice replies inside the E2EE room and admin decrypts it.
+    alice
+        .call(Action::Send {
+            room: "vault".into(),
+            text: secret_2.into(),
+            parent: Some(1),
+            id: Some("e2ee-2".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    let admin_hist = admin
+        .call(Action::History {
+            room: "vault".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(admin_hist[1]["decrypted"], true);
+    assert_eq!(admin_hist[1]["untrusted"]["text"], secret_2);
+
+    // Removing Alice advances epoch to 2 and rotates the E2EE room key; Alice can no longer read.
+    admin
+        .call(Action::Role {
+            room: "vault".into(),
+            peer: "alice".into(),
+            role: "remove".into(),
+        })
+        .await
+        .unwrap();
+    let secret_3 = "POST-REMOVAL-EPOCH-2-GAMMA-5519";
+    admin
+        .call(Action::Send {
+            room: "vault".into(),
+            text: secret_3.into(),
+            parent: None,
+            id: Some("e2ee-3".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    assert!(
+        alice
+            .call(Action::History {
+                room: "vault".into(),
+                after: 0,
+                thread: None,
+            })
+            .await
+            .is_err()
+    );
+    let admin_post = admin
+        .call(Action::History {
+            room: "vault".into(),
+            after: 2,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(admin_post[0]["epoch"], 2);
+    assert_eq!(admin_post[0]["decrypted"], true);
+    assert_eq!(admin_post[0]["untrusted"]["text"], secret_3);
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    // Compromise simulation: even with full disk access AND `store.key`, the relay operator
+    // sees only opaque `e2ee_v1:` ciphertext and NEVER any plaintext secret.
+    let db_path = dir.path().join("relay.db");
+    let raw_bytes = std::fs::read(&db_path).unwrap();
+    for secret in [secret_1, secret_2, secret_3, "blueprint.pdf"] {
+        assert!(
+            !raw_bytes
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "raw relay.db leaked E2EE secret {secret}"
+        );
+    }
+    let mut store = Store::load(&db_path, [31; 32]).unwrap();
+    let server_hist = store
+        .apply(
+            &admin_fp,
+            horon_network_sdk::Request {
+                actor: "admin".into(),
+                nonce: horon_network_sdk::random_id(),
+                time: horon_network_sdk::now(),
+                action: Action::History {
+                    room: "vault".into(),
+                    after: 0,
+                    thread: None,
+                },
+            },
+            horon_network_sdk::now(),
+        )
+        .unwrap();
+    let server_json = serde_json::to_string(&server_hist).unwrap();
+    assert_eq!(server_hist.as_array().unwrap().len(), 3);
+    for row in server_hist.as_array().unwrap() {
+        assert_eq!(row["e2ee"], true);
+        assert!(
+            row["untrusted"]["ciphertext"]
+                .as_str()
+                .unwrap()
+                .starts_with("e2ee_v1:")
+        );
+    }
+    for secret in [secret_1, secret_2, secret_3, "blueprint.pdf"] {
+        assert!(
+            !server_json.contains(secret),
+            "relay operator with store.key could read E2EE secret {secret}"
+        );
+    }
+}

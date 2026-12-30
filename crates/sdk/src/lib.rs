@@ -3,12 +3,14 @@ mod relay;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
 pub use horon_network_core::{Action, Request, Store, now};
-pub use horon_network_crypto::{Identity, Public};
-use horon_network_crypto::{random_key, request};
+pub use horon_network_crypto::{Identity, Public, WrappedRoomKey};
+use horon_network_crypto::{
+    open_e2ee_message, random_key, request, seal_e2ee_message, unwrap_room_key, wrap_room_key,
+};
 pub use relay::{ServeOptions, serve, serve_with_options};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
-use std::time::Duration;
+use serde_json::{Value, json};
+use std::{collections::HashMap, time::Duration};
 use tokio::{
     net::TcpStream,
     sync::Mutex,
@@ -18,6 +20,7 @@ use tokio_tungstenite::{
     MaybeTlsStream, WebSocketStream, connect_async_with_config,
     tungstenite::{Message, protocol::WebSocketConfig},
 };
+use zeroize::Zeroizing;
 
 pub const MAX_PACKET: usize = 256 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -64,6 +67,13 @@ enum Transport {
     },
 }
 
+#[derive(Default)]
+struct E2eeCache {
+    room_mode: HashMap<String, bool>,
+    room_epoch: HashMap<String, i64>,
+    keys: HashMap<(String, i64), Zeroizing<[u8; 32]>>,
+}
+
 /// Actions safe to retry once on a transient handover reset without causing duplicates.
 ///
 /// `Send` is safe because [`Client::call`] always pins a stable `client_id` before sending,
@@ -81,8 +91,42 @@ fn is_idempotent_for_retry(action: &Action) -> bool {
             | Action::Fetch { .. }
             | Action::Receipt { .. }
             | Action::Read { .. }
+            | Action::Keys { .. }
+            | Action::PublishKey { .. }
             | Action::Send { id: Some(_), .. }
     )
+}
+
+fn validate_plaintext_fields(
+    text: &str,
+    link: Option<&str>,
+    attachment: Option<&str>,
+) -> Result<()> {
+    ensure!(
+        !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
+        Rejected("send 1 to 8192 bytes of text without NUL".into())
+    );
+    ensure!(
+        link.is_none_or(|l| l.starts_with("https://")
+            && l.len() > "https://".len()
+            && l.len() <= 1024
+            && !l.contains(char::is_whitespace)
+            && !l.chars().any(char::is_control)),
+        Rejected("only HTTPS link metadata is accepted".into())
+    );
+    ensure!(
+        attachment.is_none_or(|n| {
+            let trimmed = n.trim();
+            !trimmed.is_empty()
+                && trimmed != "."
+                && trimmed != ".."
+                && !n.contains(['/', '\\', '\0'])
+                && !n.chars().any(char::is_control)
+                && n.len() <= 256
+        }),
+        Rejected("attachment must be a filename".into())
+    );
+    Ok(())
 }
 
 pub struct Client {
@@ -90,6 +134,7 @@ pub struct Client {
     actor: String,
     identity: Identity,
     transport: Transport,
+    e2ee: Mutex<E2eeCache>,
 }
 impl Client {
     pub fn new(endpoint: Endpoint, actor: String, identity: Identity) -> Result<Self> {
@@ -153,9 +198,290 @@ impl Client {
             actor,
             identity,
             transport,
+            e2ee: Mutex::new(E2eeCache::default()),
         })
     }
+
+    /// Synchronizes post-quantum E2EE room epoch keys for `room`.
+    ///
+    /// - For all members: fetches wrapped keys addressed to this identity, verifies each
+    ///   ML-DSA-65 signature matches the room owner's fingerprint, and caches unwrapped keys.
+    /// - For the room owner: creates a fresh 32-byte key whenever the current epoch has none
+    ///   (such as right after creation, member removal, or rekey) and wraps it with X-Wing +
+    ///   ML-DSA-65 for every active member whose verified public key is available.
+    pub async fn sync_room_keys(&self, room: &str) -> Result<Value> {
+        let info = self
+            .raw_call(Action::Keys {
+                room: room.to_owned(),
+            })
+            .await?;
+        let e2ee = info["e2ee"].as_bool().unwrap_or(false);
+        let current_epoch = info["epoch"].as_i64().unwrap_or(1);
+        {
+            let mut cache = self.e2ee.lock().await;
+            cache.room_mode.insert(room.to_owned(), e2ee);
+            cache.room_epoch.insert(room.to_owned(), current_epoch);
+        }
+        if !e2ee {
+            return Ok(json!({
+                "room": room,
+                "e2ee": false,
+                "epoch": current_epoch,
+                "published": 0
+            }));
+        }
+
+        let owner = info["owner"].as_str().context("missing room owner")?;
+        let owner_fp = info["owner_fingerprint"]
+            .as_str()
+            .context("missing room owner fingerprint")?;
+
+        let mut loaded = 0usize;
+        if let Some(entries) = info["wrapped_keys"].as_array() {
+            let mut cache = self.e2ee.lock().await;
+            for entry in entries {
+                let epoch = entry["epoch"].as_i64().context("missing key epoch")?;
+                let wrapped: WrappedRoomKey = serde_json::from_value(entry["wrapped"].clone())
+                    .context("invalid wrapped room key")?;
+                let (sender_pub, key) = unwrap_room_key(&self.identity, room, epoch, &wrapped)?;
+                ensure!(
+                    sender_pub.fingerprint() == owner_fp,
+                    Rejected("wrapped room key was not signed by the room owner".into())
+                );
+                cache.keys.insert((room.to_owned(), epoch), key);
+                loaded += 1;
+            }
+        }
+
+        if self.actor != owner {
+            return Ok(json!({
+                "room": room,
+                "e2ee": true,
+                "epoch": current_epoch,
+                "keys_loaded": loaded
+            }));
+        }
+
+        // Room owner ensures a key exists for current_epoch and wraps it for active members.
+        let epoch_key = {
+            let mut cache = self.e2ee.lock().await;
+            if let Some(existing) = cache.keys.get(&(room.to_owned(), current_epoch)) {
+                Zeroizing::new(**existing)
+            } else {
+                let fresh = Zeroizing::new(random_key());
+                cache
+                    .keys
+                    .insert((room.to_owned(), current_epoch), Zeroizing::new(*fresh));
+                fresh
+            }
+        };
+
+        let mut published = 0usize;
+        let mut pending_members = Vec::new();
+        if let Some(members) = info["members"].as_array() {
+            for member in members {
+                let role = member["role"].as_str().unwrap_or("");
+                if role == "invited" || member["has_current_key"].as_bool() == Some(true) {
+                    continue;
+                }
+                let member_id = member["id"].as_str().context("missing member id")?;
+                let expected_fp = member["fingerprint"]
+                    .as_str()
+                    .context("missing member fingerprint")?;
+                let recipient_pub = if member_id == self.actor {
+                    self.identity.public()
+                } else if member["public"].is_null() {
+                    pending_members.push(member_id.to_owned());
+                    continue;
+                } else {
+                    let parsed: Public = serde_json::from_value(member["public"].clone())
+                        .context("invalid member public key")?;
+                    ensure!(
+                        parsed.fingerprint() == expected_fp,
+                        Rejected(format!(
+                            "member '{member_id}' public key does not match pinned fingerprint"
+                        ))
+                    );
+                    parsed
+                };
+                let wrapped = wrap_room_key(
+                    &self.identity,
+                    &recipient_pub,
+                    room,
+                    current_epoch,
+                    &epoch_key,
+                )?;
+                self.raw_call(Action::PublishKey {
+                    room: room.to_owned(),
+                    epoch: current_epoch,
+                    recipient: member_id.to_owned(),
+                    wrapped: serde_json::to_value(&wrapped)?,
+                })
+                .await?;
+                published += 1;
+            }
+        }
+
+        Ok(json!({
+            "room": room,
+            "e2ee": true,
+            "epoch": current_epoch,
+            "published": published,
+            "pending_members": pending_members
+        }))
+    }
+
     pub async fn call(&self, mut action: Action) -> Result<Value> {
+        match action {
+            Action::Create { ref room, e2ee } => {
+                let room_name = room.clone();
+                let out = self.raw_call(action).await?;
+                self.e2ee
+                    .lock()
+                    .await
+                    .room_mode
+                    .insert(room_name.clone(), e2ee);
+                if e2ee {
+                    self.sync_room_keys(&room_name).await?;
+                }
+                Ok(out)
+            }
+            Action::Rooms => {
+                let out = self.raw_call(action).await?;
+                if let Some(rows) = out.as_array() {
+                    let mut cache = self.e2ee.lock().await;
+                    for row in rows {
+                        if let (Some(room), Some(e2ee)) =
+                            (row["room"].as_str(), row["e2ee"].as_bool())
+                        {
+                            cache.room_mode.insert(room.to_owned(), e2ee);
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            Action::Role { ref room, .. } | Action::Join { ref room } => {
+                let room_name = room.clone();
+                let out = self.raw_call(action).await?;
+                let maybe_e2ee = self.e2ee.lock().await.room_mode.get(&room_name).copied();
+                if maybe_e2ee != Some(false) {
+                    let _ = self.sync_room_keys(&room_name).await;
+                }
+                Ok(out)
+            }
+            Action::Send {
+                ref room,
+                ref mut text,
+                parent,
+                ref mut id,
+                permit: _,
+                ref mut link,
+                ref mut attachment,
+                ref mut ciphertext,
+            } => {
+                let client_id = id.get_or_insert_with(random_id).clone();
+                if ciphertext.is_none() {
+                    let known = self.e2ee.lock().await.room_mode.get(room).copied();
+                    let is_e2ee = match known {
+                        Some(flag) => flag,
+                        None => {
+                            let synced = self.sync_room_keys(room).await?;
+                            synced["e2ee"].as_bool().unwrap_or(false)
+                        }
+                    };
+                    if is_e2ee {
+                        validate_plaintext_fields(text, link.as_deref(), attachment.as_deref())?;
+                        // Ensure current epoch key is fresh and wrapped for any newly joined members.
+                        let synced = self.sync_room_keys(room).await?;
+                        let epoch = synced["epoch"].as_i64().unwrap_or(1);
+                        let key = {
+                            let cache = self.e2ee.lock().await;
+                            cache
+                                .keys
+                                .get(&(room.clone(), epoch))
+                                .map(|k| Zeroizing::new(**k))
+                        }
+                        .ok_or_else(|| {
+                            anyhow::Error::new(Rejected(format!(
+                                "missing E2EE key for room '{room}' epoch {epoch}; ask the room owner to run sync-keys"
+                            )))
+                        })?;
+                        let plain = serde_json::to_vec(&json!({
+                            "text": text,
+                            "link": link,
+                            "attachment": attachment
+                        }))?;
+                        let ct = seal_e2ee_message(
+                            &key,
+                            room,
+                            epoch,
+                            &self.actor,
+                            &client_id,
+                            parent,
+                            &plain,
+                        )?;
+                        text.clear();
+                        *link = None;
+                        *attachment = None;
+                        *ciphertext = Some(ct);
+                    }
+                }
+                self.raw_call(action).await
+            }
+            Action::History { ref room, .. } => {
+                let room_name = room.clone();
+                let mut out = self.raw_call(action).await?;
+                let needs_sync = if let Some(rows) = out.as_array() {
+                    let cache = self.e2ee.lock().await;
+                    rows.iter().any(|row| {
+                        row["e2ee"] == true
+                            && row["epoch"]
+                                .as_i64()
+                                .is_some_and(|e| !cache.keys.contains_key(&(room_name.clone(), e)))
+                    })
+                } else {
+                    false
+                };
+                if needs_sync {
+                    self.sync_room_keys(&room_name).await?;
+                }
+                if let Some(rows) = out.as_array_mut() {
+                    let cache = self.e2ee.lock().await;
+                    for row in rows.iter_mut() {
+                        if row["e2ee"] != true {
+                            continue;
+                        }
+                        let decrypted = (|| -> Option<Value> {
+                            let epoch = row["epoch"].as_i64()?;
+                            let msg_actor = row["actor"].as_str()?;
+                            let client_id = row["client_id"].as_str()?;
+                            let parent = row["parent"].as_i64();
+                            let ct = row["untrusted"]["ciphertext"].as_str()?;
+                            let key = cache.keys.get(&(room_name.clone(), epoch))?;
+                            let plain = open_e2ee_message(
+                                key, &room_name, epoch, msg_actor, client_id, parent, ct,
+                            )
+                            .ok()?;
+                            serde_json::from_slice(&plain).ok()
+                        })();
+                        match decrypted {
+                            Some(plain_json) => {
+                                row["untrusted"] = plain_json;
+                                row["decrypted"] = Value::Bool(true);
+                            }
+                            None => {
+                                row["decrypted"] = Value::Bool(false);
+                            }
+                        }
+                    }
+                }
+                Ok(out)
+            }
+            other => self.raw_call(other).await,
+        }
+    }
+
+    async fn raw_call(&self, mut action: Action) -> Result<Value> {
         if let Action::Send { id, .. } = &mut action {
             id.get_or_insert_with(random_id);
         }

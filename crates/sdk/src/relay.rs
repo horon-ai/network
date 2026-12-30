@@ -143,7 +143,7 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
             .store
             .lock()
             .map_err(|_| anyhow::anyhow!("store unavailable"))?
-            .apply(&public.fingerprint(), req, now());
+            .apply_with_public(&public, req, now());
         let response = match result {
             Ok(v) if v["shutting_down"] == true => {
                 state_bg.draining.store(true, Ordering::SeqCst);

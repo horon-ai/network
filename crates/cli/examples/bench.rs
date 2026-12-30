@@ -217,6 +217,7 @@ fn bench_core() -> Result<Vec<Metric>> {
         clock.tick(),
         Action::Create {
             room: "bench".into(),
+            e2ee: false,
         },
     )?;
     for name in ["bot0", "bot1", "blocked"] {
@@ -271,6 +272,7 @@ fn bench_core() -> Result<Vec<Metric>> {
             permit: None,
             link: None,
             attachment: None,
+            ciphertext: None,
         },
     )?["seq"]
         .as_i64()
@@ -290,6 +292,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 permit: None,
                 link: None,
                 attachment: None,
+                ciphertext: None,
             },
         )?;
         black_box(res);
@@ -315,6 +318,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 permit: None,
                 link: None,
                 attachment: None,
+                ciphertext: None,
             },
         )?;
     }
@@ -374,6 +378,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 permit: None,
                 link: None,
                 attachment: None,
+                ciphertext: None,
             },
         )?["seq"]
             .as_i64()
@@ -393,6 +398,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                     permit: None,
                     link: None,
                     attachment: None,
+                    ciphertext: None,
                 },
             )?;
         }
@@ -442,6 +448,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                     permit: Some(permit),
                     link: None,
                     attachment: None,
+                    ciphertext: None,
                 },
             )?;
             echo_samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);

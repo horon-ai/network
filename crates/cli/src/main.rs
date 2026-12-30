@@ -236,6 +236,8 @@ enum Cmd {
         tool: String,
         arguments: String,
     },
+    /// Synchronize and distribute post-quantum E2EE room keys for active members.
+    SyncKeys { room: String },
     /// Create, inspect, share or run an immutable skill.
     Skill {
         #[command(subcommand)]
@@ -392,6 +394,7 @@ async fn execute(
         &cmd,
         Network(_)
             | Watch { .. }
+            | SyncKeys { .. }
             | Adapter { .. }
             | Mcp
             | Skill { .. }
@@ -544,6 +547,11 @@ async fn execute(
             horon_network_setup::uninstall(&home.0)
         }
         Flush => home.flush(actor).await,
+        SyncKeys { room } => {
+            cached_client(home, actor, cache)?
+                .sync_room_keys(&room)
+                .await
+        }
         Watch { room, mut after } => {
             let client = cached_client(home, actor, cache)?;
             let mut delay = 1;

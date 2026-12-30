@@ -26,6 +26,7 @@ fn response(room: String, parent: i64, text: String, permit: String) -> Action {
         permit: Some(permit),
         link: None,
         attachment: None,
+        ciphertext: None,
     }
 }
 pub async fn adapter(
@@ -184,7 +185,12 @@ pub async fn mcp(home: Home, actor: &str) -> Result<()> {
 pub async fn demo(home: &Home, first: &str, second: &str) -> Result<Value> {
     let admin = home.client("admin")?;
     let room = format!("demo-{}", &random_id()[..12]);
-    admin.call(Action::Create { room: room.clone() }).await?;
+    admin
+        .call(Action::Create {
+            room: room.clone(),
+            e2ee: false,
+        })
+        .await?;
     let id = |name: &str| {
         if name == "horon-agent" {
             "horon".to_string()
@@ -216,6 +222,7 @@ pub async fn demo(home: &Home, first: &str, second: &str) -> Result<Value> {
             permit: None,
             link: None,
             attachment: None,
+            ciphertext: None,
         })
         .await?["seq"]
         .as_i64()
