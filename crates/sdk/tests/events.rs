@@ -885,3 +885,146 @@ async fn events_works_through_custom_ca_and_http_connect_proxy_and_rejects_untru
     proxy_task.abort();
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn events_tracks_separate_socket_quota_and_skips_duplicate_send_wakes() {
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    admin
+        .call(Action::Create {
+            room: "quota-room".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+
+    // Open two /v1/ws sockets and two /v1/events streams simultaneously and verify /health
+    // reports independent active_sockets vs active_event_sockets counters.
+    let (mut ws_a, _) = connect_async(format!("ws://{}/v1/ws", relay.addr))
+        .await
+        .unwrap();
+    let (mut ws_b, _) = connect_async(format!("ws://{}/v1/ws", relay.addr))
+        .await
+        .unwrap();
+    let (_, mut ev_a) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "admin",
+        &relay.admin_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+    let (_, mut ev_b) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "admin",
+        &relay.admin_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+
+    let http = net::local_http_client_builder().build().unwrap();
+    let health_url = format!("http://{}/health", relay.addr);
+    let mut snap = serde_json::Value::Null;
+    for _ in 0..40 {
+        let body = http
+            .get(&health_url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        snap = serde_json::from_slice(&body).unwrap();
+        if snap["active_sockets"] == 2 && snap["active_event_sockets"] == 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(snap["active_sockets"], 2);
+    assert_eq!(snap["active_event_sockets"], 2);
+
+    // Closing one /v1/events stream decrements only active_event_sockets, leaving /v1/ws intact.
+    ev_b.close().await;
+    for _ in 0..40 {
+        let body = http
+            .get(&health_url)
+            .send()
+            .await
+            .unwrap()
+            .bytes()
+            .await
+            .unwrap();
+        snap = serde_json::from_slice(&body).unwrap();
+        if snap["active_event_sockets"] == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(snap["active_sockets"], 2);
+    assert_eq!(snap["active_event_sockets"], 1);
+
+    // Idempotent duplicate Action::Send must emit only one Message wake frame.
+    let first = admin
+        .call(Action::Send {
+            room: "quota-room".into(),
+            text: "once".into(),
+            parent: None,
+            id: Some("idem-events-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    assert_ne!(first["duplicate"], true);
+    let dup = admin
+        .call(Action::Send {
+            room: "quota-room".into(),
+            text: "once".into(),
+            parent: None,
+            id: Some("idem-events-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(dup["duplicate"], true);
+
+    let first_ev = tokio::time::timeout(
+        Duration::from_secs(3),
+        ev_a.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        first_ev,
+        RelayPushEvent::Message {
+            room: "quota-room".into(),
+            seq: first["seq"].as_i64().unwrap(),
+            actor: "admin".into(),
+        }
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            ev_a.next_event(Duration::from_secs(10)),
+        )
+        .await
+        .is_err(),
+        "duplicate idempotent send must not emit a second wake event"
+    );
+
+    let _ = ws_a.close(None).await;
+    let _ = ws_b.close(None).await;
+    ev_a.close().await;
+    relay.shutdown().await;
+}

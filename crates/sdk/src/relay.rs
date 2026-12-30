@@ -31,7 +31,7 @@ use std::{
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, broadcast, watch},
-    time::timeout,
+    time::{Instant, sleep, timeout},
 };
 
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
@@ -166,7 +166,9 @@ fn emit_post_events(tx: &broadcast::Sender<RelayEvent>, action: PostAction, resu
     match action {
         PostAction::None => {}
         PostAction::Send { room, actor } => {
-            if let Some(seq) = result["seq"].as_i64() {
+            if result["duplicate"] != true
+                && let Some(seq) = result["seq"].as_i64()
+            {
                 let _ = tx.send(RelayEvent::Message { room, seq, actor });
             }
         }
@@ -526,7 +528,9 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
     let mut quit = state.quit.subscribe();
     let mut unauth_pings: u8 = 0;
 
-    // Phase 1: authenticated Action::Rooms handshake within WS_AUTH_TIMEOUT.
+    // Phase 1: authenticated Action::Rooms handshake within fixed WS_AUTH_TIMEOUT.
+    let auth_sleep = sleep(WS_AUTH_TIMEOUT);
+    tokio::pin!(auth_sleep);
     let mut sub = loop {
         if *quit.borrow() || state.draining.load(Ordering::SeqCst) {
             let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
@@ -537,10 +541,18 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
                 let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
                 return;
             }
-            msg = timeout(WS_AUTH_TIMEOUT, socket.recv()) => msg,
+            _ = &mut auth_sleep => {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    socket.send(close_frame(1008, "authentication timeout")),
+                )
+                .await;
+                return;
+            }
+            msg = socket.recv() => msg,
         };
         match next {
-            Ok(Some(Ok(Message::Binary(bytes)))) => {
+            Some(Ok(Message::Binary(bytes))) => {
                 match authenticate_event_handshake(state.clone(), bytes).await {
                     Ok((reply, Some(subscriber))) => {
                         if !matches!(
@@ -583,7 +595,7 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
                     }
                 }
             }
-            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
                 unauth_pings = unauth_pings.saturating_add(1);
                 if unauth_pings > MAX_UNAUTH_PINGS {
                     let _ = timeout(
@@ -594,7 +606,7 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
                     return;
                 }
             }
-            Ok(Some(Ok(Message::Text(_)))) => {
+            Some(Ok(Message::Text(_))) => {
                 // Reject pre-auth text frames including premature ping frames.
                 let _ = timeout(
                     Duration::from_secs(1),
@@ -607,7 +619,10 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
         }
     };
 
-    // Phase 2: stream encrypted metadata wake notifications until disconnect, revoke/rekey, or drain.
+    // Phase 2: stream encrypted metadata wake notifications until disconnect, revoke/rekey, idle
+    // timeout (reset ONLY by client keepalive traffic, never by outbound broadcasts), or drain.
+    let idle_sleep = sleep(EVENTS_IDLE_TIMEOUT);
+    tokio::pin!(idle_sleep);
     loop {
         if *quit.borrow() || state.draining.load(Ordering::SeqCst) {
             let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
@@ -616,6 +631,14 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
         tokio::select! {
             _ = quit.changed() => {
                 let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
+                break;
+            }
+            _ = &mut idle_sleep => {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    socket.send(close_frame(1000, "idle timeout")),
+                )
+                .await;
                 break;
             }
             ev = sub.events_rx.recv() => {
@@ -691,9 +714,10 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
                     Err(broadcast::error::RecvError::Closed) => break,
                 }
             }
-            msg = timeout(EVENTS_IDLE_TIMEOUT, socket.recv()) => {
+            msg = socket.recv() => {
                 match msg {
-                    Ok(Some(Ok(Message::Text(text)))) if text.as_str() == EVENTS_PING_TEXT => {
+                    Some(Ok(Message::Text(text))) if text.as_str() == EVENTS_PING_TEXT => {
+                        idle_sleep.as_mut().reset(Instant::now() + EVENTS_IDLE_TIMEOUT);
                         if !matches!(
                             timeout(
                                 Duration::from_secs(5),
@@ -705,8 +729,10 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
                             break;
                         }
                     }
-                    Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {}
-                    Ok(Some(Ok(Message::Text(_)))) => {
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                        idle_sleep.as_mut().reset(Instant::now() + EVENTS_IDLE_TIMEOUT);
+                    }
+                    Some(Ok(Message::Text(_))) => {
                         let _ = timeout(
                             Duration::from_secs(1),
                             socket.send(close_frame(1008, "unexpected text frame")),
@@ -714,7 +740,7 @@ async fn event_frames(state: Shared, mut socket: WebSocket) {
                         .await;
                         break;
                     }
-                    Ok(Some(Ok(Message::Binary(_)))) => {
+                    Some(Ok(Message::Binary(_))) => {
                         let _ = timeout(
                             Duration::from_secs(1),
                             socket.send(close_frame(1008, "unexpected binary frame")),
