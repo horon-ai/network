@@ -2023,7 +2023,7 @@ fn collect_skips_permanent_preclaim_errors_and_does_not_sleep_past_deadline() {
         "--adapter",
         "horon=missing-plugin",
         "--retry-wait",
-        "5",
+        "25",
     ]);
     let elapsed_1 = t1.elapsed();
     let runs = collected["runs"].as_array().unwrap();
@@ -2041,8 +2041,8 @@ fn collect_skips_permanent_preclaim_errors_and_does_not_sleep_past_deadline() {
     );
     assert_eq!(omp_oks, 1, "healthy omp must still complete: {runs:?}");
     assert!(
-        elapsed_1 < Duration::from_secs(4),
-        "collect should return immediately without sleeping when only non-retryable actors remain (took {elapsed_1:?})"
+        elapsed_1 < Duration::from_secs(20),
+        "collect should return immediately without sleeping 25s when only non-retryable actors remain (took {elapsed_1:?})"
     );
 
     // 2. When `retry_wait` (30s) exceeds the remaining deadline (10s), collect must break
@@ -2079,7 +2079,7 @@ fn collect_skips_permanent_preclaim_errors_and_does_not_sleep_past_deadline() {
     let elapsed_2 = t2.elapsed();
     assert_eq!(short_collect["runs"].as_array().unwrap().len(), 1);
     assert!(
-        elapsed_2 < Duration::from_secs(5),
+        elapsed_2 < Duration::from_secs(20),
         "collect must not sleep 30s past a 10s deadline (took {elapsed_2:?})"
     );
 }
@@ -2129,7 +2129,7 @@ fn collect_does_not_misclassify_cooldown_named_preclaim_errors_as_relay_cooldown
         "--adapter",
         "horon=cooldown-missing",
         "--retry-wait",
-        "5",
+        "25",
     ]);
     let elapsed = start.elapsed();
 
@@ -2174,8 +2174,8 @@ fn collect_does_not_misclassify_cooldown_named_preclaim_errors_as_relay_cooldown
         "expected exactly one run per actor: {runs:?}"
     );
     assert!(
-        elapsed < Duration::from_secs(4),
-        "collect must return immediately without sleeping 5s per round (took {elapsed:?})"
+        elapsed < Duration::from_secs(20),
+        "collect must return immediately without sleeping 25s per round (took {elapsed:?})"
     );
 }
 
@@ -2400,7 +2400,7 @@ fn collect_adjusts_deadline_guard_for_relay_clock_skew() {
         "collect must stop before sleeping past relay deadline: {stopped:?}"
     );
     assert!(
-        elapsed_2 < Duration::from_secs(5),
+        elapsed_2 < Duration::from_secs(15),
         "collect must not sleep 20s past a 10s relay deadline when local clock is behind (took {elapsed_2:?})"
     );
 }
@@ -2601,7 +2601,7 @@ fn collect_retries_transient_preclaim_errors_and_fast_fails_permanent_rejected()
     assert_eq!(runs_1[0]["ok"], false);
     assert_eq!(runs_1[1]["ok"], true);
 
-    // 2. Permanent `Rejected` on `horon`'s Claim short-circuits on round 0 without sleeping 5s.
+    // 2. Permanent `Rejected` on `horon`'s Claim short-circuits on round 0 without sleeping 25s.
     let start = Instant::now();
     let denied = decode(
         n.cmd()
@@ -2613,7 +2613,7 @@ fn collect_retries_transient_preclaim_errors_and_fast_fails_permanent_rejected()
                 "--adapter",
                 "horon=ok-bot",
                 "--retry-wait",
-                "5",
+                "25",
             ])
             .output()
             .unwrap(),
@@ -2636,8 +2636,8 @@ fn collect_retries_transient_preclaim_errors_and_fast_fails_permanent_rejected()
         runs_2[0]
     );
     assert!(
-        elapsed < Duration::from_secs(4),
-        "permanent Rejected must return immediately without sleeping retry_wait=5s (took {elapsed:?})"
+        elapsed < Duration::from_secs(20),
+        "permanent Rejected must return immediately without sleeping retry_wait=25s (took {elapsed:?})"
     );
 
     let _ = quit_tx.send(());

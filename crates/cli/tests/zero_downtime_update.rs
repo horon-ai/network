@@ -1450,6 +1450,7 @@ async fn rejected_live_candidate_preserves_prior_previous_and_rollback_verifies_
         let bin_b = work.path().join("horon-v4-b.bin");
         fs::write(&bin_b, b"v4-b-payload").unwrap();
         let sha_b = file_sha256(&bin_b).unwrap();
+        assert_ne!(sha_b, sha_a);
         let (m_b, pub_key) = write_signed_manifest(
             &n,
             work.path(),
@@ -1469,6 +1470,8 @@ async fn rejected_live_candidate_preserves_prior_previous_and_rollback_verifies_
             "--artifact",
             bin_b.to_str().unwrap(),
         ]);
+        assert_eq!(file_sha256(&installed_bin).unwrap(), sha_b);
+        assert_eq!(file_sha256(&previous_bin).unwrap(), sha_a);
         sha_b
     };
 
