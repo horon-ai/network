@@ -256,8 +256,9 @@ fn install_does_not_write_through_a_symlinked_directory() {
 fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
     use horon_network_crypto::Identity;
     use horon_network_setup::{
-        ArtifactEntry, ProtocolRange, ReleaseManifest, SignedReleaseManifest, UpdatePolicy,
-        UpgradeEligibility, acquire_upgrade_lock, current_target,
+        ArtifactEntry, CURRENT_SCHEMA_VERSION, ProtocolRange, ReleaseManifest,
+        SignedReleaseManifest, UpdatePolicy, UpgradeEligibility, acquire_upgrade_lock,
+        current_target,
     };
     use std::collections::BTreeMap;
 
@@ -308,10 +309,13 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
         UpgradeEligibility::Eligible
     );
 
-    // Incompatible protocol range is refused.
-    let mut incompatible = manifest;
+    // Incompatible protocol range or future breaking schema requirement is refused.
+    let mut incompatible = manifest.clone();
     incompatible.protocol = ProtocolRange { min: 9, max: 10 };
     assert!(incompatible.check_eligibility("0.1.0", false).is_err());
+    let mut breaking_schema = manifest;
+    breaking_schema.min_schema_version = CURRENT_SCHEMA_VERSION + 1;
+    assert!(breaking_schema.check_eligibility("0.1.0", false).is_err());
 
     // Update policy rejects enabled state without pinned signer and URL, and rejects backslash/credential URLs.
     let mut policy = UpdatePolicy {

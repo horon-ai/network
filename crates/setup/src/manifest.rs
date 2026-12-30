@@ -17,6 +17,8 @@ use crate::{hex, managed, read_managed_file, write_atomic};
 pub const CURRENT_PROTOCOL_MIN: u32 = 1;
 /// Highest wire protocol version supported by this release.
 pub const CURRENT_PROTOCOL_MAX: u32 = 1;
+/// Highest SQLite schema version (`PRAGMA user_version`) supported by this release.
+pub const CURRENT_SCHEMA_VERSION: u32 = 3;
 /// Maximum accepted release manifest JSON size (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum accepted binary artifact size (256 MiB).
@@ -169,6 +171,12 @@ impl ReleaseManifest {
             self.protocol.max,
             CURRENT_PROTOCOL_MIN,
             CURRENT_PROTOCOL_MAX
+        );
+        ensure!(
+            self.min_schema_version <= CURRENT_SCHEMA_VERSION,
+            "release requires schema version {} (current binary supports up to {}); use an offline backup/restore migration",
+            self.min_schema_version,
+            CURRENT_SCHEMA_VERSION
         );
         let current = Version::parse(current_version).context("invalid current version")?;
         let target = Version::parse(&self.version).context("invalid target version")?;

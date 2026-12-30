@@ -36,9 +36,9 @@
 pub mod manifest;
 
 pub use manifest::{
-    ArtifactEntry, CURRENT_PROTOCOL_MAX, CURRENT_PROTOCOL_MIN, ProtocolRange, ReleaseManifest,
-    SignedReleaseManifest, UpdatePolicy, UpgradeAuditEvent, UpgradeEligibility, UpgradeRecord,
-    UpgradeState, append_upgrade_audit, current_target,
+    ArtifactEntry, CURRENT_PROTOCOL_MAX, CURRENT_PROTOCOL_MIN, CURRENT_SCHEMA_VERSION,
+    ProtocolRange, ReleaseManifest, SignedReleaseManifest, UpdatePolicy, UpgradeAuditEvent,
+    UpgradeEligibility, UpgradeRecord, UpgradeState, append_upgrade_audit, current_target,
 };
 
 use anyhow::{Context, Result, bail, ensure};
