@@ -1,7 +1,7 @@
 //! Full Horon Network relay state machine executing over [`SqlDb`]
 //! (SQLite-backed Cloudflare Durable Objects in production, in-memory SQLite in tests).
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64ct::{Base64, Encoding as _};
@@ -22,6 +22,19 @@ const MAX_QUERY_BYTES: usize = 256;
 const MAX_WRAPPED_KEY_BYTES: usize = 16 * 1024;
 const CALL_TOKENS: i64 = 4096;
 const CALL_MICROS: i64 = 10_000;
+const PERMIT_LEASE_SECS: i64 = 120;
+const MAX_POLICY_ACTORS: usize = 64;
+const MAX_REQUIRED_AGENTS: usize = 16;
+const MIN_DEADLINE_SECS: i64 = 10;
+const DEFAULT_DEADLINE_SECS: i64 = 300;
+const MAX_DEADLINE_SECS: i64 = 3600;
+const MIN_MAX_RETRIES: i64 = 1;
+const DEFAULT_MAX_RETRIES: i64 = 2;
+const MAX_MAX_RETRIES: i64 = 3;
+const MAX_REQUIRED_BUDGET: i64 = 32;
+const MAX_TOTAL_RETRY_ATTEMPTS: i64 = 5;
+const MAX_POLICY_OVERRIDES: i64 = 50;
+const MAX_REQUIRED_STATUS_ROWS: i64 = 50;
 const BACKUP_DERIVE_LABEL: &[u8] = b"horon/cf/backup/v1";
 const BACKUP_AAD: &[u8] = b"horon-cf-backup-v1";
 
@@ -42,9 +55,20 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS reads(seq INTEGER REFERENCES messages, actor TEXT REFERENCES actors, PRIMARY KEY(seq,actor))",
     "CREATE TABLE IF NOT EXISTS threads(root INTEGER PRIMARY KEY REFERENCES messages, expires INTEGER NOT NULL, budget INTEGER NOT NULL DEFAULT 8, depth INTEGER NOT NULL DEFAULT 4, auto INTEGER NOT NULL DEFAULT 0, stopped TEXT, failures INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 32768, micros INTEGER NOT NULL DEFAULT 80000)",
     "CREATE INDEX IF NOT EXISTS threads_stopped ON threads(root) WHERE stopped IS NOT NULL",
-    "CREATE TABLE IF NOT EXISTS permits(id TEXT PRIMARY KEY, actor TEXT REFERENCES actors, root INTEGER REFERENCES threads, parent INTEGER REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, UNIQUE(actor,parent,kind))",
+    "CREATE TABLE IF NOT EXISTS permits(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt))",
     "CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp)",
     "CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open'",
+    "CREATE TABLE IF NOT EXISTS reply_policies(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 300 CHECK(deadline_secs BETWEEN 10 AND 3600), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq))",
+    "CREATE INDEX IF NOT EXISTS reply_policies_room ON reply_policies(room,scope,target_seq)",
+    "CREATE TABLE IF NOT EXISTS reply_policy_actors(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('responder','required')), actor TEXT NOT NULL REFERENCES actors, PRIMARY KEY(scope,room,target_seq,list_kind,actor), FOREIGN KEY(scope,room,target_seq) REFERENCES reply_policies(scope,room,target_seq) ON DELETE CASCADE)",
+    "CREATE INDEX IF NOT EXISTS reply_policy_actors_actor ON reply_policy_actors(actor,room)",
+    "CREATE TABLE IF NOT EXISTS required_tasks(target_seq INTEGER PRIMARY KEY NOT NULL REFERENCES messages, room TEXT NOT NULL REFERENCES rooms, root INTEGER NOT NULL REFERENCES threads, mode TEXT NOT NULL CHECK(mode IN ('all','explicit')), created_by TEXT NOT NULL REFERENCES actors, created_at INTEGER NOT NULL, deadline INTEGER NOT NULL CHECK(deadline > 0), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 5), completed_at INTEGER, closed_reason TEXT)",
+    "CREATE INDEX IF NOT EXISTS required_tasks_room_root ON required_tasks(room,root,target_seq)",
+    "CREATE TABLE IF NOT EXISTS required_turns(target_seq INTEGER NOT NULL REFERENCES required_tasks(target_seq) ON DELETE CASCADE, actor TEXT NOT NULL REFERENCES actors, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','answered','failed')), attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0), last_permit TEXT, reply_seq INTEGER REFERENCES messages(seq), claimed_at INTEGER, answered_at INTEGER, last_error TEXT, PRIMARY KEY(target_seq,actor))",
+    "CREATE INDEX IF NOT EXISTS required_turns_actor ON required_turns(actor,status)",
+    "CREATE TABLE IF NOT EXISTS policy_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER NOT NULL, room TEXT NOT NULL REFERENCES rooms, scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), target_seq INTEGER NOT NULL, actor TEXT NOT NULL REFERENCES actors, change TEXT NOT NULL CHECK(change IN ('set','clear','require','retry')), detail TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS policy_audit_room ON policy_audit(room,seq DESC)",
     "CREATE TABLE IF NOT EXISTS packages(room TEXT REFERENCES rooms, name TEXT, version TEXT, author TEXT REFERENCES actors, digest TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(room,name,version))",
     "CREATE TABLE IF NOT EXISTS installed(actor TEXT REFERENCES actors, digest TEXT, PRIMARY KEY(actor,digest))",
     "CREATE TABLE IF NOT EXISTS replay(nonce TEXT PRIMARY KEY, stamp INTEGER NOT NULL)",
@@ -53,6 +77,16 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE INDEX IF NOT EXISTS limiter ON audit(actor,stamp)",
     "CREATE INDEX IF NOT EXISTS audit_denied ON audit(outcome) WHERE outcome = 'denied'",
     "CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value BLOB NOT NULL)",
+];
+
+const REBUILD_PERMITS_V4_STATEMENTS: &[&str] = &[
+    "CREATE TABLE permits_v4(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt))",
+    "INSERT INTO permits_v4(id,actor,root,parent,kind,stamp,status,attempt) SELECT id,actor,root,parent,kind,stamp,status,1 FROM permits",
+    "DROP TABLE permits",
+    "ALTER TABLE permits_v4 RENAME TO permits",
+    "CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp)",
+    "CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open'",
+    "CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open'",
 ];
 
 /// Retryable deferral marker matching `horon-network-core::Deferred`.
@@ -210,6 +244,24 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
     pub fn init(db: &'a D, key: [u8; 32], admin_fingerprint: &str) -> Result<Self> {
         let key = Zeroizing::new(key);
         valid_hash(admin_fingerprint)?;
+        // Idempotent v3 -> v4 rebuild for existing Durable Object SQLite stores whose `permits`
+        // table predates the `attempt` column and `UNIQUE(actor,parent,kind,attempt)` constraint.
+        db.transaction(|| {
+            if let Some(row) = db
+                .exec(
+                    "SELECT sql FROM sqlite_master WHERE type='table' AND name='permits'",
+                    &[],
+                )?
+                .optional()
+                && let Some(sql) = row.col(0)?.as_opt_str()?
+                && !sql.to_ascii_lowercase().contains("attempt")
+            {
+                for stmt in REBUILD_PERMITS_V4_STATEMENTS {
+                    db.exec(stmt, &[])?;
+                }
+            }
+            Ok(())
+        })?;
         for stmt in SCHEMA_STATEMENTS {
             db.exec(stmt, &[])?;
         }
@@ -625,6 +677,117 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let reply_policies = self
+            .db
+            .exec(
+                "SELECT scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at FROM reply_policies ORDER BY room,scope,target_seq",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "scope": r.col(0)?.as_str()?,
+                    "room": r.col(1)?.as_str()?,
+                    "target_seq": r.col(2)?.as_i64()?,
+                    "mode": r.col(3)?.as_str()?,
+                    "require_mode": r.col(4)?.as_str()?,
+                    "deadline_secs": r.col(5)?.as_i64()?,
+                    "max_retries": r.col(6)?.as_i64()?,
+                    "updated_by": r.col(7)?.as_str()?,
+                    "updated_at": r.col(8)?.as_i64()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let reply_policy_actors = self
+            .db
+            .exec(
+                "SELECT scope,room,target_seq,list_kind,actor FROM reply_policy_actors ORDER BY room,scope,target_seq,list_kind,actor",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "scope": r.col(0)?.as_str()?,
+                    "room": r.col(1)?.as_str()?,
+                    "target_seq": r.col(2)?.as_i64()?,
+                    "list_kind": r.col(3)?.as_str()?,
+                    "actor": r.col(4)?.as_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let required_tasks = self
+            .db
+            .exec(
+                "SELECT target_seq,room,root,mode,created_by,created_at,deadline,max_retries,completed_at,closed_reason FROM required_tasks ORDER BY target_seq",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "target_seq": r.col(0)?.as_i64()?,
+                    "room": r.col(1)?.as_str()?,
+                    "root": r.col(2)?.as_i64()?,
+                    "mode": r.col(3)?.as_str()?,
+                    "created_by": r.col(4)?.as_str()?,
+                    "created_at": r.col(5)?.as_i64()?,
+                    "deadline": r.col(6)?.as_i64()?,
+                    "max_retries": r.col(7)?.as_i64()?,
+                    "completed_at": r.col(8)?.as_opt_i64()?,
+                    "closed_reason": r.col(9)?.as_opt_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let required_turns = self
+            .db
+            .exec(
+                "SELECT target_seq,actor,status,attempts,last_permit,reply_seq,claimed_at,answered_at,last_error FROM required_turns ORDER BY target_seq,actor",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "target_seq": r.col(0)?.as_i64()?,
+                    "actor": r.col(1)?.as_str()?,
+                    "status": r.col(2)?.as_str()?,
+                    "attempts": r.col(3)?.as_i64()?,
+                    "last_permit": r.col(4)?.as_opt_str()?,
+                    "reply_seq": r.col(5)?.as_opt_i64()?,
+                    "claimed_at": r.col(6)?.as_opt_i64()?,
+                    "answered_at": r.col(7)?.as_opt_i64()?,
+                    "last_error": r.col(8)?.as_opt_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let policy_audit = self
+            .db
+            .exec(
+                "SELECT seq,stamp,room,scope,target_seq,actor,change,detail FROM policy_audit ORDER BY seq",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "seq": r.col(0)?.as_i64()?,
+                    "stamp": r.col(1)?.as_i64()?,
+                    "room": r.col(2)?.as_str()?,
+                    "scope": r.col(3)?.as_str()?,
+                    "target_seq": r.col(4)?.as_i64()?,
+                    "actor": r.col(5)?.as_str()?,
+                    "change": r.col(6)?.as_str()?,
+                    "detail": r.col(7)?.as_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         let payload = json!({
             "format": "horon-cf-snapshot-v1",
             "exported_at": now_secs,
@@ -635,6 +798,11 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             "filters": filters,
             "messages": messages,
             "threads": threads,
+            "reply_policies": reply_policies,
+            "reply_policy_actors": reply_policy_actors,
+            "required_tasks": required_tasks,
+            "required_turns": required_turns,
+            "policy_audit": policy_audit,
             "packages": packages,
             "installed": installed,
         });
@@ -714,6 +882,220 @@ fn decrypt_row<D: SqlDb>(
         "root": row.root,
         "untrusted": untrusted,
     }))
+}
+
+struct SendPolicyOpts {
+    responders: Option<Vec<String>>,
+    require_all: bool,
+    require: Option<Vec<String>>,
+    no_require: bool,
+    deadline: Option<i64>,
+    max_retries: Option<i64>,
+}
+
+struct PreparedSendPolicy {
+    message_policy: Option<MessagePolicySpec>,
+    required_task: Option<RequiredTaskSpec>,
+}
+
+struct MessagePolicySpec {
+    mode: String,
+    responders: Vec<String>,
+    require_mode: String,
+    required: Vec<String>,
+    deadline_secs: i64,
+    max_retries: i64,
+}
+
+struct RequiredTaskSpec {
+    mode: String,
+    actors: Vec<String>,
+    deadline_secs: i64,
+    max_retries: i64,
+}
+
+struct SetPolicyOpts {
+    room: String,
+    thread: Option<i64>,
+    message: Option<i64>,
+    responders: Option<Vec<String>>,
+    require_all: bool,
+    require: Option<Vec<String>>,
+    no_require: bool,
+    deadline: Option<i64>,
+    max_retries: Option<i64>,
+}
+
+#[derive(Clone, Debug)]
+struct StoredPolicy {
+    scope: String,
+    target_seq: i64,
+    mode: String,
+    responders: Vec<String>,
+    require_mode: String,
+    required: Vec<String>,
+    deadline_secs: i64,
+    max_retries: i64,
+    updated_by: String,
+    updated_at: i64,
+}
+
+#[derive(Clone, Debug)]
+struct EffectivePolicy {
+    source: String,
+    mode: String,
+    responders: Vec<String>,
+    require_mode: String,
+    required: Vec<String>,
+    deadline_secs: i64,
+    max_retries: i64,
+}
+
+impl EffectivePolicy {
+    fn default_policy() -> Self {
+        Self {
+            source: "default".into(),
+            mode: "all".into(),
+            responders: Vec::new(),
+            require_mode: "none".into(),
+            required: Vec::new(),
+            deadline_secs: DEFAULT_DEADLINE_SECS,
+            max_retries: DEFAULT_MAX_RETRIES,
+        }
+    }
+
+    fn from_stored(stored: StoredPolicy) -> Self {
+        Self {
+            source: stored.scope,
+            mode: stored.mode,
+            responders: stored.responders,
+            require_mode: stored.require_mode,
+            required: stored.required,
+            deadline_secs: stored.deadline_secs,
+            max_retries: stored.max_retries,
+        }
+    }
+
+    fn allows(&self, actor: &str) -> bool {
+        allows_mode(&self.mode, &self.responders, actor)
+    }
+}
+
+fn allows_mode(mode: &str, responders: &[String], actor: &str) -> bool {
+    match mode {
+        "all" => true,
+        "none" => false,
+        "allowlist" => responders
+            .binary_search_by(|entry| entry.as_str().cmp(actor))
+            .is_ok(),
+        _ => false,
+    }
+}
+
+fn stored_policy_json(p: StoredPolicy) -> Value {
+    json!({
+        "scope": p.scope,
+        "target_seq": p.target_seq,
+        "mode": p.mode,
+        "responders": p.responders,
+        "require_mode": p.require_mode,
+        "required": p.required,
+        "deadline_secs": p.deadline_secs,
+        "max_retries": p.max_retries,
+        "updated_by": p.updated_by,
+        "updated_at": p.updated_at,
+    })
+}
+
+fn validate_deadline(secs: i64, label: &str) -> Result<()> {
+    ensure!(
+        (MIN_DEADLINE_SECS..=MAX_DEADLINE_SECS).contains(&secs),
+        "{label} must be between {MIN_DEADLINE_SECS} and {MAX_DEADLINE_SECS} seconds"
+    );
+    Ok(())
+}
+
+fn validate_max_retries(retries: i64) -> Result<()> {
+    ensure!(
+        (MIN_MAX_RETRIES..=MAX_MAX_RETRIES).contains(&retries),
+        "max_retries must be between {MIN_MAX_RETRIES} and {MAX_MAX_RETRIES}"
+    );
+    Ok(())
+}
+
+fn check_non_owner_narrowing(
+    parent: &EffectivePolicy,
+    mode: &str,
+    responders: &[String],
+) -> Result<()> {
+    if parent.mode == "all" {
+        return Ok(());
+    }
+    ensure!(
+        mode != "all",
+        "non-owner cannot widen responder policy beyond room or thread policy"
+    );
+    if mode == "allowlist" {
+        for actor in responders {
+            ensure!(
+                parent.allows(actor),
+                "non-owner cannot widen responder policy beyond room or thread policy"
+            );
+        }
+    }
+    Ok(())
+}
+
+struct RequiredSlot {
+    status: String,
+    attempts: i64,
+    deadline: i64,
+    max_retries: i64,
+    closed_reason: Option<String>,
+    required_count: i64,
+}
+
+struct RequiredTaskRow {
+    target_seq: i64,
+    room: String,
+    root: i64,
+    mode: String,
+    created_by: String,
+    created_at: i64,
+    deadline: i64,
+    max_retries: i64,
+    completed_at: Option<i64>,
+    closed_reason: Option<String>,
+    thread_stopped: Option<String>,
+}
+
+struct RequiredTurnRow {
+    actor: String,
+    status: String,
+    attempts: i64,
+    reply_seq: Option<i64>,
+    claimed_at: Option<i64>,
+    answered_at: Option<i64>,
+    last_error: Option<String>,
+    open_permit_stamp: Option<i64>,
+}
+
+struct ThreadStatusRow {
+    root: i64,
+    expires: i64,
+    remaining: i64,
+    approved: bool,
+    alert: Option<String>,
+    tokens: i64,
+    micros: i64,
+    failures: i64,
+}
+
+struct RequiredSummaryCounts {
+    total: i64,
+    pending: i64,
+    completed: i64,
+    failed: i64,
 }
 
 struct ContextOp<'a, D: SqlDb> {
@@ -820,7 +1202,757 @@ impl<D: SqlDb> ContextOp<'_, D> {
             "UPDATE permits SET status='revoked' WHERE root=?1 AND status='open'",
             &[SqlVal::from(root)],
         )?;
+        self.db.exec(
+            "UPDATE required_tasks SET closed_reason=coalesce(closed_reason,?1) WHERE root=?2 AND completed_at IS NULL",
+            &[SqlVal::from(reason), SqlVal::from(root)],
+        )?;
+        self.db.exec(
+            "UPDATE required_turns SET status='failed', last_error=coalesce(last_error,?1) WHERE status='claimed' AND target_seq IN (SELECT target_seq FROM required_tasks WHERE root=?2 AND completed_at IS NULL)",
+            &[SqlVal::from(reason), SqlVal::from(root)],
+        )?;
         Ok(json!({"error": reason, "root": root, "escalate": "human"}))
+    }
+
+    fn load_policy_actors(
+        &self,
+        scope: &str,
+        room: &str,
+        target_seq: i64,
+        list_kind: &str,
+    ) -> Result<Vec<String>> {
+        self.db
+            .exec(
+                "SELECT actor FROM reply_policy_actors WHERE scope=?1 AND room=?2 AND target_seq=?3 AND list_kind=?4 ORDER BY actor",
+                &[
+                    SqlVal::from(scope),
+                    SqlVal::from(room),
+                    SqlVal::from(target_seq),
+                    SqlVal::from(list_kind),
+                ],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| Ok(r.col(0)?.as_str()?.to_owned()))
+            .collect()
+    }
+
+    fn load_stored_policy(
+        &self,
+        scope: &str,
+        room: &str,
+        target_seq: i64,
+    ) -> Result<Option<StoredPolicy>> {
+        let Some(row) = self
+            .db
+            .exec(
+                "SELECT mode, require_mode, deadline_secs, max_retries, updated_by, updated_at \
+                 FROM reply_policies WHERE scope=?1 AND room=?2 AND target_seq=?3",
+                &[
+                    SqlVal::from(scope),
+                    SqlVal::from(room),
+                    SqlVal::from(target_seq),
+                ],
+            )?
+            .optional()
+        else {
+            return Ok(None);
+        };
+        let mode = row.col(0)?.as_str()?.to_owned();
+        let require_mode = row.col(1)?.as_str()?.to_owned();
+        let deadline_secs = row.col(2)?.as_i64()?;
+        let max_retries = row.col(3)?.as_i64()?;
+        let updated_by = row.col(4)?.as_str()?.to_owned();
+        let updated_at = row.col(5)?.as_i64()?;
+        let responders = self.load_policy_actors(scope, room, target_seq, "responder")?;
+        let required = self.load_policy_actors(scope, room, target_seq, "required")?;
+        Ok(Some(StoredPolicy {
+            scope: scope.to_owned(),
+            target_seq,
+            mode,
+            responders,
+            require_mode,
+            required,
+            deadline_secs,
+            max_retries,
+            updated_by,
+            updated_at,
+        }))
+    }
+
+    fn effective_policy(
+        &self,
+        room: &str,
+        root: Option<i64>,
+        message: Option<i64>,
+    ) -> Result<EffectivePolicy> {
+        if let Some(m) = message
+            && let Some(p) = self.load_stored_policy("message", room, m)?
+        {
+            return Ok(EffectivePolicy::from_stored(p));
+        }
+        if let Some(r) = root
+            && let Some(p) = self.load_stored_policy("thread", room, r)?
+        {
+            return Ok(EffectivePolicy::from_stored(p));
+        }
+        if let Some(p) = self.load_stored_policy("room", room, 0)? {
+            return Ok(EffectivePolicy::from_stored(p));
+        }
+        Ok(EffectivePolicy::default_policy())
+    }
+
+    fn ensure_responder_allowed(
+        &self,
+        room: &str,
+        root: Option<i64>,
+        message: Option<i64>,
+    ) -> Result<()> {
+        let policy = self.effective_policy(room, root, message)?;
+        ensure!(
+            policy.allows(self.actor),
+            "reply policy denied: actor '{}' is not an allowed responder",
+            self.actor
+        );
+        Ok(())
+    }
+
+    fn validate_agent_actor(
+        &self,
+        room: &str,
+        actor: &str,
+        require_room_writer: bool,
+        role_label: &str,
+    ) -> Result<()> {
+        valid_id(actor)?;
+        let Some(row) = self
+            .db
+            .exec(
+                "SELECT a.human, a.fingerprint NOT LIKE 'revoked:%', m.role \
+                 FROM actors a LEFT JOIN members m ON m.actor=a.id AND m.room=?1 \
+                 WHERE a.id=?2",
+                &[SqlVal::from(room), SqlVal::from(actor)],
+            )?
+            .optional()
+        else {
+            bail!("{role_label} '{actor}' must be an active non-human agent");
+        };
+        let human = row.col(0)?.as_bool()?;
+        let active = row.col(1)?.as_bool()?;
+        let member_role = row.col(2)?.as_opt_str()?;
+        ensure!(
+            !human && active,
+            "{role_label} '{actor}' must be an active non-human agent"
+        );
+        if require_room_writer {
+            ensure!(
+                member_role == Some("writer"),
+                "{role_label} '{actor}' must be a joined writer in room '{room}'"
+            );
+        }
+        Ok(())
+    }
+
+    fn parse_responders(
+        &self,
+        room: &str,
+        raw: Vec<String>,
+        require_room_writer: bool,
+    ) -> Result<(String, Vec<String>)> {
+        ensure!(
+            !raw.is_empty(),
+            "responders list cannot be empty; use 'all' or 'none'"
+        );
+        if raw.len() == 1 && raw[0] == "all" {
+            return Ok(("all".into(), Vec::new()));
+        }
+        if raw.len() == 1 && raw[0] == "none" {
+            return Ok(("none".into(), Vec::new()));
+        }
+        let mut set = BTreeSet::new();
+        for item in raw {
+            ensure!(
+                item != "all" && item != "none",
+                "cannot mix 'all' or 'none' with specific responder IDs"
+            );
+            valid_id(&item)?;
+            set.insert(item);
+        }
+        ensure!(
+            set.len() <= MAX_POLICY_ACTORS,
+            "at most {MAX_POLICY_ACTORS} responders allowed"
+        );
+        for actor in &set {
+            self.validate_agent_actor(room, actor, require_room_writer, "responder")?;
+        }
+        Ok(("allowlist".into(), set.into_iter().collect()))
+    }
+
+    fn parse_required_list(
+        &self,
+        room: &str,
+        raw: Vec<String>,
+        responder_mode: &str,
+        responders: &[String],
+    ) -> Result<Vec<String>> {
+        ensure!(!raw.is_empty(), "required agent list cannot be empty");
+        let mut set = BTreeSet::new();
+        for item in raw {
+            valid_id(&item)?;
+            set.insert(item);
+        }
+        ensure!(
+            set.len() <= MAX_REQUIRED_AGENTS,
+            "at most {MAX_REQUIRED_AGENTS} required agents allowed"
+        );
+        for actor in &set {
+            self.validate_agent_actor(room, actor, true, "required actor")?;
+            ensure!(
+                allows_mode(responder_mode, responders, actor),
+                "required actor '{actor}' is excluded by responder policy"
+            );
+        }
+        Ok(set.into_iter().collect())
+    }
+
+    fn eligible_room_agents(
+        &self,
+        room: &str,
+        responder_mode: &str,
+        responders: &[String],
+    ) -> Result<Vec<String>> {
+        if responder_mode == "none" {
+            return Ok(Vec::new());
+        }
+        let rows = self
+            .db
+            .exec(
+                "SELECT m.actor FROM members m JOIN actors a ON a.id=m.actor \
+                 WHERE m.room=?1 AND m.role='writer' AND a.human=0 AND a.fingerprint NOT LIKE 'revoked:%' \
+                 ORDER BY m.actor",
+                &[SqlVal::from(room)],
+            )?
+            .rows;
+        let mut actors = Vec::new();
+        for row in rows {
+            let actor = row.col(0)?.as_str()?.to_owned();
+            if allows_mode(responder_mode, responders, &actor) {
+                actors.push(actor);
+            }
+        }
+        Ok(actors)
+    }
+
+    fn write_policy_row(
+        &self,
+        scope: &str,
+        room: &str,
+        target_seq: i64,
+        spec: &MessagePolicySpec,
+    ) -> Result<()> {
+        self.db.exec(
+            "DELETE FROM reply_policy_actors WHERE scope=?1 AND room=?2 AND target_seq=?3",
+            &[
+                SqlVal::from(scope),
+                SqlVal::from(room),
+                SqlVal::from(target_seq),
+            ],
+        )?;
+        self.db.exec(
+            "INSERT INTO reply_policies(scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9) \
+             ON CONFLICT(scope,room,target_seq) DO UPDATE SET \
+               mode=excluded.mode, require_mode=excluded.require_mode, \
+               deadline_secs=excluded.deadline_secs, max_retries=excluded.max_retries, \
+               updated_by=excluded.updated_by, updated_at=excluded.updated_at",
+            &[
+                SqlVal::from(scope),
+                SqlVal::from(room),
+                SqlVal::from(target_seq),
+                SqlVal::from(spec.mode.as_str()),
+                SqlVal::from(spec.require_mode.as_str()),
+                SqlVal::from(spec.deadline_secs),
+                SqlVal::from(spec.max_retries),
+                SqlVal::from(self.actor),
+                SqlVal::from(self.at),
+            ],
+        )?;
+        for actor in &spec.responders {
+            self.db.exec(
+                "INSERT INTO reply_policy_actors(scope,room,target_seq,list_kind,actor) VALUES(?1,?2,?3,?4,?5)",
+                &[
+                    SqlVal::from(scope),
+                    SqlVal::from(room),
+                    SqlVal::from(target_seq),
+                    SqlVal::from("responder"),
+                    SqlVal::from(actor.as_str()),
+                ],
+            )?;
+        }
+        for actor in &spec.required {
+            self.db.exec(
+                "INSERT INTO reply_policy_actors(scope,room,target_seq,list_kind,actor) VALUES(?1,?2,?3,?4,?5)",
+                &[
+                    SqlVal::from(scope),
+                    SqlVal::from(room),
+                    SqlVal::from(target_seq),
+                    SqlVal::from("required"),
+                    SqlVal::from(actor.as_str()),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn record_policy_audit(
+        &self,
+        room: &str,
+        scope: &str,
+        target_seq: i64,
+        change: &str,
+        detail: &Value,
+    ) -> Result<()> {
+        let encoded = serde_json::to_string(detail)?;
+        self.db.exec(
+            "INSERT INTO policy_audit(stamp,room,scope,target_seq,actor,change,detail) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            &[
+                SqlVal::from(self.at),
+                SqlVal::from(room),
+                SqlVal::from(scope),
+                SqlVal::from(target_seq),
+                SqlVal::from(self.actor),
+                SqlVal::from(change),
+                SqlVal::from(encoded.as_str()),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn revoke_disallowed_open_permits(
+        &self,
+        room: &str,
+        scope: &str,
+        target_seq: i64,
+    ) -> Result<i64> {
+        let rows = match scope {
+            "message" => {
+                self.db
+                    .exec(
+                        "SELECT p.id, p.actor, p.root, p.parent FROM permits p \
+                         JOIN messages m ON m.seq=p.root \
+                         WHERE m.room=?1 AND p.parent=?2 AND p.status='open'",
+                        &[SqlVal::from(room), SqlVal::from(target_seq)],
+                    )?
+                    .rows
+            }
+            "thread" => {
+                self.db
+                    .exec(
+                        "SELECT p.id, p.actor, p.root, p.parent FROM permits p \
+                         JOIN messages m ON m.seq=p.root \
+                         WHERE m.room=?1 AND p.root=?2 AND p.status='open'",
+                        &[SqlVal::from(room), SqlVal::from(target_seq)],
+                    )?
+                    .rows
+            }
+            _ => {
+                self.db
+                    .exec(
+                        "SELECT p.id, p.actor, p.root, p.parent FROM permits p \
+                         JOIN messages m ON m.seq=p.root \
+                         WHERE m.room=?1 AND p.status='open'",
+                        &[SqlVal::from(room)],
+                    )?
+                    .rows
+            }
+        };
+        let mut revoked = 0i64;
+        for row in rows {
+            let permit_id = row.col(0)?.as_str()?.to_owned();
+            let actor = row.col(1)?.as_str()?.to_owned();
+            let root = row.col(2)?.as_i64()?;
+            let parent = row.col(3)?.as_i64()?;
+            let eff = self.effective_policy(room, Some(root), Some(parent))?;
+            if !eff.allows(&actor) {
+                let updated = self
+                    .db
+                    .exec(
+                        "UPDATE permits SET status='revoked' WHERE id=?1 AND status='open' RETURNING id",
+                        &[SqlVal::from(permit_id.as_str())],
+                    )?
+                    .optional()
+                    .is_some();
+                if updated {
+                    revoked += 1;
+                    self.db.exec(
+                        "UPDATE required_turns SET status='failed', last_error='excluded by reply policy' \
+                         WHERE target_seq=?1 AND actor=?2 AND last_permit=?3 AND status='claimed'",
+                        &[
+                            SqlVal::from(parent),
+                            SqlVal::from(actor.as_str()),
+                            SqlVal::from(permit_id.as_str()),
+                        ],
+                    )?;
+                }
+            }
+        }
+        Ok(revoked)
+    }
+
+    fn create_required_task(
+        &self,
+        room: &str,
+        target_seq: i64,
+        root: i64,
+        spec: &RequiredTaskSpec,
+    ) -> Result<Value> {
+        let deadline = self.at + spec.deadline_secs;
+        self.db.exec(
+            "INSERT INTO required_tasks(target_seq,room,root,mode,created_by,created_at,deadline,max_retries) \
+             VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+            &[
+                SqlVal::from(target_seq),
+                SqlVal::from(room),
+                SqlVal::from(root),
+                SqlVal::from(spec.mode.as_str()),
+                SqlVal::from(self.actor),
+                SqlVal::from(self.at),
+                SqlVal::from(deadline),
+                SqlVal::from(spec.max_retries),
+            ],
+        )?;
+        for actor in &spec.actors {
+            self.db.exec(
+                "INSERT INTO required_turns(target_seq,actor,status,attempts) VALUES(?1,?2,'pending',0)",
+                &[SqlVal::from(target_seq), SqlVal::from(actor.as_str())],
+            )?;
+        }
+        let required_count = spec.actors.len() as i64;
+        let needed_budget = (required_count * spec.max_retries).clamp(8, MAX_REQUIRED_BUDGET);
+        let needed_tokens = needed_budget * CALL_TOKENS;
+        let needed_micros = needed_budget * CALL_MICROS;
+        self.db.exec(
+            "UPDATE threads SET budget=max(budget,?1), tokens=max(tokens,?2), micros=max(micros,?3), expires=max(expires,?4) \
+             WHERE root=?5 AND auto=0 AND stopped IS NULL",
+            &[
+                SqlVal::from(needed_budget),
+                SqlVal::from(needed_tokens),
+                SqlVal::from(needed_micros),
+                SqlVal::from(deadline),
+                SqlVal::from(root),
+            ],
+        )?;
+        self.record_policy_audit(
+            room,
+            "message",
+            target_seq,
+            "require",
+            &json!({
+                "mode": spec.mode,
+                "actors": spec.actors,
+                "deadline": deadline,
+                "deadline_secs": spec.deadline_secs,
+                "max_retries": spec.max_retries,
+            }),
+        )?;
+        Ok(json!({
+            "mode": spec.mode,
+            "actors": spec.actors,
+            "deadline": deadline,
+            "max_retries": spec.max_retries,
+        }))
+    }
+
+    fn create_room_policy(
+        &self,
+        room: &str,
+        responders: Option<Vec<String>>,
+        require_all: bool,
+        deadline: Option<i64>,
+        max_retries: Option<i64>,
+    ) -> Result<()> {
+        if let Some(secs) = deadline {
+            validate_deadline(secs, "deadline")?;
+        }
+        if let Some(retries) = max_retries {
+            validate_max_retries(retries)?;
+        }
+        let (mode, responder_list) = match responders {
+            Some(raw) => self.parse_responders(room, raw, false)?,
+            None => ("all".into(), Vec::new()),
+        };
+        if require_all {
+            ensure!(
+                mode != "none",
+                "cannot require replies when responder policy is 'none'"
+            );
+        }
+        let spec = MessagePolicySpec {
+            mode,
+            responders: responder_list,
+            require_mode: if require_all { "all" } else { "none" }.into(),
+            required: Vec::new(),
+            deadline_secs: deadline.unwrap_or(DEFAULT_DEADLINE_SECS),
+            max_retries: max_retries.unwrap_or(DEFAULT_MAX_RETRIES),
+        };
+        self.write_policy_row("room", room, 0, &spec)?;
+        self.record_policy_audit(
+            room,
+            "room",
+            0,
+            "set",
+            &json!({
+                "mode": spec.mode,
+                "responders": spec.responders,
+                "require_mode": spec.require_mode,
+                "required": spec.required,
+                "deadline_secs": spec.deadline_secs,
+                "max_retries": spec.max_retries,
+            }),
+        )?;
+        Ok(())
+    }
+
+    fn prepare_send_policy(
+        &self,
+        room: &str,
+        parent: Option<i64>,
+        root_opt: Option<i64>,
+        opts: SendPolicyOpts,
+    ) -> Result<PreparedSendPolicy> {
+        let req_flags = usize::from(opts.require_all)
+            + usize::from(opts.require.is_some())
+            + usize::from(opts.no_require);
+        ensure!(
+            req_flags <= 1,
+            "choose at most one of require_all, require, or no_require"
+        );
+        if let Some(secs) = opts.deadline {
+            validate_deadline(secs, "deadline")?;
+        }
+        if let Some(retries) = opts.max_retries {
+            validate_max_retries(retries)?;
+        }
+
+        let parent_policy = self.effective_policy(room, root_opt, None)?;
+        let is_owner = self.owner(room).is_ok();
+        let (has_msg_responders, eff_mode, eff_responders) = match opts.responders {
+            Some(raw) => {
+                let (mode, list) = self.parse_responders(room, raw, true)?;
+                if !is_owner {
+                    check_non_owner_narrowing(&parent_policy, &mode, &list)?;
+                }
+                (true, mode, list)
+            }
+            None => (
+                false,
+                parent_policy.mode.clone(),
+                parent_policy.responders.clone(),
+            ),
+        };
+
+        let inherits_room_require = parent.is_none()
+            && req_flags == 0
+            && !opts.no_require
+            && parent_policy.require_mode != "none";
+        if opts.deadline.is_some() || opts.max_retries.is_some() {
+            ensure!(
+                opts.require_all || opts.require.is_some() || inherits_room_require,
+                "deadline and max_retries require --require-all, --require, or a room default require policy"
+            );
+        }
+
+        let deadline_secs = opts.deadline.unwrap_or(parent_policy.deadline_secs);
+        let max_retries = opts.max_retries.unwrap_or(parent_policy.max_retries);
+
+        let required_task = if opts.require_all {
+            ensure!(
+                eff_mode != "none",
+                "cannot require replies when responder policy is 'none'"
+            );
+            let actors = self.eligible_room_agents(room, &eff_mode, &eff_responders)?;
+            ensure!(!actors.is_empty(), "no eligible agents in room to require");
+            ensure!(
+                actors.len() <= MAX_REQUIRED_AGENTS,
+                "at most {MAX_REQUIRED_AGENTS} required agents allowed"
+            );
+            Some(RequiredTaskSpec {
+                mode: "all".into(),
+                actors,
+                deadline_secs,
+                max_retries,
+            })
+        } else if let Some(raw_req) = opts.require {
+            ensure!(
+                eff_mode != "none",
+                "cannot require replies when responder policy is 'none'"
+            );
+            let actors = self.parse_required_list(room, raw_req, &eff_mode, &eff_responders)?;
+            Some(RequiredTaskSpec {
+                mode: "explicit".into(),
+                actors,
+                deadline_secs,
+                max_retries,
+            })
+        } else if inherits_room_require {
+            let actors = if parent_policy.require_mode == "all" {
+                self.eligible_room_agents(room, &eff_mode, &eff_responders)?
+            } else {
+                let mut filtered = Vec::new();
+                for actor in &parent_policy.required {
+                    if self
+                        .validate_agent_actor(room, actor, true, "required actor")
+                        .is_ok()
+                        && allows_mode(&eff_mode, &eff_responders, actor)
+                    {
+                        filtered.push(actor.clone());
+                    }
+                }
+                filtered
+            };
+            if actors.is_empty() {
+                None
+            } else {
+                ensure!(
+                    actors.len() <= MAX_REQUIRED_AGENTS,
+                    "at most {MAX_REQUIRED_AGENTS} required agents allowed"
+                );
+                Some(RequiredTaskSpec {
+                    mode: parent_policy.require_mode.clone(),
+                    actors,
+                    deadline_secs,
+                    max_retries,
+                })
+            }
+        } else {
+            None
+        };
+
+        if required_task.is_some()
+            && let Some(root) = root_opt
+        {
+            let stopped = self
+                .db
+                .exec(
+                    "SELECT stopped FROM threads WHERE root=?1",
+                    &[SqlVal::from(root)],
+                )?
+                .single()?
+                .col(0)?
+                .as_opt_str()?
+                .map(str::to_owned);
+            ensure!(
+                stopped.is_none(),
+                "cannot require replies on a stopped thread"
+            );
+        }
+
+        let message_policy = if has_msg_responders {
+            let (req_mode, req_actors) = match &required_task {
+                Some(task) if task.mode == "explicit" => ("explicit".into(), task.actors.clone()),
+                Some(_) => ("all".into(), Vec::new()),
+                None => ("none".into(), Vec::new()),
+            };
+            Some(MessagePolicySpec {
+                mode: eff_mode,
+                responders: eff_responders,
+                require_mode: req_mode,
+                required: req_actors,
+                deadline_secs,
+                max_retries,
+            })
+        } else {
+            None
+        };
+
+        Ok(PreparedSendPolicy {
+            message_policy,
+            required_task,
+        })
+    }
+
+    fn apply_send_policy(
+        &self,
+        room: &str,
+        seq: i64,
+        root: i64,
+        prepared: PreparedSendPolicy,
+    ) -> Result<Option<Value>> {
+        if let Some(msg_policy) = prepared.message_policy {
+            self.write_policy_row("message", room, seq, &msg_policy)?;
+            self.record_policy_audit(
+                room,
+                "message",
+                seq,
+                "set",
+                &json!({
+                    "mode": msg_policy.mode,
+                    "responders": msg_policy.responders,
+                    "require_mode": msg_policy.require_mode,
+                    "required": msg_policy.required,
+                    "deadline_secs": msg_policy.deadline_secs,
+                    "max_retries": msg_policy.max_retries,
+                }),
+            )?;
+        }
+        if let Some(task) = prepared.required_task {
+            let summary = self.create_required_task(room, seq, root, &task)?;
+            return Ok(Some(summary));
+        }
+        Ok(None)
+    }
+
+    fn check_required_send_deadline(&self, parent: i64) -> Result<()> {
+        if let Some(row) = self
+            .db
+            .exec(
+                "SELECT tk.deadline, tk.closed_reason \
+                 FROM required_turns rt JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                 WHERE rt.target_seq=?1 AND rt.actor=?2",
+                &[SqlVal::from(parent), SqlVal::from(self.actor)],
+            )?
+            .optional()
+        {
+            let deadline = row.col(0)?.as_i64()?;
+            let closed_reason = row.col(1)?.as_opt_str()?;
+            ensure!(closed_reason.is_none(), "required task closed");
+            ensure!(self.at < deadline, "required reply deadline expired");
+        }
+        Ok(())
+    }
+
+    fn record_required_reply(&self, target_seq: i64, reply_seq: i64) -> Result<()> {
+        let updated = self
+            .db
+            .exec(
+                "UPDATE required_turns SET status='answered', reply_seq=?1, answered_at=?2, last_error=NULL \
+                 WHERE target_seq=?3 AND actor=?4 RETURNING actor",
+                &[
+                    SqlVal::from(reply_seq),
+                    SqlVal::from(self.at),
+                    SqlVal::from(target_seq),
+                    SqlVal::from(self.actor),
+                ],
+            )?
+            .optional()
+            .is_some();
+        if updated {
+            let remaining = self
+                .db
+                .exec(
+                    "SELECT EXISTS(SELECT 1 FROM required_turns WHERE target_seq=?1 AND status!='answered')",
+                    &[SqlVal::from(target_seq)],
+                )?
+                .single()?
+                .col(0)?
+                .as_bool()?;
+            if !remaining {
+                self.db.exec(
+                    "UPDATE required_tasks SET completed_at=?1 WHERE target_seq=?2 AND completed_at IS NULL",
+                    &[SqlVal::from(self.at), SqlVal::from(target_seq)],
+                )?;
+            }
+        }
+        Ok(())
     }
 
     fn claim(&self, room: &str, parent: i64, kind: &str) -> Result<Value> {
@@ -831,6 +1963,8 @@ impl<D: SqlDb> ContextOp<'_, D> {
         );
         let (root, peer) = self.root_of(room, parent)?;
         ensure!(peer != self.actor, "self response denied");
+        self.ensure_responder_allowed(room, Some(root), Some(parent))?;
+
         let t = self
             .db
             .exec(
@@ -875,6 +2009,165 @@ impl<D: SqlDb> ContextOp<'_, D> {
         if hops > depth {
             return self.trip(root, "hop limit");
         }
+
+        let required_slot = if kind == "reply" {
+            self.db
+                .exec(
+                    "SELECT rt.status, rt.attempts, tk.deadline, tk.max_retries, tk.closed_reason, \
+                            (SELECT count(*) FROM required_turns WHERE target_seq=?1) \
+                     FROM required_turns rt \
+                     JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                     WHERE rt.target_seq=?1 AND rt.actor=?2",
+                    &[SqlVal::from(parent), SqlVal::from(self.actor)],
+                )?
+                .optional()
+                .map(|r| -> Result<RequiredSlot> {
+                    Ok(RequiredSlot {
+                        status: r.col(0)?.as_str()?.to_owned(),
+                        attempts: r.col(1)?.as_i64()?,
+                        deadline: r.col(2)?.as_i64()?,
+                        max_retries: r.col(3)?.as_i64()?,
+                        closed_reason: r.col(4)?.as_opt_str()?.map(str::to_owned),
+                        required_count: r.col(5)?.as_i64()?,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+
+        if let Some(slot) = required_slot {
+            ensure!(slot.closed_reason.is_none(), "required task closed");
+            ensure!(self.at < slot.deadline, "required reply deadline expired");
+            ensure!(slot.status != "answered", "required reply already answered");
+
+            let has_active_open = self
+                .db
+                .exec(
+                    "SELECT EXISTS(SELECT 1 FROM permits WHERE actor=?1 AND parent=?2 AND kind='reply' AND status='open' AND stamp>?3)",
+                    &[
+                        SqlVal::from(self.actor),
+                        SqlVal::from(parent),
+                        SqlVal::from(self.at - PERMIT_LEASE_SECS),
+                    ],
+                )?
+                .single()?
+                .col(0)?
+                .as_bool()?;
+            ensure!(!has_active_open, "already claimed this parent");
+            ensure!(
+                slot.status != "failed" && slot.attempts < slot.max_retries,
+                "required reply attempts exhausted"
+            );
+
+            let p = self
+                .db
+                .exec(
+                    "SELECT count(*), \
+                            count(*) FILTER(WHERE actor=?1), \
+                            count(DISTINCT actor), \
+                            count(*) FILTER(WHERE actor=?1 AND parent=?2), \
+                            count(DISTINCT actor) FILTER(WHERE parent=?2), \
+                            count(*) FILTER(WHERE parent=?2), \
+                            max(stamp) FILTER(WHERE actor=?1) \
+                     FROM permits WHERE root=?3",
+                    &[
+                        SqlVal::from(self.actor),
+                        SqlVal::from(parent),
+                        SqlVal::from(root),
+                    ],
+                )?
+                .single()?;
+            let total = p.col(0)?.as_i64()?;
+            let own = p.col(1)?.as_i64()?;
+            let participants = p.col(2)?.as_i64()?;
+            let own_on_parent = p.col(3)?.as_i64()?;
+            let distinct_parent_actors = p.col(4)?.as_i64()?;
+            let parent_permits = p.col(5)?.as_i64()?;
+            let last = p.col(6)?.as_opt_i64()?;
+
+            if total >= limit || tokens < CALL_TOKENS || micros < CALL_MICROS {
+                return self.trip(root, "conversation budget exhausted");
+            }
+            let r_root = self
+                .db
+                .exec(
+                    "SELECT count(DISTINCT rt.actor) FROM required_tasks tk \
+                     JOIN required_turns rt ON rt.target_seq=tk.target_seq \
+                     WHERE tk.root=?1",
+                    &[SqlVal::from(root)],
+                )?
+                .single()?
+                .col(0)?
+                .as_i64()?;
+            let r = slot.required_count;
+            let m = slot.max_retries;
+            let r_root = r_root.max(r);
+            if own >= 3.max(m)
+                || (own == 0 && participants >= 6.max(r_root))
+                || (own_on_parent == 0 && distinct_parent_actors >= 4.max(r))
+                || parent_permits >= 4.max(r * m)
+            {
+                return self.trip(root, "sender or fan-out limit");
+            }
+            ensure!(
+                last.is_none_or(|v| self.at - v >= 2),
+                "cooldown, retry after two seconds"
+            );
+            self.db.exec(
+                "UPDATE permits SET status='expired' \
+                 WHERE actor=?1 AND parent=?2 AND kind='reply' AND status='open' AND stamp<=?3",
+                &[
+                    SqlVal::from(self.actor),
+                    SqlVal::from(parent),
+                    SqlVal::from(self.at - PERMIT_LEASE_SECS),
+                ],
+            )?;
+            let next_attempt = slot.attempts + 1;
+            let id = hex::encode(random_key());
+            self.db
+                .exec(
+                    "INSERT INTO permits(id,actor,root,parent,kind,stamp,status,attempt) VALUES(?1,?2,?3,?4,?5,?6,'open',?7)",
+                    &[
+                        SqlVal::from(id.as_str()),
+                        SqlVal::from(self.actor),
+                        SqlVal::from(root),
+                        SqlVal::from(parent),
+                        SqlVal::from(kind),
+                        SqlVal::from(self.at),
+                        SqlVal::from(next_attempt),
+                    ],
+                )
+                .context("already claimed this parent")?;
+            self.db.exec(
+                "UPDATE threads SET tokens=tokens-?1,micros=micros-?2 WHERE root=?3",
+                &[
+                    SqlVal::from(CALL_TOKENS),
+                    SqlVal::from(CALL_MICROS),
+                    SqlVal::from(root),
+                ],
+            )?;
+            self.db.exec(
+                "UPDATE required_turns SET status='claimed', attempts=?1, last_permit=?2, claimed_at=?3, last_error=NULL \
+                 WHERE target_seq=?4 AND actor=?5",
+                &[
+                    SqlVal::from(next_attempt),
+                    SqlVal::from(id.as_str()),
+                    SqlVal::from(self.at),
+                    SqlVal::from(parent),
+                    SqlVal::from(self.actor),
+                ],
+            )?;
+            return Ok(json!({
+                "permit": id,
+                "root": root,
+                "turns_left": limit - total - 1,
+                "tokens": CALL_TOKENS,
+                "micros": CALL_MICROS,
+                "attempt": next_attempt
+            }));
+        }
+
         let p = self
             .db
             .exec(
@@ -905,7 +2198,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
         let id = hex::encode(random_key());
         self.db
             .exec(
-                "INSERT INTO permits VALUES(?1,?2,?3,?4,?5,?6,'open')",
+                "INSERT INTO permits(id,actor,root,parent,kind,stamp,status,attempt) VALUES(?1,?2,?3,?4,?5,?6,'open',?7)",
                 &[
                     SqlVal::from(id.as_str()),
                     SqlVal::from(self.actor),
@@ -913,6 +2206,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     SqlVal::from(parent),
                     SqlVal::from(kind),
                     SqlVal::from(self.at),
+                    SqlVal::from(1i64),
                 ],
             )
             .context("already claimed this parent")?;
@@ -934,22 +2228,68 @@ impl<D: SqlDb> ContextOp<'_, D> {
     }
 
     fn finish(&self, id: &str, failed: bool) -> Result<Value> {
+        self.finish_inner(id, failed, false)
+    }
+
+    fn finish_for_send(&self, id: &str) -> Result<Value> {
+        self.finish_inner(id, false, true)
+    }
+
+    fn finish_inner(&self, id: &str, failed: bool, from_send: bool) -> Result<Value> {
         let status = if failed { "failed" } else { "done" };
-        let root = self
+        let row = self
             .db
             .exec(
-                "UPDATE permits SET status=?1 WHERE id=?2 AND actor=?3 AND status='open' RETURNING root",
+                "UPDATE permits SET status=?1 WHERE id=?2 AND actor=?3 AND status='open' AND stamp>?4 RETURNING root, parent, kind",
                 &[
                     SqlVal::from(status),
                     SqlVal::from(id),
                     SqlVal::from(self.actor),
+                    SqlVal::from(self.at - PERMIT_LEASE_SECS),
                 ],
             )?
             .optional()
-            .context("permit unavailable")?
-            .col(0)?
-            .as_i64()?;
+            .context("permit unavailable")?;
+        let root = row.col(0)?.as_i64()?;
+        let parent = row.col(1)?.as_i64()?;
+        let kind = row.col(2)?.as_str()?.to_owned();
         if failed {
+            let mut threshold: i64 = 2;
+            if kind == "reply"
+                && let Some(rt) = self
+                    .db
+                    .exec(
+                        "SELECT rt.attempts, tk.max_retries, \
+                                (SELECT count(*) FROM required_turns WHERE target_seq=rt.target_seq) \
+                         FROM required_turns rt \
+                         JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                         WHERE rt.target_seq=?1 AND rt.actor=?2 AND rt.last_permit=?3",
+                        &[
+                            SqlVal::from(parent),
+                            SqlVal::from(self.actor),
+                            SqlVal::from(id),
+                        ],
+                    )?
+                    .optional()
+            {
+                let attempts = rt.col(0)?.as_i64()?;
+                let max_retries = rt.col(1)?.as_i64()?;
+                let required_count = rt.col(2)?.as_i64()?;
+                if attempts >= max_retries {
+                    self.db.exec(
+                        "UPDATE required_turns SET status='failed', last_error='attempt failed' \
+                         WHERE target_seq=?1 AND actor=?2",
+                        &[SqlVal::from(parent), SqlVal::from(self.actor)],
+                    )?;
+                } else {
+                    self.db.exec(
+                        "UPDATE required_turns SET status='pending', last_error='attempt failed; retry available' \
+                         WHERE target_seq=?1 AND actor=?2",
+                        &[SqlVal::from(parent), SqlVal::from(self.actor)],
+                    )?;
+                }
+                threshold = 2.max(required_count * (max_retries - 1) + 1);
+            }
             let n = self
                 .db
                 .exec(
@@ -959,11 +2299,1033 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 .single()?
                 .col(0)?
                 .as_i64()?;
-            if n >= 2 {
+            if n >= threshold {
                 return self.trip(root, "circuit open after failures");
+            }
+        } else if !from_send
+            && kind == "reply"
+            && let Some(rt) = self
+                .db
+                .exec(
+                    "SELECT rt.attempts, tk.max_retries \
+                     FROM required_turns rt JOIN required_tasks tk ON tk.target_seq=rt.target_seq \
+                     WHERE rt.target_seq=?1 AND rt.actor=?2 AND rt.last_permit=?3 AND rt.status='claimed'",
+                    &[
+                        SqlVal::from(parent),
+                        SqlVal::from(self.actor),
+                        SqlVal::from(id),
+                    ],
+                )?
+                .optional()
+        {
+            let attempts = rt.col(0)?.as_i64()?;
+            let max_retries = rt.col(1)?.as_i64()?;
+            if attempts >= max_retries {
+                self.db.exec(
+                    "UPDATE required_turns SET status='failed', last_error='closed without reply' \
+                     WHERE target_seq=?1 AND actor=?2",
+                    &[SqlVal::from(parent), SqlVal::from(self.actor)],
+                )?;
+            } else {
+                self.db.exec(
+                    "UPDATE required_turns SET status='pending', last_error='closed without reply; retry available' \
+                     WHERE target_seq=?1 AND actor=?2",
+                    &[SqlVal::from(parent), SqlVal::from(self.actor)],
+                )?;
             }
         }
         Ok(json!({"ok": true}))
+    }
+
+    fn set_policy(&self, opts: SetPolicyOpts) -> Result<Value> {
+        self.person()?;
+        ensure!(
+            opts.thread.is_none() || opts.message.is_none(),
+            "specify at most one of thread or message"
+        );
+        let req_flags = usize::from(opts.require_all)
+            + usize::from(opts.require.is_some())
+            + usize::from(opts.no_require);
+        ensure!(
+            req_flags <= 1,
+            "choose at most one of require_all, require, or no_require"
+        );
+        ensure!(
+            opts.responders.is_some()
+                || req_flags > 0
+                || opts.deadline.is_some()
+                || opts.max_retries.is_some(),
+            "specify at least one policy field to set"
+        );
+        if let Some(secs) = opts.deadline {
+            validate_deadline(secs, "deadline")?;
+        }
+        if let Some(retries) = opts.max_retries {
+            validate_max_retries(retries)?;
+        }
+
+        let is_owner = self.owner(&opts.room).is_ok();
+        let (scope, target_seq, root_for_parent, msg_author): (
+            &str,
+            i64,
+            Option<i64>,
+            Option<String>,
+        ) = if let Some(t) = opts.thread {
+            ensure!(t > 0, "thread root must be positive");
+            self.member(&opts.room, true)?;
+            let (root, author) = self.root_of(&opts.room, t)?;
+            ensure!(root == t, "expected thread root");
+            ensure!(
+                is_owner || author == self.actor,
+                "room owner or thread author required"
+            );
+            ("thread", t, None, Some(author))
+        } else if let Some(m) = opts.message {
+            ensure!(m > 0, "message seq must be positive");
+            self.member(&opts.room, true)?;
+            let (root, author) = self.root_of(&opts.room, m)?;
+            ensure!(
+                is_owner || author == self.actor,
+                "room owner or message author required"
+            );
+            ("message", m, Some(root), Some(author))
+        } else {
+            self.owner(&opts.room)?;
+            ("room", 0, None, None)
+        };
+
+        let existing = self.load_stored_policy(scope, &opts.room, target_seq)?;
+        if !is_owner && let Some(prev) = &existing {
+            ensure!(
+                prev.updated_by == self.actor,
+                "only room owner can modify an owner-set policy"
+            );
+        }
+        let parent_policy = match scope {
+            "message" => self.effective_policy(&opts.room, root_for_parent, None)?,
+            "thread" => self.effective_policy(&opts.room, None, None)?,
+            _ => EffectivePolicy::default_policy(),
+        };
+
+        let require_room_writer = scope != "room";
+        let (new_mode, new_responders) = match opts.responders {
+            Some(raw) => {
+                let (mode, list) = self.parse_responders(&opts.room, raw, require_room_writer)?;
+                if !is_owner && scope != "room" {
+                    check_non_owner_narrowing(&parent_policy, &mode, &list)?;
+                }
+                (mode, list)
+            }
+            None => match &existing {
+                Some(prev) => {
+                    if !is_owner && scope != "room" {
+                        check_non_owner_narrowing(&parent_policy, &prev.mode, &prev.responders)?;
+                    }
+                    (prev.mode.clone(), prev.responders.clone())
+                }
+                None => (parent_policy.mode.clone(), parent_policy.responders.clone()),
+            },
+        };
+
+        let deadline_secs = opts
+            .deadline
+            .or_else(|| existing.as_ref().map(|e| e.deadline_secs))
+            .unwrap_or(parent_policy.deadline_secs);
+        let max_retries = opts
+            .max_retries
+            .or_else(|| existing.as_ref().map(|e| e.max_retries))
+            .unwrap_or(parent_policy.max_retries);
+
+        let (new_require_mode, new_required) = if opts.no_require {
+            ("none".into(), Vec::new())
+        } else if opts.require_all {
+            ensure!(
+                new_mode != "none",
+                "cannot require replies when responder policy is 'none'"
+            );
+            ("all".into(), Vec::new())
+        } else if let Some(raw_req) = opts.require {
+            ensure!(
+                new_mode != "none",
+                "cannot require replies when responder policy is 'none'"
+            );
+            let parsed =
+                self.parse_required_list(&opts.room, raw_req, &new_mode, &new_responders)?;
+            ("explicit".into(), parsed)
+        } else if let Some(prev) = &existing {
+            if new_mode == "none" {
+                ("none".into(), Vec::new())
+            } else if prev.require_mode == "explicit" {
+                let kept: Vec<String> = prev
+                    .required
+                    .iter()
+                    .filter(|a| allows_mode(&new_mode, &new_responders, a))
+                    .cloned()
+                    .collect();
+                if kept.is_empty() {
+                    ("none".into(), Vec::new())
+                } else {
+                    ("explicit".into(), kept)
+                }
+            } else {
+                (prev.require_mode.clone(), prev.required.clone())
+            }
+        } else {
+            ("none".into(), Vec::new())
+        };
+
+        let spec = MessagePolicySpec {
+            mode: new_mode,
+            responders: new_responders,
+            require_mode: new_require_mode,
+            required: new_required,
+            deadline_secs,
+            max_retries,
+        };
+        self.write_policy_row(scope, &opts.room, target_seq, &spec)?;
+        let revoked_permits = self.revoke_disallowed_open_permits(&opts.room, scope, target_seq)?;
+
+        let mut created_task = Value::Null;
+        if scope != "room"
+            && (opts.require_all || (spec.require_mode == "explicit" && req_flags > 0))
+        {
+            let author = msg_author.as_deref().unwrap_or_default();
+            let author_human = self
+                .db
+                .exec(
+                    "SELECT human FROM actors WHERE id=?1",
+                    &[SqlVal::from(author)],
+                )?
+                .single()?
+                .col(0)?
+                .as_bool()?;
+            ensure!(
+                author_human,
+                "required replies can only target a human message"
+            );
+            let task_root = root_for_parent.unwrap_or(target_seq);
+            let stopped = self
+                .db
+                .exec(
+                    "SELECT stopped FROM threads WHERE root=?1",
+                    &[SqlVal::from(task_root)],
+                )?
+                .single()?
+                .col(0)?
+                .as_opt_str()?
+                .map(str::to_owned);
+            ensure!(
+                stopped.is_none(),
+                "cannot require replies on a stopped thread"
+            );
+            let exists = self
+                .db
+                .exec(
+                    "SELECT EXISTS(SELECT 1 FROM required_tasks WHERE target_seq=?1)",
+                    &[SqlVal::from(target_seq)],
+                )?
+                .single()?
+                .col(0)?
+                .as_bool()?;
+            ensure!(!exists, "required task already exists for this message");
+            let eff = self.effective_policy(&opts.room, Some(task_root), Some(target_seq))?;
+            let actors = if opts.require_all {
+                let list = self.eligible_room_agents(&opts.room, &eff.mode, &eff.responders)?;
+                ensure!(!list.is_empty(), "no eligible agents in room to require");
+                ensure!(
+                    list.len() <= MAX_REQUIRED_AGENTS,
+                    "at most {MAX_REQUIRED_AGENTS} required agents allowed"
+                );
+                list
+            } else {
+                for a in &spec.required {
+                    ensure!(
+                        eff.allows(a),
+                        "required actor '{a}' is excluded by responder policy"
+                    );
+                }
+                spec.required.clone()
+            };
+            let task_spec = RequiredTaskSpec {
+                mode: if opts.require_all { "all" } else { "explicit" }.into(),
+                actors,
+                deadline_secs: spec.deadline_secs,
+                max_retries: spec.max_retries,
+            };
+            created_task =
+                self.create_required_task(&opts.room, target_seq, task_root, &task_spec)?;
+        }
+
+        self.record_policy_audit(
+            &opts.room,
+            scope,
+            target_seq,
+            "set",
+            &json!({
+                "mode": spec.mode,
+                "responders": spec.responders,
+                "require_mode": spec.require_mode,
+                "required": spec.required,
+                "deadline_secs": spec.deadline_secs,
+                "max_retries": spec.max_retries,
+                "revoked_permits": revoked_permits,
+            }),
+        )?;
+
+        Ok(json!({
+            "room": opts.room,
+            "scope": scope,
+            "target_seq": target_seq,
+            "mode": spec.mode,
+            "responders": spec.responders,
+            "require_mode": spec.require_mode,
+            "required": spec.required,
+            "deadline_secs": spec.deadline_secs,
+            "max_retries": spec.max_retries,
+            "revoked_permits": revoked_permits,
+            "required_task": created_task,
+        }))
+    }
+
+    fn clear_policy(&self, room: &str, thread: Option<i64>, message: Option<i64>) -> Result<Value> {
+        self.person()?;
+        ensure!(
+            thread.is_none() || message.is_none(),
+            "specify at most one of thread or message"
+        );
+        let is_owner = self.owner(room).is_ok();
+        let (scope, target_seq) = if let Some(t) = thread {
+            ensure!(t > 0, "thread root must be positive");
+            self.member(room, true)?;
+            let (root, author) = self.root_of(room, t)?;
+            ensure!(root == t, "expected thread root");
+            ensure!(
+                is_owner || author == self.actor,
+                "room owner or thread author required"
+            );
+            ("thread", t)
+        } else if let Some(m) = message {
+            ensure!(m > 0, "message seq must be positive");
+            self.member(room, true)?;
+            let (_root, author) = self.root_of(room, m)?;
+            ensure!(
+                is_owner || author == self.actor,
+                "room owner or message author required"
+            );
+            ("message", m)
+        } else {
+            self.owner(room)?;
+            ("room", 0)
+        };
+
+        if !is_owner && let Some(existing) = self.load_stored_policy(scope, room, target_seq)? {
+            ensure!(
+                existing.updated_by == self.actor,
+                "only room owner can clear an owner-set policy"
+            );
+        }
+
+        self.db.exec(
+            "DELETE FROM reply_policy_actors WHERE scope=?1 AND room=?2 AND target_seq=?3",
+            &[
+                SqlVal::from(scope),
+                SqlVal::from(room),
+                SqlVal::from(target_seq),
+            ],
+        )?;
+        let cleared = self
+            .db
+            .exec(
+                "DELETE FROM reply_policies WHERE scope=?1 AND room=?2 AND target_seq=?3 RETURNING target_seq",
+                &[
+                    SqlVal::from(scope),
+                    SqlVal::from(room),
+                    SqlVal::from(target_seq),
+                ],
+            )?
+            .optional()
+            .is_some();
+        let revoked_permits = self.revoke_disallowed_open_permits(room, scope, target_seq)?;
+        self.record_policy_audit(
+            room,
+            scope,
+            target_seq,
+            "clear",
+            &json!({
+                "cleared": cleared,
+                "revoked_permits": revoked_permits,
+            }),
+        )?;
+        Ok(json!({
+            "room": room,
+            "scope": scope,
+            "target_seq": target_seq,
+            "cleared": cleared,
+            "revoked_permits": revoked_permits,
+        }))
+    }
+
+    fn query_policy(&self, room: &str, thread: Option<i64>, message: Option<i64>) -> Result<Value> {
+        self.member(room, false)?;
+        ensure!(
+            thread.is_none() || message.is_none(),
+            "specify at most one of thread or message"
+        );
+        let (scope, root_opt, message_opt) = if let Some(t) = thread {
+            ensure!(t > 0, "thread root must be positive");
+            let (root, _) = self.root_of(room, t)?;
+            ensure!(root == t, "expected thread root");
+            ("thread", Some(t), None)
+        } else if let Some(m) = message {
+            ensure!(m > 0, "message seq must be positive");
+            let (root, _) = self.root_of(room, m)?;
+            ("message", Some(root), Some(m))
+        } else {
+            ("room", None, None)
+        };
+
+        let room_policy = self.load_stored_policy("room", room, 0)?;
+        let thread_policy = root_opt
+            .map(|r| self.load_stored_policy("thread", room, r))
+            .transpose()?
+            .flatten();
+        let message_policy = message_opt
+            .map(|m| self.load_stored_policy("message", room, m))
+            .transpose()?
+            .flatten();
+
+        let effective = if let Some(p) = message_policy.clone() {
+            EffectivePolicy::from_stored(p)
+        } else if let Some(p) = thread_policy.clone() {
+            EffectivePolicy::from_stored(p)
+        } else if let Some(p) = room_policy.clone() {
+            EffectivePolicy::from_stored(p)
+        } else {
+            EffectivePolicy::default_policy()
+        };
+
+        let is_writer = self.member(room, true).is_ok();
+        let allowed_for_caller = if self.human {
+            is_writer
+        } else {
+            is_writer && effective.allows(self.actor)
+        };
+
+        let override_keys: Vec<(String, i64)> = match scope {
+            "room" => self
+                .db
+                .exec(
+                    "SELECT scope, target_seq FROM reply_policies \
+                     WHERE room=?1 AND scope!='room' \
+                     ORDER BY target_seq DESC, scope DESC LIMIT ?2",
+                    &[SqlVal::from(room), SqlVal::from(MAX_POLICY_OVERRIDES)],
+                )?
+                .rows
+                .into_iter()
+                .map(|r| Ok((r.col(0)?.as_str()?.to_owned(), r.col(1)?.as_i64()?)))
+                .collect::<Result<Vec<_>>>()?,
+            "thread" => {
+                let root = root_opt.unwrap_or(0);
+                self.db
+                    .exec(
+                        "SELECT scope, target_seq FROM reply_policies \
+                         WHERE room=?1 AND scope='message' \
+                           AND target_seq IN (SELECT seq FROM messages WHERE room=?1 AND root=?2) \
+                         ORDER BY target_seq DESC LIMIT ?3",
+                        &[
+                            SqlVal::from(room),
+                            SqlVal::from(root),
+                            SqlVal::from(MAX_POLICY_OVERRIDES),
+                        ],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| Ok((r.col(0)?.as_str()?.to_owned(), r.col(1)?.as_i64()?)))
+                    .collect::<Result<Vec<_>>>()?
+            }
+            _ => Vec::new(),
+        };
+        let mut overrides = Vec::with_capacity(override_keys.len());
+        for (ov_scope, ov_seq) in override_keys {
+            if let Some(p) = self.load_stored_policy(&ov_scope, room, ov_seq)? {
+                overrides.push(stored_policy_json(p));
+            }
+        }
+
+        Ok(json!({
+            "room": room,
+            "scope": scope,
+            "thread": root_opt,
+            "message": message_opt,
+            "effective": {
+                "source": effective.source,
+                "mode": effective.mode,
+                "responders": effective.responders,
+                "require_mode": effective.require_mode,
+                "required": effective.required,
+                "deadline_secs": effective.deadline_secs,
+                "max_retries": effective.max_retries,
+                "allowed_for_caller": allowed_for_caller,
+            },
+            "room_policy": room_policy.map(stored_policy_json),
+            "thread_policy": thread_policy.map(stored_policy_json),
+            "message_policy": message_policy.map(stored_policy_json),
+            "overrides": overrides,
+        }))
+    }
+
+    fn policy_audit(&self, room: &str, limit: i64) -> Result<Value> {
+        ensure!(
+            self.owner(room).is_ok() || self.admin().is_ok(),
+            "room owner or administrator required"
+        );
+        let room_exists = self
+            .db
+            .exec(
+                "SELECT EXISTS(SELECT 1 FROM rooms WHERE id=?1)",
+                &[SqlVal::from(room)],
+            )?
+            .single()?
+            .col(0)?
+            .as_bool()?;
+        ensure!(room_exists, "unknown room");
+        let limit = limit.clamp(1, 100);
+        let rows = self
+            .db
+            .exec(
+                "SELECT seq, stamp, room, scope, target_seq, actor, change, detail \
+                 FROM policy_audit WHERE room=?1 ORDER BY seq DESC LIMIT ?2",
+                &[SqlVal::from(room), SqlVal::from(limit)],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                let raw_detail = r.col(7)?.as_str()?.to_owned();
+                let detail =
+                    serde_json::from_str::<Value>(&raw_detail).unwrap_or(Value::String(raw_detail));
+                Ok(json!({
+                    "seq": r.col(0)?.as_i64()?,
+                    "time": r.col(1)?.as_i64()?,
+                    "room": r.col(2)?.as_str()?,
+                    "scope": r.col(3)?.as_str()?,
+                    "target_seq": r.col(4)?.as_i64()?,
+                    "actor": r.col(5)?.as_str()?,
+                    "change": r.col(6)?.as_str()?,
+                    "detail": detail,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Value::Array(rows))
+    }
+
+    fn build_required_task_view(&self, target_seq: i64) -> Result<Option<Value>> {
+        let Some(row) = self
+            .db
+            .exec(
+                "SELECT tk.target_seq, tk.room, tk.root, tk.mode, tk.created_by, tk.created_at, \
+                        tk.deadline, tk.max_retries, tk.completed_at, tk.closed_reason, th.stopped \
+                 FROM required_tasks tk \
+                 JOIN threads th ON th.root=tk.root \
+                 WHERE tk.target_seq=?1",
+                &[SqlVal::from(target_seq)],
+            )?
+            .optional()
+        else {
+            return Ok(None);
+        };
+        let task = RequiredTaskRow {
+            target_seq: row.col(0)?.as_i64()?,
+            room: row.col(1)?.as_str()?.to_owned(),
+            root: row.col(2)?.as_i64()?,
+            mode: row.col(3)?.as_str()?.to_owned(),
+            created_by: row.col(4)?.as_str()?.to_owned(),
+            created_at: row.col(5)?.as_i64()?,
+            deadline: row.col(6)?.as_i64()?,
+            max_retries: row.col(7)?.as_i64()?,
+            completed_at: row.col(8)?.as_opt_i64()?,
+            closed_reason: row.col(9)?.as_opt_str()?.map(str::to_owned),
+            thread_stopped: row.col(10)?.as_opt_str()?.map(str::to_owned),
+        };
+
+        let turn_rows = self
+            .db
+            .exec(
+                "SELECT rt.actor, rt.status, rt.attempts, rt.reply_seq, rt.claimed_at, \
+                        rt.answered_at, rt.last_error, p.stamp \
+                 FROM required_turns rt \
+                 LEFT JOIN permits p ON p.id=rt.last_permit AND p.status='open' \
+                 WHERE rt.target_seq=?1 \
+                 ORDER BY rt.actor",
+                &[SqlVal::from(target_seq)],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<RequiredTurnRow> {
+                Ok(RequiredTurnRow {
+                    actor: r.col(0)?.as_str()?.to_owned(),
+                    status: r.col(1)?.as_str()?.to_owned(),
+                    attempts: r.col(2)?.as_i64()?,
+                    reply_seq: r.col(3)?.as_opt_i64()?,
+                    claimed_at: r.col(4)?.as_opt_i64()?,
+                    answered_at: r.col(5)?.as_opt_i64()?,
+                    last_error: r.col(6)?.as_opt_str()?.map(str::to_owned),
+                    open_permit_stamp: r.col(7)?.as_opt_i64()?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let stopped_reason = task.closed_reason.or(task.thread_stopped);
+        let past_deadline = self.at >= task.deadline;
+
+        let mut answered = Vec::new();
+        let mut pending = Vec::new();
+        let mut failed = Vec::new();
+        let mut expired = Vec::new();
+        let mut missing = Vec::new();
+        let mut turns_json = Vec::with_capacity(turn_rows.len());
+
+        for turn in turn_rows {
+            let lease_expired = turn.status == "claimed"
+                && turn
+                    .open_permit_stamp
+                    .is_some_and(|s| s <= self.at - PERMIT_LEASE_SECS);
+            let effective_status = if turn.status == "answered" {
+                "answered"
+            } else if turn.status == "failed" {
+                "failed"
+            } else if stopped_reason.is_some() {
+                if turn.status == "claimed" {
+                    "failed"
+                } else {
+                    "stopped"
+                }
+            } else if past_deadline {
+                "expired"
+            } else if lease_expired {
+                if turn.attempts >= task.max_retries {
+                    "failed"
+                } else {
+                    "pending"
+                }
+            } else {
+                turn.status.as_str()
+            };
+
+            let last_error = if lease_expired && turn.last_error.is_none() {
+                Some("permit lease expired".to_owned())
+            } else {
+                turn.last_error
+            };
+
+            match effective_status {
+                "answered" => answered.push(turn.actor.clone()),
+                "failed" => {
+                    failed.push(turn.actor.clone());
+                    missing.push(turn.actor.clone());
+                }
+                "expired" => {
+                    expired.push(turn.actor.clone());
+                    missing.push(turn.actor.clone());
+                }
+                _ => {
+                    pending.push(turn.actor.clone());
+                    missing.push(turn.actor.clone());
+                }
+            }
+
+            turns_json.push(json!({
+                "actor": turn.actor,
+                "status": effective_status,
+                "attempts": turn.attempts,
+                "reply_seq": turn.reply_seq,
+                "claimed_at": turn.claimed_at,
+                "answered_at": turn.answered_at,
+                "lease_expired": lease_expired,
+                "last_error": last_error,
+            }));
+        }
+
+        let all_answered = !turns_json.is_empty() && missing.is_empty();
+        let task_status = if all_answered {
+            "completed"
+        } else if stopped_reason.is_some() {
+            "stopped"
+        } else if past_deadline {
+            "expired"
+        } else if !failed.is_empty() {
+            "failed"
+        } else {
+            "pending"
+        };
+
+        Ok(Some(json!({
+            "target_seq": task.target_seq,
+            "room": task.room,
+            "root": task.root,
+            "mode": task.mode,
+            "status": task_status,
+            "complete": all_answered,
+            "created_by": task.created_by,
+            "created_at": task.created_at,
+            "deadline": task.deadline,
+            "max_retries": task.max_retries,
+            "completed_at": task.completed_at,
+            "closed_reason": stopped_reason,
+            "answered": answered,
+            "pending": pending,
+            "failed": failed,
+            "expired": expired,
+            "missing": missing,
+            "turns": turns_json,
+        })))
+    }
+
+    fn receipt_required_summary(&self, seq: i64) -> Result<Value> {
+        let Some(view) = self.build_required_task_view(seq)? else {
+            return Ok(Value::Null);
+        };
+        Ok(json!({
+            "mode": view["mode"],
+            "status": view["status"],
+            "complete": view["complete"],
+            "answered": view["answered"],
+            "missing": view["missing"],
+            "deadline": view["deadline"],
+        }))
+    }
+
+    fn required_status(
+        &self,
+        room: &str,
+        thread: Option<i64>,
+        message: Option<i64>,
+    ) -> Result<Value> {
+        self.member(room, false)?;
+        ensure!(
+            thread.is_none() || message.is_none(),
+            "specify at most one of thread or message"
+        );
+        if let Some(m) = message {
+            ensure!(m > 0, "message seq must be positive");
+            self.root_of(room, m)?;
+            let view = self
+                .build_required_task_view(m)?
+                .with_context(|| format!("no required task for message {m}"))?;
+            return Ok(view);
+        }
+        let target_seqs: Vec<i64> = if let Some(t) = thread {
+            ensure!(t > 0, "thread root must be positive");
+            let (root, _) = self.root_of(room, t)?;
+            ensure!(root == t, "expected thread root");
+            self.db
+                .exec(
+                    "SELECT target_seq FROM required_tasks \
+                     WHERE room=?1 AND root=?2 ORDER BY target_seq DESC LIMIT ?3",
+                    &[
+                        SqlVal::from(room),
+                        SqlVal::from(root),
+                        SqlVal::from(MAX_REQUIRED_STATUS_ROWS),
+                    ],
+                )?
+                .rows
+                .into_iter()
+                .map(|r| r.col(0)?.as_i64())
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            self.db
+                .exec(
+                    "SELECT target_seq FROM required_tasks \
+                     WHERE room=?1 ORDER BY target_seq DESC LIMIT ?2",
+                    &[SqlVal::from(room), SqlVal::from(MAX_REQUIRED_STATUS_ROWS)],
+                )?
+                .rows
+                .into_iter()
+                .map(|r| r.col(0)?.as_i64())
+                .collect::<Result<Vec<_>>>()?
+        };
+
+        let mut rows = Vec::with_capacity(target_seqs.len());
+        for seq in target_seqs {
+            if let Some(view) = self.build_required_task_view(seq)? {
+                rows.push(view);
+            }
+        }
+        Ok(Value::Array(rows))
+    }
+
+    fn retry_required(
+        &self,
+        room: &str,
+        seq: i64,
+        actor: Option<String>,
+        extend_deadline: Option<i64>,
+    ) -> Result<Value> {
+        self.person()?;
+        self.member(room, true)?;
+        ensure!(seq > 0, "message seq must be positive");
+        if let Some(ref a) = actor {
+            valid_id(a)?;
+        }
+        if let Some(ext) = extend_deadline {
+            validate_deadline(ext, "extend_deadline")?;
+        }
+
+        let task_row = self
+            .db
+            .exec(
+                "SELECT root, created_by, deadline, max_retries, completed_at, closed_reason \
+                 FROM required_tasks WHERE target_seq=?1 AND room=?2",
+                &[SqlVal::from(seq), SqlVal::from(room)],
+            )?
+            .optional()
+            .with_context(|| format!("no required task for message {seq}"))?;
+        let root = task_row.col(0)?.as_i64()?;
+        let created_by = task_row.col(1)?.as_str()?.to_owned();
+        let deadline = task_row.col(2)?.as_i64()?;
+        let max_retries = task_row.col(3)?.as_i64()?;
+        let completed_at = task_row.col(4)?.as_opt_i64()?;
+        let closed_reason = task_row.col(5)?.as_opt_str()?.map(str::to_owned);
+
+        ensure!(
+            self.owner(room).is_ok() || created_by == self.actor,
+            "room owner or task creator required"
+        );
+
+        let th = self
+            .db
+            .exec(
+                "SELECT stopped, auto FROM threads WHERE root=?1",
+                &[SqlVal::from(root)],
+            )?
+            .single()?;
+        let thread_stopped = th.col(0)?.as_opt_str()?.map(str::to_owned);
+        let thread_auto = th.col(1)?.as_bool()?;
+        ensure!(
+            thread_stopped.is_none(),
+            "thread stopped, cannot retry required task"
+        );
+        ensure!(completed_at.is_none(), "required task already completed");
+        ensure!(closed_reason.is_none(), "required task closed");
+
+        let effective_deadline = if let Some(ext) = extend_deadline {
+            let new_deadline = self.at + ext;
+            self.db.exec(
+                "UPDATE required_tasks SET deadline=?1 WHERE target_seq=?2",
+                &[SqlVal::from(new_deadline), SqlVal::from(seq)],
+            )?;
+            if !thread_auto {
+                self.db.exec(
+                    "UPDATE threads SET expires=max(expires,?1) WHERE root=?2 AND auto=0 AND stopped IS NULL",
+                    &[SqlVal::from(new_deadline), SqlVal::from(root)],
+                )?;
+            }
+            new_deadline
+        } else {
+            ensure!(
+                self.at < deadline,
+                "required task deadline expired; pass --extend-deadline"
+            );
+            deadline
+        };
+
+        if let Some(ref target_actor) = actor {
+            self.db.exec(
+                "UPDATE permits SET status='expired' \
+                 WHERE actor=?1 AND parent=?2 AND kind='reply' AND status='open' AND stamp<=?3",
+                &[
+                    SqlVal::from(target_actor.as_str()),
+                    SqlVal::from(seq),
+                    SqlVal::from(self.at - PERMIT_LEASE_SECS),
+                ],
+            )?;
+        } else {
+            self.db.exec(
+                "UPDATE permits SET status='expired' \
+                 WHERE parent=?1 AND kind='reply' AND status='open' AND stamp<=?2 \
+                   AND actor IN (SELECT actor FROM required_turns WHERE target_seq=?1)",
+                &[SqlVal::from(seq), SqlVal::from(self.at - PERMIT_LEASE_SECS)],
+            )?;
+        }
+
+        let eff = self.effective_policy(room, Some(root), Some(seq))?;
+        let turns: Vec<(String, String, i64, bool)> = self
+            .db
+            .exec(
+                "SELECT rt.actor, rt.status, rt.attempts, \
+                        EXISTS(SELECT 1 FROM permits p WHERE p.actor=rt.actor AND p.parent=rt.target_seq AND p.kind='reply' AND p.status='open') \
+                 FROM required_turns rt WHERE rt.target_seq=?1 ORDER BY rt.actor",
+                &[SqlVal::from(seq)],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| {
+                Ok((
+                    r.col(0)?.as_str()?.to_owned(),
+                    r.col(1)?.as_str()?.to_owned(),
+                    r.col(2)?.as_i64()?,
+                    r.col(3)?.as_bool()?,
+                ))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut selected: Vec<(String, i64)> = Vec::new();
+        if let Some(ref target_actor) = actor {
+            let Some((a, status, attempts, has_open)) =
+                turns.into_iter().find(|(a, _, _, _)| a == target_actor)
+            else {
+                bail!("actor '{target_actor}' is not required on message {seq}");
+            };
+            ensure!(
+                status != "answered",
+                "required reply for '{a}' is already answered"
+            );
+            ensure!(
+                self.validate_agent_actor(room, &a, true, "required actor")
+                    .is_ok()
+                    && eff.allows(&a),
+                "actor '{a}' is not eligible to reply"
+            );
+            ensure!(!has_open, "actor '{a}' already has an active claim");
+            if attempts >= max_retries {
+                ensure!(
+                    max_retries < MAX_TOTAL_RETRY_ATTEMPTS,
+                    "maximum retry ceiling ({MAX_TOTAL_RETRY_ATTEMPTS}) reached"
+                );
+            }
+            selected.push((a, attempts));
+        } else {
+            let mut hit_ceiling = false;
+            for (a, status, attempts, has_open) in turns {
+                if status == "answered" || has_open {
+                    continue;
+                }
+                if self
+                    .validate_agent_actor(room, &a, true, "required actor")
+                    .is_err()
+                    || !eff.allows(&a)
+                {
+                    continue;
+                }
+                if attempts >= MAX_TOTAL_RETRY_ATTEMPTS {
+                    hit_ceiling = true;
+                    continue;
+                }
+                selected.push((a, attempts));
+            }
+            if selected.is_empty() {
+                if hit_ceiling {
+                    bail!("maximum retry ceiling ({MAX_TOTAL_RETRY_ATTEMPTS}) reached");
+                }
+                bail!("no eligible missing or failed turns to retry");
+            }
+        }
+
+        let needs_bump = selected
+            .iter()
+            .any(|(_, attempts)| *attempts >= max_retries);
+        let new_max_retries = if needs_bump {
+            ensure!(
+                max_retries < MAX_TOTAL_RETRY_ATTEMPTS,
+                "maximum retry ceiling ({MAX_TOTAL_RETRY_ATTEMPTS}) reached"
+            );
+            let bumped = (max_retries + 1).min(MAX_TOTAL_RETRY_ATTEMPTS);
+            self.db.exec(
+                "UPDATE required_tasks SET max_retries=?1 WHERE target_seq=?2",
+                &[SqlVal::from(bumped), SqlVal::from(seq)],
+            )?;
+            bumped
+        } else {
+            max_retries
+        };
+
+        let mut reset_actors = Vec::with_capacity(selected.len());
+        for (a, _) in selected {
+            self.db.exec(
+                "UPDATE required_turns SET status='pending', last_error=NULL WHERE target_seq=?1 AND actor=?2",
+                &[SqlVal::from(seq), SqlVal::from(a.as_str())],
+            )?;
+            reset_actors.push(a);
+        }
+
+        if !thread_auto {
+            let granted_slots = reset_actors.len() as i64;
+            let row = self
+                .db
+                .exec(
+                    "SELECT budget, tokens, micros FROM threads WHERE root=?1",
+                    &[SqlVal::from(root)],
+                )?
+                .single()?;
+            let cur_budget = row.col(0)?.as_i64()?;
+            let cur_tokens = row.col(1)?.as_i64()?;
+            let cur_micros = row.col(2)?.as_i64()?;
+            let new_budget = (cur_budget + granted_slots).min(MAX_REQUIRED_BUDGET);
+            let added = (new_budget - cur_budget).max(0);
+            if added > 0 {
+                let new_tokens =
+                    (cur_tokens + added * CALL_TOKENS).min(MAX_REQUIRED_BUDGET * CALL_TOKENS);
+                let new_micros =
+                    (cur_micros + added * CALL_MICROS).min(MAX_REQUIRED_BUDGET * CALL_MICROS);
+                self.db.exec(
+                    "UPDATE threads SET budget=?1, tokens=?2, micros=?3 WHERE root=?4 AND auto=0 AND stopped IS NULL",
+                    &[
+                        SqlVal::from(new_budget),
+                        SqlVal::from(new_tokens),
+                        SqlVal::from(new_micros),
+                        SqlVal::from(root),
+                    ],
+                )?;
+            }
+        }
+
+        self.record_policy_audit(
+            room,
+            "message",
+            seq,
+            "retry",
+            &json!({
+                "actors": reset_actors,
+                "max_retries": new_max_retries,
+                "deadline": effective_deadline,
+                "extended": extend_deadline.is_some(),
+            }),
+        )?;
+
+        self.build_required_task_view(seq)?
+            .context("required task missing")
+    }
+
+    fn summarize_thread_required_tasks(
+        &self,
+        room: &str,
+        root: i64,
+    ) -> Result<RequiredSummaryCounts> {
+        let seqs = self
+            .db
+            .exec(
+                "SELECT target_seq FROM required_tasks WHERE room=?1 AND root=?2",
+                &[SqlVal::from(room), SqlVal::from(root)],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| r.col(0)?.as_i64())
+            .collect::<Result<Vec<_>>>()?;
+        let mut counts = RequiredSummaryCounts {
+            total: seqs.len() as i64,
+            pending: 0,
+            completed: 0,
+            failed: 0,
+        };
+        for seq in seqs {
+            if let Some(view) = self.build_required_task_view(seq)? {
+                match view["status"].as_str() {
+                    Some("completed") => counts.completed += 1,
+                    Some("pending") => counts.pending += 1,
+                    _ => counts.failed += 1,
+                }
+            }
+        }
+        Ok(counts)
     }
 
     fn package(&self, room: &str, name: &str, version: &str) -> Result<(Skill, String)> {
@@ -1096,6 +3458,14 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
                     &[SqlVal::from(id.as_str())],
                 )?;
+                self.db.exec(
+                    "DELETE FROM reply_policy_actors WHERE actor=?1",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                self.db.exec(
+                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed')",
+                    &[SqlVal::from(id.as_str())],
+                )?;
                 Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}))
             }
             Agents { query } => {
@@ -1154,7 +3524,14 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .collect::<Result<Vec<_>>>()?;
                 Ok(json!(rows))
             }
-            Create { room, e2ee } => {
+            Create {
+                room,
+                e2ee,
+                responders,
+                require_all,
+                deadline,
+                max_retries,
+            } => {
                 self.person()?;
                 valid_id(&room)?;
                 self.db.exec(
@@ -1169,6 +3546,13 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     "INSERT INTO members VALUES(?1,?2,'writer')",
                     &[SqlVal::from(room.as_str()), SqlVal::from(me)],
                 )?;
+                if responders.is_some()
+                    || require_all
+                    || deadline.is_some()
+                    || max_retries.is_some()
+                {
+                    self.create_room_policy(&room, responders, require_all, deadline, max_retries)?;
+                }
                 Ok(json!({"ok": true}))
             }
             Dm { peer, e2ee } => {
@@ -1313,6 +3697,16 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
                     &[SqlVal::from(peer.as_str()), SqlVal::from(room.as_str())],
                 )?;
+                if matches!(role.as_str(), "remove" | "reader") {
+                    self.db.exec(
+                        "DELETE FROM reply_policy_actors WHERE room=?1 AND actor=?2",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
+                    )?;
+                    self.db.exec(
+                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2)",
+                        &[SqlVal::from(peer.as_str()), SqlVal::from(room.as_str())],
+                    )?;
+                }
                 Ok(json!({"ok": true}))
             }
             Filter { peer, mode } => {
@@ -1341,8 +3735,25 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 attachment,
                 ciphertext,
                 epoch: client_epoch,
+                responders,
+                require_all,
+                require,
+                no_require,
+                deadline,
+                max_retries,
             } => {
                 self.member(&room, true)?;
+                if !self.human {
+                    ensure!(
+                        responders.is_none()
+                            && !require_all
+                            && require.is_none()
+                            && !no_require
+                            && deadline.is_none()
+                            && max_retries.is_none(),
+                        "requires a human key"
+                    );
+                }
                 let room_meta = self
                     .db
                     .exec(
@@ -1473,8 +3884,28 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .map(|p| self.root_of(&room, p).map(|r| r.0))
                     .transpose()?;
                 let mut keys = RoomKeyCache::new(self, &room);
+                let prepared_policy = if self.human {
+                    Some(self.prepare_send_policy(
+                        &room,
+                        parent,
+                        root,
+                        SendPolicyOpts {
+                            responders,
+                            require_all,
+                            require,
+                            no_require,
+                            deadline,
+                            max_retries,
+                        },
+                    )?)
+                } else {
+                    None
+                };
                 if !self.human {
+                    let parent_seq = parent.context("agents cannot start threads")?;
                     let root = root.context("agents cannot start threads")?;
+                    self.ensure_responder_allowed(&room, Some(root), Some(parent_seq))?;
+                    self.check_required_send_deadline(parent_seq)?;
                     let permit = permit.context("claim a response before running an agent")?;
                     let ok = self
                         .db
@@ -1483,8 +3914,8 @@ impl<D: SqlDb> ContextOp<'_, D> {
                             &[
                                 SqlVal::from(permit.as_str()),
                                 SqlVal::from(me),
-                                SqlVal::from(parent),
-                                SqlVal::from(self.at - 120),
+                                SqlVal::from(parent_seq),
+                                SqlVal::from(self.at - PERMIT_LEASE_SECS),
                                 SqlVal::from(self.at),
                             ],
                         )?
@@ -1511,7 +3942,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                             }
                         }
                     }
-                    self.finish(&permit, false)?;
+                    self.finish_for_send(&permit)?;
                 }
                 let seq = self
                     .db
@@ -1548,7 +3979,21 @@ impl<D: SqlDb> ContextOp<'_, D> {
                         &[SqlVal::from(root), SqlVal::from(self.at + 300)],
                     )?;
                 }
-                Ok(json!({"seq": seq, "root": root, "duplicate": false}))
+                if !self.human
+                    && let Some(parent_seq) = parent
+                {
+                    self.record_required_reply(parent_seq, seq)?;
+                }
+                let created_required = if let Some(prepared) = prepared_policy {
+                    self.apply_send_policy(&room, seq, root, prepared)?
+                } else {
+                    None
+                };
+                let mut response = json!({"seq": seq, "root": root, "duplicate": false});
+                if let Some(req_summary) = created_required {
+                    response["required"] = req_summary;
+                }
+                Ok(response)
             }
             History {
                 room,
@@ -1612,7 +4057,10 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .into_iter()
                     .map(|r| r.col(0)?.as_i64())
                     .collect::<Result<Vec<_>>>()?;
-                Ok(json!({"accepted": seq, "read_by": readers, "replies": replies}))
+                let required = self.receipt_required_summary(seq)?;
+                Ok(
+                    json!({"accepted": seq, "read_by": readers, "replies": replies, "required": required}),
+                )
             }
             Claim { room, parent, kind } => self.claim(&room, parent, &kind),
             Finish { permit, failed } => self.finish(&permit, failed),
@@ -1664,6 +4112,9 @@ impl<D: SqlDb> ContextOp<'_, D> {
             Handoff { room, root } => {
                 self.member(&room, true)?;
                 ensure!(self.root_of(&room, root)?.0 == root, "expected thread root");
+                if !self.human {
+                    self.ensure_responder_allowed(&room, Some(root), None)?;
+                }
                 self.trip(root, "human handoff")?;
                 Ok(json!({"stopped": root, "reason": "human handoff"}))
             }
@@ -1681,7 +4132,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     }));
                 };
                 self.member(&room, false)?;
-                let rows = self
+                let raw_rows = self
                     .db
                     .exec(
                         "SELECT t.root,expires,budget-count(p.id),auto,coalesce(stopped,CASE WHEN expires<=?2 THEN 'expired' WHEN budget<=count(p.id) OR tokens<4096 OR micros<10000 THEN 'exhausted' END),tokens,micros,failures FROM threads t JOIN messages m ON m.seq=t.root LEFT JOIN permits p ON p.root=t.root WHERE m.room=?1 GROUP BY t.root ORDER BY t.root DESC LIMIT 100",
@@ -1689,19 +4140,39 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     )?
                     .rows
                     .into_iter()
-                    .map(|r| -> Result<Value> {
-                        Ok(json!({
-                            "root": r.col(0)?.as_i64()?,
-                            "expires": r.col(1)?.as_i64()?,
-                            "remaining": r.col(2)?.as_i64()?.max(0),
-                            "approved": r.col(3)?.as_bool()?,
-                            "alert": r.col(4)?.as_opt_str()?,
-                            "tokens": r.col(5)?.as_i64()?,
-                            "micros": r.col(6)?.as_i64()?,
-                            "failures": r.col(7)?.as_i64()?,
-                        }))
+                    .map(|r| -> Result<ThreadStatusRow> {
+                        Ok(ThreadStatusRow {
+                            root: r.col(0)?.as_i64()?,
+                            expires: r.col(1)?.as_i64()?,
+                            remaining: r.col(2)?.as_i64()?,
+                            approved: r.col(3)?.as_bool()?,
+                            alert: r.col(4)?.as_opt_str()?.map(str::to_owned),
+                            tokens: r.col(5)?.as_i64()?,
+                            micros: r.col(6)?.as_i64()?,
+                            failures: r.col(7)?.as_i64()?,
+                        })
                     })
                     .collect::<Result<Vec<_>>>()?;
+                let mut rows = Vec::with_capacity(raw_rows.len());
+                for row in raw_rows {
+                    let policy_mode = self.effective_policy(&room, Some(row.root), None)?.mode;
+                    let req = self.summarize_thread_required_tasks(&room, row.root)?;
+                    rows.push(json!({
+                        "root": row.root,
+                        "expires": row.expires,
+                        "remaining": row.remaining.max(0),
+                        "approved": row.approved,
+                        "alert": row.alert,
+                        "tokens": row.tokens,
+                        "micros": row.micros,
+                        "failures": row.failures,
+                        "policy_mode": policy_mode,
+                        "required_tasks_total": req.total,
+                        "required_tasks_pending": req.pending,
+                        "required_tasks_completed": req.completed,
+                        "required_tasks_failed": req.failed,
+                    }));
+                }
                 Ok(json!(rows))
             }
             Metrics => {
@@ -1744,6 +4215,9 @@ impl<D: SqlDb> ContextOp<'_, D> {
             }
             Share { room, manifest } => {
                 self.member(&room, true)?;
+                if !self.human {
+                    self.ensure_responder_allowed(&room, None, None)?;
+                }
                 let s: Skill = serde_json::from_value(manifest)?;
                 ensure!(
                     s.metadata.permission == Permission::None
@@ -2026,6 +4500,49 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 )?;
                 Ok(json!({"room": room, "epoch": epoch, "recipient": recipient}))
             }
+            SetPolicy {
+                room,
+                thread,
+                message,
+                responders,
+                require_all,
+                require,
+                no_require,
+                deadline,
+                max_retries,
+            } => self.set_policy(SetPolicyOpts {
+                room,
+                thread,
+                message,
+                responders,
+                require_all,
+                require,
+                no_require,
+                deadline,
+                max_retries,
+            }),
+            ClearPolicy {
+                room,
+                thread,
+                message,
+            } => self.clear_policy(&room, thread, message),
+            Policy {
+                room,
+                thread,
+                message,
+            } => self.query_policy(&room, thread, message),
+            PolicyAudit { room, limit } => self.policy_audit(&room, limit),
+            RequiredStatus {
+                room,
+                thread,
+                message,
+            } => self.required_status(&room, thread, message),
+            RetryRequired {
+                room,
+                seq,
+                actor,
+                extend_deadline,
+            } => self.retry_required(&room, seq, actor, extend_deadline),
             Shutdown => {
                 self.admin()?;
                 bail!("managed by Cloudflare Workers; use wrangler rollback or delete")
@@ -2110,6 +4627,10 @@ mod tests {
             Action::Create {
                 room: "design".into(),
                 e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             },
             now,
         );
@@ -2155,6 +4676,12 @@ mod tests {
                 attachment: Some("notes.md".into()),
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now,
         );
@@ -2180,6 +4707,12 @@ mod tests {
                 attachment: Some("notes.md".into()),
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 1,
         );
@@ -2215,6 +4748,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 3,
         );
@@ -2449,6 +4988,10 @@ mod tests {
             Action::Create {
                 room: "vault".into(),
                 e2ee: true,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             },
             now,
         );
@@ -2503,6 +5046,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 1,
         );
@@ -2603,6 +5152,12 @@ mod tests {
                 attachment: None,
                 ciphertext: Some(ct),
                 epoch: Some(1),
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 4,
         );
@@ -2661,6 +5216,10 @@ mod tests {
             Action::Create {
                 room: "invited-only".into(),
                 e2ee: true,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 10,
         );
@@ -2709,6 +5268,10 @@ mod tests {
             Action::Create {
                 room: "plain-keys".into(),
                 e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 10,
         );
@@ -2821,6 +5384,12 @@ mod tests {
                 attachment: None,
                 ciphertext: Some("e2ee_v1:AAAA".into()),
                 epoch: Some(1),
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 13,
         );
@@ -2913,6 +5482,12 @@ mod tests {
                 attachment: None,
                 ciphertext: Some("e2ee_v1:AAAA".into()),
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 19,
         );
@@ -2927,6 +5502,10 @@ mod tests {
             Action::Create {
                 room: "links".into(),
                 e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 20,
         );
@@ -2946,6 +5525,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
             now + 21,
         );
@@ -2978,5 +5563,1201 @@ mod tests {
             now + 23,
         );
         assert!(zero_thread.get("error").is_some());
+    }
+
+    fn sealed_json(
+        store: &CloudflareStore<'_, SqliteTestDb>,
+        relay: &Identity,
+        caller: &Identity,
+        actor: &str,
+        action_json: Value,
+        at: i64,
+    ) -> (Value, Option<AuditEvent>) {
+        let action: Action = serde_json::from_value(action_json).unwrap();
+        sealed_call(store, relay, caller, actor, action, at)
+    }
+
+    #[test]
+    fn reply_policy_and_require_all_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let bots: Vec<Identity> = (0..5).map(|_| Identity::generate()).collect();
+        let now = 1_760_000_000;
+
+        // Seed an explicit v3 Durable Object SQLite schema (permits WITHOUT `attempt` column
+        // and with legacy UNIQUE(actor,parent,kind)) plus an existing permit row.
+        for stmt in [
+            "CREATE TABLE actors(id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, human INTEGER NOT NULL, capability TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', seen INTEGER NOT NULL DEFAULT 0, public_key BLOB)",
+            "CREATE TABLE rooms(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES actors, direct INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1, e2ee INTEGER NOT NULL DEFAULT 0)",
+            "CREATE TABLE members(room TEXT REFERENCES rooms, actor TEXT REFERENCES actors, role TEXT NOT NULL, PRIMARY KEY(room,actor))",
+            "CREATE INDEX actor_rooms ON members(actor,room,role)",
+            "CREATE TABLE room_keys(room TEXT NOT NULL REFERENCES rooms, epoch INTEGER NOT NULL, recipient TEXT NOT NULL REFERENCES actors, sender TEXT NOT NULL REFERENCES actors, wrapped BLOB NOT NULL, PRIMARY KEY(room,epoch,recipient))",
+            "CREATE TABLE filters(actor TEXT REFERENCES actors, peer TEXT REFERENCES actors, mode TEXT NOT NULL, PRIMARY KEY(actor,peer))",
+            "CREATE INDEX filters_peer ON filters(peer,actor,mode)",
+            "CREATE TABLE messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL REFERENCES rooms, actor TEXT NOT NULL REFERENCES actors, stamp INTEGER NOT NULL, root INTEGER NOT NULL, parent INTEGER, epoch INTEGER NOT NULL, payload BLOB NOT NULL, client_id TEXT NOT NULL, UNIQUE(actor,client_id))",
+            "CREATE INDEX stream ON messages(room,seq)",
+            "CREATE INDEX thread ON messages(root,seq)",
+            "CREATE INDEX replies ON messages(parent,seq) WHERE parent IS NOT NULL",
+            "CREATE TABLE reads(seq INTEGER REFERENCES messages, actor TEXT REFERENCES actors, PRIMARY KEY(seq,actor))",
+            "CREATE TABLE threads(root INTEGER PRIMARY KEY REFERENCES messages, expires INTEGER NOT NULL, budget INTEGER NOT NULL DEFAULT 8, depth INTEGER NOT NULL DEFAULT 4, auto INTEGER NOT NULL DEFAULT 0, stopped TEXT, failures INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 32768, micros INTEGER NOT NULL DEFAULT 80000)",
+            "CREATE INDEX threads_stopped ON threads(root) WHERE stopped IS NOT NULL",
+            "CREATE TABLE permits(id TEXT PRIMARY KEY, actor TEXT REFERENCES actors, root INTEGER REFERENCES threads, parent INTEGER REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, UNIQUE(actor,parent,kind))",
+            "CREATE INDEX spending ON permits(root,actor,stamp)",
+            "CREATE INDEX open_permits ON permits(actor,status) WHERE status = 'open'",
+            "CREATE TABLE packages(room TEXT REFERENCES rooms, name TEXT, version TEXT, author TEXT REFERENCES actors, digest TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(room,name,version))",
+            "CREATE TABLE installed(actor TEXT REFERENCES actors, digest TEXT, PRIMARY KEY(actor,digest))",
+            "CREATE TABLE replay(nonce TEXT PRIMARY KEY, stamp INTEGER NOT NULL)",
+            "CREATE INDEX expiry ON replay(stamp)",
+            "CREATE TABLE audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL)",
+            "CREATE INDEX limiter ON audit(actor,stamp)",
+            "CREATE INDEX audit_denied ON audit(outcome) WHERE outcome = 'denied'",
+            "CREATE TABLE meta(name TEXT PRIMARY KEY, value BLOB NOT NULL)",
+        ] {
+            db.exec(stmt, &[]).unwrap();
+        }
+        db.exec(
+            "INSERT INTO actors(id,fingerprint,human,capability) VALUES('admin',?1,1,'admin')",
+            &[SqlVal::from(admin.public().fingerprint().as_str())],
+        )
+        .unwrap();
+        db.exec(
+            "INSERT INTO actors(id,fingerprint,human,capability) VALUES('bot0',?1,0,'chat')",
+            &[SqlVal::from(bots[0].public().fingerprint().as_str())],
+        )
+        .unwrap();
+        let check_blob = seal(&store_key, b"store", b"horon-v1").unwrap();
+        db.exec(
+            "INSERT INTO meta(name,value) VALUES('check',?1)",
+            &[SqlVal::from(check_blob)],
+        )
+        .unwrap();
+        db.exec(
+            "INSERT INTO rooms(id,owner,direct,epoch,e2ee) VALUES('legacy','admin',0,1,0)",
+            &[],
+        )
+        .unwrap();
+        db.exec("INSERT INTO members VALUES('legacy','admin','writer')", &[])
+            .unwrap();
+        db.exec("INSERT INTO members VALUES('legacy','bot0','writer')", &[])
+            .unwrap();
+        db.exec(
+            "INSERT INTO messages(seq,room,actor,stamp,root,parent,epoch,payload,client_id) VALUES(1,'legacy','admin',?1,1,NULL,1,?2,'legacy-1')",
+            &[SqlVal::from(now), SqlVal::from(vec![0u8])],
+        )
+        .unwrap();
+        db.exec(
+            "INSERT INTO threads(root,expires) VALUES(1,?1)",
+            &[SqlVal::from(now + 300)],
+        )
+        .unwrap();
+        db.exec(
+            "INSERT INTO permits(id,actor,root,parent,kind,stamp,status) VALUES('legacy-v3-permit','bot0',1,1,'reply',?1,'done')",
+            &[SqlVal::from(now + 1)],
+        )
+        .unwrap();
+
+        // First init upgrades permits v3 -> v4; second init is a clean idempotent no-op.
+        let _ = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+        let legacy_attempt = db
+            .exec(
+                "SELECT attempt FROM permits WHERE id='legacy-v3-permit'",
+                &[],
+            )
+            .unwrap()
+            .single()
+            .unwrap()
+            .col(0)
+            .unwrap()
+            .as_i64()
+            .unwrap();
+        assert_eq!(legacy_attempt, 1);
+
+        // Register remaining 4 agents (bot1..bot4).
+        for (i, bot) in bots.iter().enumerate().skip(1) {
+            let (reg, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":format!("bot{i}"),"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                now,
+            );
+            assert_eq!(reg["result"]["ok"], true);
+        }
+
+        // 3-scope precedence (room -> thread -> owner message override -> clear) + AuditEvent.room checks.
+        let (created, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"design","responders":["bot0","bot1"]}),
+            now,
+        );
+        assert_eq!(created["result"]["ok"], true);
+        for (i, bot) in bots.iter().enumerate().take(3) {
+            let id = format!("bot{i}");
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"design","peer":id}),
+                now,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                &id,
+                json!({"op":"join","room":"design"}),
+                now,
+            );
+        }
+
+        let (p_bot0, ev_pol) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"policy","room":"design"}),
+            now + 1,
+        );
+        assert_eq!(p_bot0["result"]["effective"]["source"], "room");
+        assert_eq!(p_bot0["result"]["effective"]["allowed_for_caller"], true);
+        assert_eq!(ev_pol.unwrap().room.as_deref(), Some("design"));
+
+        let secret_body = "CF-SECRET-POLICY-BODY-NEVER-AUDIT";
+        let (m1_res, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"design","text":secret_body,"id":"m1"}),
+            now + 2,
+        );
+        let m1 = m1_res["result"]["seq"].as_i64().unwrap();
+
+        let (set_t, ev_set) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"design","thread":m1,"responders":["bot0"]}),
+            now + 3,
+        );
+        assert_eq!(set_t["result"]["scope"], "thread");
+        assert_eq!(ev_set.unwrap().room.as_deref(), Some("design"));
+
+        // bot1 is excluded by thread policy on m1.
+        let (b1_denied, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"claim","room":"design","parent":m1,"kind":"reply"}),
+            now + 4,
+        );
+        assert!(
+            b1_denied["error"]
+                .as_str()
+                .unwrap()
+                .contains("reply policy denied")
+        );
+
+        // Owner message-level override explicitly permits bot2 on m2 inside thread m1.
+        let (m2_res, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"design","parent":m1,"text":"ask bot2 once","id":"m2","responders":["bot2"]}),
+            now + 5,
+        );
+        let m2 = m2_res["result"]["seq"].as_i64().unwrap();
+        let (b2_lease, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"claim","room":"design","parent":m2,"kind":"reply"}),
+            now + 6,
+        );
+        let (b2_reply, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"send","room":"design","parent":m2,"permit":b2_lease["result"]["permit"],"text":"bot2 owner override answer","id":"b2-m2"}),
+            now + 6,
+        );
+        assert!(b2_reply["result"]["seq"].is_i64());
+
+        let (cleared_m2, ev_clear) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"clear_policy","room":"design","message":m2}),
+            now + 7,
+        );
+        assert_eq!(cleared_m2["result"]["cleared"], true);
+        assert_eq!(ev_clear.unwrap().room.as_deref(), Some("design"));
+        let (m2_pol_after, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"policy","room":"design","message":m2}),
+            now + 7,
+        );
+        assert_eq!(m2_pol_after["result"]["effective"]["source"], "thread");
+        assert_eq!(
+            m2_pol_after["result"]["effective"]["allowed_for_caller"],
+            false
+        );
+
+        // PolicyAudit defaults limit to 50, maps target_room, and never leaks message text.
+        let (audit_res, ev_audit) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"policy_audit","room":"design"}),
+            now + 8,
+        );
+        assert!(audit_res["result"].as_array().unwrap().len() >= 4);
+        assert!(!audit_res.to_string().contains(secret_body));
+        assert_eq!(ev_audit.unwrap().room.as_deref(), Some("design"));
+
+        // 5-agent --require-all lifecycle with Status, Receipt, and auto=0 invariant.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"five","require_all":true,"deadline":180,"max_retries":2}),
+            now + 10,
+        );
+        for (i, bot) in bots.iter().enumerate() {
+            let id = format!("bot{i}");
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"five","peer":id}),
+                now + 10,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                &id,
+                json!({"op":"join","room":"five"}),
+                now + 10,
+            );
+        }
+        let (five_root, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"five","text":"all five report","id":"five-root"}),
+            now + 11,
+        );
+        let five_seq = five_root["result"]["seq"].as_i64().unwrap();
+        assert_eq!(
+            five_root["result"]["required"]["actors"]
+                .as_array()
+                .unwrap()
+                .len(),
+            5
+        );
+
+        let distinct_five = [
+            "alpha edge queue verification done",
+            "bravo storage latency measured",
+            "charlie policy audit checked",
+            "delta backup encryption tested",
+            "echo websocket hibernation verified",
+        ];
+        let mut first_reply = 0i64;
+        for (i, body) in distinct_five.iter().enumerate() {
+            let id = format!("bot{i}");
+            let (lease, _) = sealed_json(
+                &store,
+                &relay,
+                &bots[i],
+                &id,
+                json!({"op":"claim","room":"five","parent":five_seq,"kind":"reply"}),
+                now + 12,
+            );
+            let (sent, _) = sealed_json(
+                &store,
+                &relay,
+                &bots[i],
+                &id,
+                json!({"op":"send","room":"five","parent":five_seq,"permit":lease["result"]["permit"],"text":body,"id":format!("five-{i}")}),
+                now + 12,
+            );
+            if i == 0 {
+                first_reply = sent["result"]["seq"].as_i64().unwrap();
+            }
+        }
+        // auto=0 stays enforced: agents cannot reply to another agent's message.
+        let (a2a_denied, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"claim","room":"five","parent":first_reply,"kind":"reply"}),
+            now + 15,
+        );
+        assert!(a2a_denied.get("error").is_some());
+
+        let (five_req_status, ev_req) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"five","message":five_seq}),
+            now + 15,
+        );
+        assert_eq!(five_req_status["result"]["status"], "completed");
+        assert_eq!(five_req_status["result"]["complete"], true);
+        assert_eq!(ev_req.unwrap().room.as_deref(), Some("five"));
+
+        let (five_receipt, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"receipt","room":"five","seq":five_seq}),
+            now + 15,
+        );
+        assert_eq!(five_receipt["result"]["required"]["complete"], true);
+        let (five_status, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"status","room":"five"}),
+            now + 15,
+        );
+        let five_row = five_status["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["root"] == five_seq)
+            .unwrap();
+        assert_eq!(five_row["approved"], false);
+        assert_eq!(five_row["required_tasks_completed"], 1);
+
+        // 2-agent mutual failure retry completes without tripping circuit.
+        let (mut_msg, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"five","text":"mutual fail retry","id":"mut-1","require":["bot0","bot1"],"max_retries":2}),
+            now + 20,
+        );
+        let mut_seq = mut_msg["result"]["seq"].as_i64().unwrap();
+        let (p0, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"five","parent":mut_seq,"kind":"reply"}),
+            now + 21,
+        );
+        let (p1, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"claim","room":"five","parent":mut_seq,"kind":"reply"}),
+            now + 21,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"finish","permit":p0["result"]["permit"],"failed":true}),
+            now + 21,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"finish","permit":p1["result"]["permit"],"failed":true}),
+            now + 21,
+        );
+        let (p0_2, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"five","parent":mut_seq,"kind":"reply"}),
+            now + 23,
+        );
+        let (p1_2, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"claim","room":"five","parent":mut_seq,"kind":"reply"}),
+            now + 23,
+        );
+        assert_eq!(p0_2["result"]["attempt"], 2);
+        assert_eq!(p1_2["result"]["attempt"], 2);
+        sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"send","room":"five","parent":mut_seq,"permit":p0_2["result"]["permit"],"text":"quartz retry ok","id":"mut-b0"}),
+            now + 23,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"send","room":"five","parent":mut_seq,"permit":p1_2["result"]["permit"],"text":"cobalt retry ok","id":"mut-b1"}),
+            now + 23,
+        );
+        let (mut_done, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"five","message":mut_seq}),
+            now + 24,
+        );
+        assert_eq!(mut_done["result"]["complete"], true);
+
+        // 120s lease-expiry retry: Finish rejected on stale permit, RequiredStatus read-only, claim retries lazily.
+        let (lease_msg, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"five","text":"lease expiry check","id":"lease-1","require":["bot0"],"deadline":300,"max_retries":2}),
+            now + 100,
+        );
+        let lease_seq = lease_msg["result"]["seq"].as_i64().unwrap();
+        let (stale_p, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"five","parent":lease_seq,"kind":"reply"}),
+            now + 100,
+        );
+        let (too_early, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"five","parent":lease_seq,"kind":"reply"}),
+            now + 219,
+        );
+        assert!(too_early.get("error").is_some());
+        let (stale_finish, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"finish","permit":stale_p["result"]["permit"],"failed":true}),
+            now + 220,
+        );
+        assert!(stale_finish.get("error").is_some());
+        let (ro_view, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"five","message":lease_seq}),
+            now + 220,
+        );
+        assert_eq!(ro_view["result"]["turns"][0]["lease_expired"], true);
+        assert_eq!(ro_view["result"]["turns"][0]["status"], "pending");
+        let (retry_p, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"five","parent":lease_seq,"kind":"reply"}),
+            now + 220,
+        );
+        assert_eq!(retry_p["result"]["attempt"], 2);
+        sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"send","room":"five","parent":lease_seq,"permit":retry_p["result"]["permit"],"text":"answered after lease expiry","id":"lease-ok"}),
+            now + 220,
+        );
+        let (lease_done, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"five","message":lease_seq}),
+            now + 221,
+        );
+        assert_eq!(lease_done["result"]["complete"], true);
+
+        // RetryRequired recovers an expired + exhausted turn with --extend-deadline and maps target_room.
+        let (ext_msg, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"five","text":"retry required check","id":"ext-1","require":["bot0"],"deadline":20,"max_retries":1}),
+            now + 500,
+        );
+        let ext_seq = ext_msg["result"]["seq"].as_i64().unwrap();
+        let (ep1, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"five","parent":ext_seq,"kind":"reply"}),
+            now + 501,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"finish","permit":ep1["result"]["permit"],"failed":true}),
+            now + 501,
+        );
+        let (retried, ev_retry) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"retry_required","room":"five","seq":ext_seq,"actor":"bot0","extend_deadline":60}),
+            now + 525,
+        );
+        assert_eq!(retried["result"]["status"], "pending");
+        assert_eq!(retried["result"]["max_retries"], 2);
+        assert_eq!(ev_retry.unwrap().room.as_deref(), Some("five"));
+        let (ep2, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"five","parent":ext_seq,"kind":"reply"}),
+            now + 526,
+        );
+        assert_eq!(ep2["result"]["attempt"], 2);
+        sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"send","room":"five","parent":ext_seq,"permit":ep2["result"]["permit"],"text":"recovered via retry_required","id":"ext-ok"}),
+            now + 526,
+        );
+        let (ext_done, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"five","message":ext_seq}),
+            now + 527,
+        );
+        assert_eq!(ext_done["result"]["complete"], true);
+
+        // Encrypted R2 snapshot exports all 5 new v4 tables with zero plaintext message leaks.
+        let snapshot = store.export_encrypted_snapshot(now + 600).unwrap();
+        let opened =
+            CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&store_key, &snapshot)
+                .unwrap();
+        assert!(
+            !serde_json::to_string(&opened)
+                .unwrap()
+                .contains(secret_body)
+        );
+        assert!(!opened["reply_policies"].as_array().unwrap().is_empty());
+        assert!(!opened["reply_policy_actors"].as_array().unwrap().is_empty());
+        assert!(!opened["required_tasks"].as_array().unwrap().is_empty());
+        assert!(!opened["required_turns"].as_array().unwrap().is_empty());
+        assert!(!opened["policy_audit"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn reply_policy_denials_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let alice = Identity::generate();
+        let bots: Vec<Identity> = (0..16).map(|_| Identity::generate()).collect();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+        let now = 1_760_000_000;
+
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"register","id":"alice","fingerprint":alice.public().fingerprint(),"human":true,"capability":"human"}),
+            now,
+        );
+        for (i, bot) in bots.iter().enumerate() {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":format!("bot{i}"),"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                now,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"ops"}),
+            now,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"invite","room":"ops","peer":"alice"}),
+            now,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"join","room":"ops"}),
+            now,
+        );
+        for (i, bot) in bots.iter().enumerate().take(3) {
+            let id = format!("bot{i}");
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"ops","peer":id}),
+                now,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                &id,
+                json!({"op":"join","room":"ops"}),
+                now,
+            );
+        }
+
+        // Seed root message, approve automation, and share/install a pure skill for bot1.
+        let (root_res, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"ops","text":"ops root","id":"ops-1"}),
+            now + 1,
+        );
+        let root_seq = root_res["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"approve","room":"ops","root":root_seq}),
+            now + 1,
+        );
+        let skill_manifest = json!({
+            "name": "trimmer",
+            "version": "1.0.0",
+            "metadata": { "description": "trim", "required_tools": [], "permission": "none" },
+            "input": { "min_chars": 1, "max_chars": 64 },
+            "output": { "min_chars": 1, "max_chars": 64 },
+            "conditions": [],
+            "steps": [{ "op": "trim" }]
+        });
+        let (shared, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"share","room":"ops","manifest":skill_manifest}),
+            now + 1,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"install_skill","agent":"bot1","digest":shared["result"]["digest"]}),
+            now + 1,
+        );
+
+        // bot2 claims before policy restriction; set_policy revokes its open permit.
+        let (b2_open, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"claim","room":"ops","parent":root_seq,"kind":"reply"}),
+            now + 2,
+        );
+        let (pol_set, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"ops","responders":["bot0","bot1"]}),
+            now + 3,
+        );
+        assert_eq!(pol_set["result"]["revoked_permits"], 1);
+
+        // Excluded bot2 is denied on Send (even with prior permit), Claim, Handoff, Share;
+        // allowed on read operations (History, Policy, RequiredStatus).
+        let (late_send, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"send","room":"ops","parent":root_seq,"permit":b2_open["result"]["permit"],"text":"late","id":"b2-late"}),
+            now + 4,
+        );
+        assert!(
+            late_send["error"]
+                .as_str()
+                .unwrap()
+                .contains("reply policy denied")
+        );
+        for kind in ["reply", "skill", "tool"] {
+            let (c_err, _) = sealed_json(
+                &store,
+                &relay,
+                &bots[2],
+                "bot2",
+                json!({"op":"claim","room":"ops","parent":root_seq,"kind":kind}),
+                now + 5,
+            );
+            assert!(
+                c_err["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("reply policy denied")
+            );
+        }
+        let (h_err, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"handoff","room":"ops","root":root_seq}),
+            now + 5,
+        );
+        assert!(
+            h_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("reply policy denied")
+        );
+        let (s_err, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"share","room":"ops","manifest":{
+                "name": "blocked-skill",
+                "version": "1.0.0",
+                "metadata": { "description": "x", "required_tools": [], "permission": "none" },
+                "input": { "min_chars": 1, "max_chars": 64 },
+                "output": { "min_chars": 1, "max_chars": 64 },
+                "conditions": [],
+                "steps": [{ "op": "trim" }]
+            }}),
+            now + 5,
+        );
+        assert!(
+            s_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("reply policy denied")
+        );
+
+        // Excluded bot2 retains read access.
+        let (hist_ok, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"history","room":"ops"}),
+            now + 6,
+        );
+        assert!(hist_ok["result"].is_array());
+        let (pol_ok, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"policy","room":"ops"}),
+            now + 6,
+        );
+        assert_eq!(pol_ok["result"]["effective"]["allowed_for_caller"], false);
+        let (req_ok, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[2],
+            "bot2",
+            json!({"op":"required_status","room":"ops"}),
+            now + 6,
+        );
+        assert!(req_ok["result"].is_array());
+
+        // Narrow thread to bot0 only and verify bot1 is denied RunSkill.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"ops","thread":root_seq,"responders":["bot0"]}),
+            now + 7,
+        );
+        let (rs_err, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[1],
+            "bot1",
+            json!({"op":"run_skill","room":"ops","parent":root_seq,"name":"trimmer","version":"1.0.0","input":" hi "}),
+            now + 8,
+        );
+        assert!(
+            rs_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("reply policy denied")
+        );
+
+        // Non-owner widening & owner-set policy overwrite/clear denials.
+        let (widen_all, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"ops","text":"widen","id":"a-w1","responders":["all"]}),
+            now + 10,
+        );
+        assert!(
+            widen_all["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot widen")
+        );
+        let (widen_bot2, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"ops","text":"widen b2","id":"a-w2","responders":["bot0","bot2"]}),
+            now + 10,
+        );
+        assert!(
+            widen_bot2["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot widen")
+        );
+
+        let (alice_msg, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"ops","text":"alice owned","id":"a-msg"}),
+            now + 11,
+        );
+        let alice_seq = alice_msg["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"set_policy","room":"ops","message":alice_seq,"responders":["none"]}),
+            now + 12,
+        );
+        let (overwrite_err, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"set_policy","room":"ops","message":alice_seq,"responders":["bot0"]}),
+            now + 13,
+        );
+        assert!(
+            overwrite_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("only room owner can modify an owner-set policy")
+        );
+        let (clear_err, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"clear_policy","room":"ops","message":alice_seq}),
+            now + 13,
+        );
+        assert!(
+            clear_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("only room owner can clear an owner-set policy")
+        );
+
+        // Agent policy mutation and PolicyAudit denials.
+        for op in [
+            json!({"op":"set_policy","room":"ops","responders":["all"]}),
+            json!({"op":"clear_policy","room":"ops"}),
+            json!({"op":"policy_audit","room":"ops"}),
+            json!({"op":"retry_required","room":"ops","seq":root_seq}),
+            json!({"op":"send","room":"ops","parent":root_seq,"text":"x","id":"ag-pol","responders":["bot0"]}),
+        ] {
+            let (denied, _) = sealed_json(&store, &relay, &bots[0], "bot0", op, now + 14);
+            assert!(denied.get("error").is_some());
+        }
+
+        // Stop closes active required tasks and fails claimed turns cleanly.
+        let (stop_msg, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"ops","text":"stop required","id":"stop-req","require":["bot0","bot1"]}),
+            now + 20,
+        );
+        let stop_seq = stop_msg["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &bots[0],
+            "bot0",
+            json!({"op":"claim","room":"ops","parent":stop_seq,"kind":"reply"}),
+            now + 21,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"stop","room":"ops","root":stop_seq}),
+            now + 22,
+        );
+        let (after_stop, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"ops","message":stop_seq}),
+            now + 22,
+        );
+        assert_eq!(after_stop["result"]["status"], "stopped");
+        assert_eq!(after_stop["result"]["closed_reason"], "human stop");
+        let b0_turn = after_stop["result"]["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["actor"] == "bot0")
+            .unwrap();
+        assert_eq!(b0_turn["status"], "failed");
+
+        // auto=1 thread budget/tokens/micros/expires are NOT widened by follow-up --require.
+        let (auto_before_res, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"status","room":"ops"}),
+            now + 23,
+        );
+        let before_auto = auto_before_res["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["root"] == root_seq)
+            .unwrap()
+            .clone();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"ops","parent":root_seq,"text":"auto follow-up","id":"auto-fu","require":["bot0"],"deadline":300,"max_retries":3}),
+            now + 24,
+        );
+        let (auto_after_res, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"status","room":"ops"}),
+            now + 24,
+        );
+        let after_auto = auto_after_res["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["root"] == root_seq)
+            .unwrap()
+            .clone();
+        assert_eq!(after_auto["remaining"], before_auto["remaining"]);
+        assert_eq!(after_auto["tokens"], before_auto["tokens"]);
+        assert_eq!(after_auto["micros"], before_auto["micros"]);
+        assert_eq!(after_auto["expires"], before_auto["expires"]);
+
+        // Role demotion to reader and Revoke clean up policy actors and fail pending required turns.
+        let (clean_msg, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"ops","text":"cleanup check","id":"clean-1","require":["bot0","bot1"]}),
+            now + 25,
+        );
+        let clean_seq = clean_msg["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"ops","peer":"bot1","role":"reader"}),
+            now + 26,
+        );
+        let (pol_after_role, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"policy","room":"ops"}),
+            now + 26,
+        );
+        assert_eq!(
+            pol_after_role["result"]["room_policy"]["responders"],
+            json!(["bot0"])
+        );
+        let (clean_after_role, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"ops","message":clean_seq}),
+            now + 26,
+        );
+        assert_eq!(clean_after_role["result"]["failed"], json!(["bot1"]));
+
+        // Default 16-bot non-required room still enforces fanout=4 (5th bot claim trips thread).
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"crowd"}),
+            now + 30,
+        );
+        for (i, bot) in bots.iter().enumerate() {
+            let id = format!("bot{i}");
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"crowd","peer":id}),
+                now + 30,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                &id,
+                json!({"op":"join","room":"crowd"}),
+                now + 30,
+            );
+        }
+        let (crowd_root, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"crowd","text":"normal message","id":"crowd-1"}),
+            now + 31,
+        );
+        let crowd_seq = crowd_root["result"]["seq"].as_i64().unwrap();
+        for (i, bot) in bots.iter().enumerate().take(4) {
+            let (ok_claim, _) = sealed_json(
+                &store,
+                &relay,
+                bot,
+                &format!("bot{i}"),
+                json!({"op":"claim","room":"crowd","parent":crowd_seq,"kind":"reply"}),
+                now + 32,
+            );
+            assert!(ok_claim["result"]["permit"].is_string());
+        }
+        let (fifth_claim, _) = sealed_json(
+            &store,
+            &relay,
+            &bots[4],
+            "bot4",
+            json!({"op":"claim","room":"crowd","parent":crowd_seq,"kind":"reply"}),
+            now + 32,
+        );
+        assert_eq!(fifth_claim["error"]["error"], "sender or fan-out limit");
+
+        // Revoking bot0 removes it from reply_policy_actors and fails its pending required turn.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"revoke","id":"bot0"}),
+            now + 33,
+        );
+        let (pol_after_rev, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"policy","room":"ops"}),
+            now + 33,
+        );
+        assert_eq!(
+            pol_after_rev["result"]["room_policy"]["responders"],
+            json!([])
+        );
+        let (clean_after_rev, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"ops","message":clean_seq}),
+            now + 33,
+        );
+        assert_eq!(clean_after_rev["result"]["failed"], json!(["bot0", "bot1"]));
     }
 }
