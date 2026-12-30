@@ -577,3 +577,48 @@ async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
     admin.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn unauthenticated_websocket_ping_flood_is_disconnected_without_exhausting_slots() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let (mut ws, _) = connect_async(format!("ws://{addr}/v1/ws")).await.unwrap();
+
+    // Exceeding the unauthenticated Ping cap forces the relay to close the socket.
+    for i in 0..4u8 {
+        if ws.send(Message::Ping(vec![i].into())).await.is_err() {
+            break;
+        }
+    }
+    let closed = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws.next().await {
+            match item {
+                Ok(Message::Close(_)) | Err(_) => return true,
+                Ok(_) => continue,
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false);
+    assert!(
+        closed,
+        "relay should promptly disconnect unauthenticated WebSocket ping floods"
+    );
+
+    // Legitimate authenticated WebSocket client still works and reuses its slot cleanly.
+    let ws_client = Client::new(
+        Endpoint {
+            url: format!("ws://{addr}"),
+            relay: relay_pub,
+        },
+        "admin".into(),
+        admin_id,
+    )
+    .unwrap();
+    assert!(ws_client.call(Action::Rooms).await.unwrap().is_array());
+    ws_client.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}

@@ -31,6 +31,10 @@ use tokio::{
 
 const BODY_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_DRAIN_TIMEOUT: Duration = Duration::from_secs(30);
+const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
+const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_UNAUTH_PINGS: u8 = 2;
+const MAX_IDLE_PINGS: u8 = 4;
 const WS_CLOSE_SERVICE_RESTART: u16 = 1012;
 
 /// Configuration for running the authenticated relay, including zero-downtime handover options.
@@ -217,17 +221,24 @@ fn restart_close_frame() -> Message {
 
 async fn frames(state: Shared, mut socket: WebSocket) {
     let mut quit = state.quit.subscribe();
+    let mut authenticated = false;
+    let mut pings_since_rpc: u8 = 0;
     loop {
         if *quit.borrow() || state.draining.load(Ordering::SeqCst) {
             let _ = timeout(Duration::from_secs(2), socket.send(restart_close_frame())).await;
             break;
         }
+        let read_limit = if authenticated {
+            WS_IDLE_TIMEOUT
+        } else {
+            WS_AUTH_TIMEOUT
+        };
         let next = tokio::select! {
             _ = quit.changed() => {
                 let _ = timeout(Duration::from_secs(2), socket.send(restart_close_frame())).await;
                 break;
             }
-            msg = timeout(Duration::from_secs(30), socket.recv()) => msg,
+            msg = timeout(read_limit, socket.recv()) => msg,
         };
         match next {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
@@ -240,6 +251,8 @@ async fn frames(state: Shared, mut socket: WebSocket) {
                     let _ = timeout(Duration::from_secs(2), socket.send(frame)).await;
                     break;
                 };
+                authenticated = true;
+                pings_since_rpc = 0;
                 if !matches!(
                     timeout(
                         Duration::from_secs(10),
@@ -256,7 +269,20 @@ async fn frames(state: Shared, mut socket: WebSocket) {
                     break;
                 }
             }
-            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => continue,
+            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+                pings_since_rpc = pings_since_rpc.saturating_add(1);
+                let max_pings = if authenticated {
+                    MAX_IDLE_PINGS
+                } else {
+                    MAX_UNAUTH_PINGS
+                };
+                if pings_since_rpc > max_pings {
+                    let _ =
+                        timeout(Duration::from_secs(2), socket.send(Message::Close(None))).await;
+                    break;
+                }
+                continue;
+            }
             _ => break,
         }
     }
@@ -351,7 +377,7 @@ fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAd
         std::process::id(),
         super::random_id()
     ));
-    {
+    let write_res: Result<()> = (|| {
         use std::io::Write;
         let mut options = std::fs::OpenOptions::new();
         options.create_new(true).write(true);
@@ -363,8 +389,12 @@ fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAd
         let mut file = options.open(&tmp)?;
         file.write_all(&payload)?;
         file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res.and_then(|()| std::fs::rename(&tmp, path).map_err(Into::into)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, path)?;
     Ok(())
 }
 

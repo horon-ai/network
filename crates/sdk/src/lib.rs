@@ -11,7 +11,10 @@ use horon_network_crypto::{
 pub use relay::{ServeOptions, serve, serve_with_options};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 use tokio::{
     net::TcpStream,
     sync::Mutex,
@@ -72,6 +75,8 @@ struct E2eeCache {
     room_mode: HashMap<String, bool>,
     room_epoch: HashMap<String, i64>,
     keys: HashMap<(String, i64), Zeroizing<[u8; 32]>>,
+    /// Past epochs (`epoch < current_epoch`) verified unavailable after a key sync.
+    unavailable_past_epochs: HashSet<(String, i64)>,
 }
 
 /// Actions safe to retry once on a transient handover reset without causing duplicates.
@@ -249,6 +254,9 @@ impl Client {
                     Rejected("wrapped room key was not signed by the room owner".into())
                 );
                 cache.keys.insert((room.to_owned(), epoch), key);
+                cache
+                    .unavailable_past_epochs
+                    .remove(&(room.to_owned(), epoch));
                 loaded += 1;
             }
         }
@@ -440,15 +448,30 @@ impl Client {
                     let cache = self.e2ee.lock().await;
                     rows.iter().any(|row| {
                         row["e2ee"] == true
-                            && row["epoch"]
-                                .as_i64()
-                                .is_some_and(|e| !cache.keys.contains_key(&(room_name.clone(), e)))
+                            && row["epoch"].as_i64().is_some_and(|e| {
+                                let pair = (room_name.clone(), e);
+                                !cache.keys.contains_key(&pair)
+                                    && !cache.unavailable_past_epochs.contains(&pair)
+                            })
                     })
                 } else {
                     false
                 };
                 if needs_sync {
-                    self.sync_room_keys(&room_name).await?;
+                    let synced = self.sync_room_keys(&room_name).await?;
+                    let current_epoch = synced["epoch"].as_i64().unwrap_or(0);
+                    if let Some(rows) = out.as_array() {
+                        let mut cache = self.e2ee.lock().await;
+                        for row in rows {
+                            if row["e2ee"] == true
+                                && let Some(e) = row["epoch"].as_i64()
+                                && e < current_epoch
+                                && !cache.keys.contains_key(&(room_name.clone(), e))
+                            {
+                                cache.unavailable_past_epochs.insert((room_name.clone(), e));
+                            }
+                        }
+                    }
                 }
                 if let Some(rows) = out.as_array_mut() {
                     let cache = self.e2ee.lock().await;
