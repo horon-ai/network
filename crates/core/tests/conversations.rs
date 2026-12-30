@@ -774,8 +774,27 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
 #[test]
 fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_skills() {
     let (_dir, mut db) = room(2);
-    // Pending invitation to a second room that bot0 never joined must not force an epoch rotation.
+    // Pending invitation to a second room that bot0 never joined must not force an epoch rotation
+    // whether cancelled via `role remove` or cleared during `revoke`.
     call(&mut db, "admin", 100, json!({"op":"create","room":"r2"})).unwrap();
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"invite","room":"r2","peer":"bot1"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"role","room":"r2","peer":"bot1","role":"remove"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(&mut db, "admin", 100, json!({"op":"keys","room":"r2"})).unwrap()["epoch"],
+        1
+    );
     call(
         &mut db,
         "admin",
@@ -783,6 +802,20 @@ fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_sk
         json!({"op":"invite","room":"r2","peer":"bot0"}),
     )
     .unwrap();
+    // Rekey rejects colliding with another actor's existing fingerprint cleanly.
+    let rekey_dup = call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"rekey","id":"bot0","fingerprint":key("bot1")}),
+    )
+    .unwrap_err();
+    assert!(
+        rekey_dup
+            .to_string()
+            .contains("fingerprint already registered"),
+        "unexpected rekey duplicate error: {rekey_dup}"
+    );
     // Cannot revoke admin, and non-admins cannot revoke anyone.
     assert!(call(&mut db, "admin", 101, json!({"op":"revoke","id":"admin"})).is_err());
     assert!(call(&mut db, "bot0", 101, json!({"op":"revoke","id":"bot1"})).is_err());

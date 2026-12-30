@@ -394,12 +394,14 @@ impl ContextTx<'_> {
             }
             Rekey { id, fingerprint } => {
                 self.admin()?;
+                valid_id(&id)?;
                 valid_hash(&fingerprint)?;
                 ensure!(
                     db.prepare_cached(
                         "UPDATE actors SET fingerprint=?1, public_key=NULL WHERE id=?2",
                     )?
-                    .execute(params![fingerprint, id])?
+                    .execute(params![fingerprint, id])
+                    .context("fingerprint already registered")?
                         == 1,
                     "unknown identity"
                 );
@@ -565,25 +567,38 @@ impl ContextTx<'_> {
             }
             Role { room, peer, role } => {
                 self.owner(&room)?;
+                valid_id(&peer)?;
                 ensure!(peer != me && !room.contains(':'), "fixed membership");
-                let changed = match role.as_str() {
-                    "remove" => db
-                        .prepare_cached("DELETE FROM members WHERE room=?1 AND actor=?2")?
-                        .execute(params![room, peer])?,
-                    "reader" | "writer" => db
-                        .prepare_cached(
-                            "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2 AND role!='invited'",
-                        )?
-                        .execute(params![room, peer, role])?,
+                let rotate_epoch = match role.as_str() {
+                    "remove" => {
+                        let prior: String = db
+                            .prepare_cached(
+                                "DELETE FROM members WHERE room=?1 AND actor=?2 RETURNING role",
+                            )?
+                            .query_row(params![room, peer], |r| r.get(0))
+                            .optional()?
+                            .context("no such member")?;
+                        db.prepare_cached("DELETE FROM room_keys WHERE room=?1 AND recipient=?2")?
+                            .execute(params![room, peer])?;
+                        prior != "invited"
+                    }
+                    "reader" | "writer" => {
+                        ensure!(
+                            db.prepare_cached(
+                                "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2 AND role!='invited'",
+                            )?
+                            .execute(params![room, peer, role])?
+                                == 1,
+                            "no such member"
+                        );
+                        true
+                    }
                     _ => bail!("choose reader, writer or remove"),
                 };
-                ensure!(changed == 1, "no such member");
-                if role == "remove" {
-                    db.prepare_cached("DELETE FROM room_keys WHERE room=?1 AND recipient=?2")?
-                        .execute(params![room, peer])?;
+                if rotate_epoch {
+                    db.prepare_cached("UPDATE rooms SET epoch=epoch+1 WHERE id=?1")?
+                        .execute([&room])?;
                 }
-                db.prepare_cached("UPDATE rooms SET epoch=epoch+1 WHERE id=?1")?
-                    .execute([&room])?;
                 db.prepare_cached(
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
                 )?
