@@ -10,7 +10,7 @@ repository = "https://github.com/horon-ai/network"
 
 [profile.release]
 strip = true
-lto = "thin"
+lto = "fat"
 codegen-units = 1
 
 [profile.dev]
