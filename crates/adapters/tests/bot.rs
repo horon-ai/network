@@ -601,7 +601,10 @@ async fn ndjson_command_and_inbox_drivers_enforce_env_isolation_and_write_events
     }
 
     // Inbox driver (Muse VM pattern): appends event JSONL and executes isolated wake command.
-    let inbox_path = tmp.path().join("muse-inbox.jsonl");
+    let inbox_path = tmp
+        .path()
+        .join("private-muse-inbox")
+        .join("muse-inbox.jsonl");
     let wake_out = tmp.path().join("wake-out.txt");
     let mut muse_spec = base_spec(
         "muse",
@@ -1358,6 +1361,15 @@ async fn round2_adapter_security_secret_env_http_semantics_and_inbox_dedup() {
     // R3A-5: Contended inbox lock cancels promptly on timeout without hanging Tokio shutdown.
     let locked_inbox = tmp.path().join("locked-inbox").join("locked.jsonl");
     std::fs::create_dir_all(locked_inbox.parent().unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(
+            locked_inbox.parent().unwrap(),
+            std::fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+    }
     let lock_holder = std::fs::OpenOptions::new()
         .create(true)
         .read(true)
@@ -1666,7 +1678,14 @@ async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_an
     // R5A-3, R5A-4 & R5B-3: Inbox recovers trailing partial JSON line, deduplicates large-context
     // lines even after restart clears history, and deduplicates across rotated `.1` sibling file.
     let tmp = tempfile::tempdir().unwrap();
-    let inbox_path = tmp.path().join("muse.jsonl");
+    let priv_inbox_dir = tmp.path().join("inbox");
+    std::fs::create_dir(&priv_inbox_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&priv_inbox_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let inbox_path = priv_inbox_dir.join("muse.jsonl");
     std::fs::write(&inbox_path, "{\"protocol\":1,\"partial\":true").unwrap();
     #[cfg(unix)]
     {
@@ -1718,7 +1737,7 @@ async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_an
     );
 
     // Simulate rotation by sibling bot into `muse.jsonl.1`, then retry `small_retry`.
-    let rotated = tmp.path().join("muse.jsonl.1");
+    let rotated = priv_inbox_dir.join("muse.jsonl.1");
     std::fs::rename(&inbox_path, &rotated).unwrap();
     std::fs::write(&inbox_path, "").unwrap();
     #[cfg(unix)]
@@ -1741,5 +1760,77 @@ async fn round5_webhook_empty_reply_inbox_partial_recovery_rotated_dedup_urls_an
     match muse_spec.driver {
         BotDriver::Inbox { path, .. } => assert_eq!(path, custom_inbox_dir.join("muse.jsonl")),
         other => panic!("expected inbox driver, got {other:?}"),
+    }
+
+    // R7A-2 & M-6: >512 KiB partial trailing JSON line truncates all the way back to previous '\n'
+    // cleanly, and world/group-readable inbox parent directories are refused on Unix.
+    let big_partial_path = priv_inbox_dir.join("big-partial.jsonl");
+    let mut big_partial = String::from("{\"protocol\":1,\"delivery_id\":\"prior:1:m:m\"}\n");
+    big_partial.push_str("{\"protocol\":1,\"corrupt\":\"");
+    big_partial.push_str(&"z".repeat(600 * 1024));
+    std::fs::write(&big_partial_path, big_partial).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&big_partial_path, std::fs::Permissions::from_mode(0o600))
+            .unwrap();
+    }
+    let mut big_partial_spec = base_spec(
+        "muse",
+        BotDriver::Inbox {
+            path: big_partial_path.clone(),
+            wake_command: None,
+            wake_args: vec![],
+            wake_env: vec![],
+        },
+    );
+    big_partial_spec.reply_mode = Some(ReplyMode::Notify);
+    invoke_bot(
+        &big_partial_spec,
+        &sample_event("muse", "muse", "after 600k partial"),
+        &http,
+        &ok_env,
+        None,
+    )
+    .await
+    .unwrap();
+    let recovered: Vec<Value> = std::fs::read_to_string(&big_partial_path)
+        .unwrap()
+        .lines()
+        .map(|l| {
+            serde_json::from_str::<Value>(l).expect("must be valid JSONL after >512 KiB recovery")
+        })
+        .collect();
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0]["delivery_id"], "prior:1:m:m");
+    assert_eq!(recovered[1]["text"], "after 600k partial");
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shared_dir = tmp.path().join("shared-0755");
+        std::fs::create_dir(&shared_dir).unwrap();
+        std::fs::set_permissions(&shared_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let mut bad_dir_spec = base_spec(
+            "muse",
+            BotDriver::Inbox {
+                path: shared_dir.join("muse.jsonl"),
+                wake_command: None,
+                wake_args: vec![],
+                wake_env: vec![],
+            },
+        );
+        bad_dir_spec.reply_mode = Some(ReplyMode::Notify);
+        let err = invoke_bot(
+            &bad_dir_spec,
+            &sample_event("muse", "muse", "hi"),
+            &http,
+            &ok_env,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("chmod 700"), "unexpected error: {err}");
     }
 }

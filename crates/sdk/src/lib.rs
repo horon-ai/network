@@ -1,4 +1,5 @@
 //! A pinned relay and a signing identity are sufficient for all transports.
+#![forbid(unsafe_code)]
 pub mod events;
 pub mod net;
 mod relay;
@@ -75,6 +76,8 @@ enum Transport {
     },
 }
 
+type SentCiphertextKey = (String, String, i64, Option<i64>, [u8; 32]);
+
 #[derive(Default)]
 struct E2eeCache {
     room_mode: HashMap<String, bool>,
@@ -83,10 +86,11 @@ struct E2eeCache {
     keys: HashMap<String, HashMap<i64, Zeroizing<[u8; 32]>>>,
     /// Past epochs (`epoch < current_epoch`) verified unavailable after a key sync.
     unavailable_past_epochs: HashMap<String, HashSet<i64>>,
-    /// Bounded cache of sealed E2EE ciphertexts keyed by `(room, client_id, epoch, plain_hash)`
+    /// Bounded cache of sealed E2EE ciphertexts keyed by `(room, client_id, epoch, parent, plain_hash)`
     /// so retrying an ambiguous `Action::Send` timeout submits the exact original ciphertext
-    /// instead of tripping `message ID reused with different content` via a fresh random nonce.
-    sent_ciphertexts: HashMap<(String, String, i64, [u8; 32]), String>,
+    /// instead of tripping `message ID reused with different content` via a fresh random nonce,
+    /// while never reusing a ciphertext across different `parent` AAD bindings.
+    sent_ciphertexts: HashMap<SentCiphertextKey, String>,
 }
 
 /// Actions safe to retry once on a transient handover reset without causing duplicates.
@@ -615,12 +619,20 @@ impl Client {
                         let flag = synced["e2ee"].as_bool().unwrap_or(false);
                         let pair = if flag {
                             let ep = synced["epoch"].as_i64().unwrap_or(1);
-                            let cache = self.e2ee.lock().await;
-                            cache
-                                .keys
-                                .get(&room)
-                                .and_then(|epochs| epochs.get(&ep))
-                                .map(|k| (ep, Zeroizing::new(**k)))
+                            let key_opt = {
+                                let cache = self.e2ee.lock().await;
+                                cache
+                                    .keys
+                                    .get(&room)
+                                    .and_then(|epochs| epochs.get(&ep))
+                                    .map(|k| (ep, Zeroizing::new(**k)))
+                            };
+                            if key_opt.is_none() {
+                                return Err(anyhow::Error::new(Rejected(format!(
+                                    "missing E2EE key for room '{room}' epoch {ep}; ask the room owner to run sync-keys"
+                                ))));
+                            }
+                            key_opt
                         } else {
                             None
                         };
@@ -671,17 +683,31 @@ impl Client {
                             (ep, k)
                         }
                     };
-                    let plain_hash = horon_network_crypto::derive(
-                        &key,
-                        &[
-                            b"horon-e2ee-retry-cache-v1",
-                            room.as_bytes(),
-                            client_id.as_bytes(),
-                            &plain,
-                        ]
-                        .concat(),
+                    let mut hash_input = Zeroizing::new(Vec::with_capacity(
+                        32 + room.len() + client_id.len() + 9 + plain.len() + 12,
+                    ));
+                    hash_input.extend_from_slice(b"horon-e2ee-retry-cache-v2");
+                    hash_input.extend_from_slice(&(room.len() as u32).to_le_bytes());
+                    hash_input.extend_from_slice(room.as_bytes());
+                    hash_input.extend_from_slice(&(client_id.len() as u32).to_le_bytes());
+                    hash_input.extend_from_slice(client_id.as_bytes());
+                    match parent {
+                        Some(p) => {
+                            hash_input.push(1);
+                            hash_input.extend_from_slice(&p.to_le_bytes());
+                        }
+                        None => hash_input.push(0),
+                    }
+                    hash_input.extend_from_slice(&(plain.len() as u32).to_le_bytes());
+                    hash_input.extend_from_slice(&plain);
+                    let plain_hash = horon_network_crypto::derive(&key, &hash_input);
+                    let cache_key = (
+                        room.clone(),
+                        client_id.clone(),
+                        send_epoch,
+                        parent,
+                        plain_hash,
                     );
-                    let cache_key = (room.clone(), client_id.clone(), send_epoch, plain_hash);
                     let ct = {
                         let cached = {
                             let cache = self.e2ee.lock().await;
@@ -703,7 +729,9 @@ impl Client {
                             if cache.sent_ciphertexts.len() >= 64 {
                                 cache.sent_ciphertexts.clear();
                             }
-                            cache.sent_ciphertexts.insert(cache_key, sealed.clone());
+                            cache
+                                .sent_ciphertexts
+                                .insert(cache_key.clone(), sealed.clone());
                             sealed
                         }
                     };
@@ -728,10 +756,16 @@ impl Client {
                                     .downcast_ref::<Rejected>()
                                     .is_some_and(|r| r.0.contains("E2EE key sync required")) =>
                         {
+                            self.e2ee.lock().await.sent_ciphertexts.remove(&cache_key);
                             retried = true;
                             continue;
                         }
-                        Err(err) => return Err(err),
+                        Err(err) => {
+                            if err.is::<Rejected>() {
+                                self.e2ee.lock().await.sent_ciphertexts.remove(&cache_key);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
             }

@@ -1041,6 +1041,14 @@ async fn frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSemaphor
                         .await;
                         break;
                     }
+                    Ok(RelayEvent::HandoverResync) if authenticated_actor.is_some() => {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(WS_CLOSE_TRY_AGAIN_LATER, "resync required")),
+                        )
+                        .await;
+                        break;
+                    }
                     Err(broadcast::error::RecvError::Lagged(_)) if authenticated_actor.is_some() => {
                         let _ = timeout(
                             Duration::from_secs(1),

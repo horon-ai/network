@@ -15,11 +15,12 @@ use zeroize::Zeroizing;
 use crate::{
     events_wire::{
         EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_WS_TAG, EventHandshakeOutcome,
-        EventSocketAttachment, MAX_EVENT_SOCKETS_PER_ACTOR, RPC_WS_TAG, RpcPushHint,
-        RpcSocketAttachment, SocketDirective, UNAUTH_SOCKET_TTL_SECS, WS_CLOSE_TRY_AGAIN_LATER,
-        WS_CLOSE_UNAUTHORIZED, authenticate_event_packet, evaluate_event_admission,
-        evaluate_rpc_admission, handle_rpc_packet_with_push, plan_event_directives,
-        plan_rpc_revocation_closes, select_excess_actor_sockets,
+        EventSocketAttachment, MAX_EVENT_SOCKETS_PER_ACTOR, MAX_RPC_SOCKETS_PER_ACTOR, RPC_WS_TAG,
+        RpcPushHint, RpcSocketAttachment, SocketDirective, UNAUTH_SOCKET_TTL_SECS,
+        WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, authenticate_event_packet,
+        evaluate_event_admission, evaluate_rpc_admission, handle_rpc_packet_with_push,
+        plan_event_directives, plan_rpc_revocation_closes, select_excess_actor_sockets,
+        select_excess_rpc_actor_sockets,
     },
     protocol::{AuditEvent, MAX_PACKET, PROTOCOL_VERSION},
     sql_db::DoSqlDb,
@@ -319,6 +320,9 @@ impl RelayObject {
                     Some(att) if att.is_stale_unauthenticated(now) => {
                         let _ = ws.close(Some(1008), Some("authentication timeout"));
                     }
+                    Some(att) if att.is_idle_expired(now) => {
+                        let _ = ws.close(Some(1000), Some("idle timeout"));
+                    }
                     Some(att) if !att.authenticated => {
                         has_fresh_unauth = true;
                     }
@@ -346,7 +350,12 @@ impl RelayObject {
             return;
         }
         if matches!(hint, RpcPushHint::ActorKeyChanged { .. }) {
-            let rpc_sockets = self.state.get_websockets_with_tag(RPC_WS_TAG);
+            let rpc_sockets: Vec<WebSocket> = self
+                .state
+                .get_websockets()
+                .into_iter()
+                .filter(|ws| !self.is_events_socket(ws))
+                .collect();
             if !rpc_sockets.is_empty() {
                 let rpc_atts: Vec<Option<RpcSocketAttachment>> = rpc_sockets
                     .iter()
@@ -722,8 +731,34 @@ impl DurableObject for RelayObject {
                     if rpc_att.authenticated {
                         if rpc_att.actor.as_deref() != Some(ev.actor.as_str()) {
                             actor_mismatch = true;
+                        } else {
+                            let mut refreshed = rpc_att.clone();
+                            refreshed.last_active_at = now;
+                            let _ = ws.serialize_attachment(refreshed);
                         }
                     } else {
+                        let existing_rpc: Vec<WebSocket> = self
+                            .state
+                            .get_websockets()
+                            .into_iter()
+                            .filter(|s| !self.is_events_socket(s))
+                            .collect();
+                        let rpc_atts: Vec<Option<RpcSocketAttachment>> = existing_rpc
+                            .iter()
+                            .map(|s| s.deserialize_attachment().ok().flatten())
+                            .collect();
+                        for evict_idx in select_excess_rpc_actor_sockets(
+                            &ev.actor,
+                            &rpc_atts,
+                            MAX_RPC_SOCKETS_PER_ACTOR,
+                        ) {
+                            if let Some(old_ws) = existing_rpc.get(evict_idx) {
+                                let _ = old_ws.close(
+                                    Some(WS_CLOSE_TRY_AGAIN_LATER),
+                                    Some("per-actor socket limit"),
+                                );
+                            }
+                        }
                         let _ = ws.serialize_attachment(RpcSocketAttachment::authenticated(
                             ev.actor.clone(),
                             now,

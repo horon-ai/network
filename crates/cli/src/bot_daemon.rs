@@ -868,10 +868,10 @@ pub async fn doctor_bots(
                             secret_env.get_for_adapter(var)
                         };
                         if let Some(v) = val.filter(|s| !s.trim().is_empty()) {
-                            let candidate = match prefix {
+                            let candidate = zeroize::Zeroizing::new(match prefix {
                                 Some(p) => format!("{p}{}", v.trim()),
                                 None => v.trim().to_owned(),
-                            };
+                            });
                             if reqwest::header::HeaderValue::try_from(candidate.as_str()).is_err() {
                                 issues.push(format!(
                                 "bot `{name}` secret env var `{var}` contains invalid HTTP header characters"
@@ -1032,6 +1032,12 @@ struct SharedRuntime {
     logger: DaemonLogger,
     poll_interval: Duration,
     reconcile_interval: Duration,
+}
+
+impl Drop for SharedRuntime {
+    fn drop(&mut self) {
+        self.proxy_env.zeroize_secrets();
+    }
 }
 
 impl SharedRuntime {
@@ -1530,9 +1536,9 @@ struct ActorContext {
     bot_cooldown_until: HashMap<String, Instant>,
     /// Round-robin rotation offset for fair multi-room syncing.
     room_rr_offset: usize,
-    /// Last observed relay server timestamp paired with monotonic `Instant` so cutoff timestamps
-    /// stay aligned with relay `row["time"]` even under ±90s clock skew or backward NTP jumps.
-    relay_clock: Option<(i64, Instant)>,
+    /// Last observed relay server timestamp paired with monotonic `Instant` and wall clock so
+    /// cutoff timestamps stay aligned across ±90s clock skew, backward NTP jumps, and OS sleep.
+    relay_clock: Option<(i64, Instant, i64)>,
     /// Set to `true` whenever an RPC encounters `is_auth_rejection` mid-sync.
     auth_revoked: bool,
 }
@@ -1567,18 +1573,36 @@ impl ActorContext {
             context_cache: HashMap::new(),
             bot_cooldown_until: HashMap::new(),
             room_rr_offset: 0,
-            relay_clock: initial_relay_time.map(|ts| (ts, Instant::now())),
+            relay_clock: initial_relay_time.map(|ts| (ts, Instant::now(), now())),
             auth_revoked: false,
         }
     }
 
     fn update_relay_clock(&mut self, relay_time: i64) {
-        self.relay_clock = Some((relay_time, Instant::now()));
+        self.relay_clock = Some((relay_time, Instant::now(), now()));
+    }
+
+    fn clock_drifted(&self) -> bool {
+        let Some((_, synced_at, synced_wall)) = self.relay_clock else {
+            return true;
+        };
+        let wall_delta = now().saturating_sub(synced_wall);
+        let mono_delta = synced_at.elapsed().as_secs() as i64;
+        wall_delta.saturating_sub(mono_delta).abs() > 5
     }
 
     fn relay_now(&self) -> i64 {
         match self.relay_clock {
-            Some((ts, synced_at)) => ts.saturating_add(synced_at.elapsed().as_secs() as i64),
+            Some((ts, synced_at, synced_wall)) => {
+                let mono_delta = synced_at.elapsed().as_secs() as i64;
+                let wall_delta = now().saturating_sub(synced_wall);
+                let delta = if wall_delta > mono_delta + 5 {
+                    wall_delta
+                } else {
+                    mono_delta
+                };
+                ts.saturating_add(delta)
+            }
             None => now(),
         }
     }
@@ -1685,6 +1709,9 @@ impl ActorContext {
     }
 
     async fn refresh_rooms(&mut self, shared: &SharedRuntime) -> Result<()> {
+        if self.clock_drifted() {
+            self.refresh_relay_clock().await;
+        }
         let rooms_val = self.client_ref()?.call(Action::Rooms).await?;
         self.update_rooms_from_value(&rooms_val, shared);
         Ok(())
@@ -1931,12 +1958,11 @@ async fn run_actor_supervisor(
                     ctx.refresh_agents(false).await;
                     last_reconcile = Instant::now();
                 }
-                match ctx.refresh_rooms(&shared).await {
+                let sync_res = match ctx.refresh_rooms(&shared).await {
                     Ok(()) => {
                         clear_actor_auth_pause(&shared, &ctx.bots);
                         shared.set_actor_stream_mode(&actor, "poll_fallback");
-                        let sync_res =
-                            sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
+                        let res = sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
                         if ctx.auth_revoked {
                             non_human_verified = false;
                             ctx.auth_revoked = false;
@@ -1944,9 +1970,10 @@ async fn run_actor_supervisor(
                             wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
                             continue;
                         }
-                        if sync_res.all_cursors_seeded {
+                        if res.all_cursors_seeded {
                             ctx.initial_rooms_seeded = true;
                         }
+                        res
                     }
                     Err(err) if is_auth_rejection(&err) => {
                         non_human_verified = false;
@@ -1961,7 +1988,7 @@ async fn run_actor_supervisor(
                         continue;
                     }
                     Err(_) => {
-                        sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
+                        let res = sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
                         if ctx.auth_revoked {
                             non_human_verified = false;
                             ctx.auth_revoked = false;
@@ -1969,14 +1996,26 @@ async fn run_actor_supervisor(
                             wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
                             continue;
                         }
+                        res
                     }
-                }
+                };
                 // Periodically re-probe /v1/events on non-unix relays in case the relay was upgraded.
                 if !endpoint.url.starts_with("unix:") && Instant::now() >= recheck_push_at {
                     polling_only = false;
                     break;
                 }
-                wait_or_shutdown(&mut shutdown_rx, shared.poll_interval).await;
+                if !sync_res.more_pending.is_empty() {
+                    continue;
+                }
+                let wait_dur = match sync_res.retry_after {
+                    Some(until) => shared
+                        .poll_interval
+                        .min(until.saturating_duration_since(Instant::now())),
+                    None => shared.poll_interval,
+                };
+                if !wait_dur.is_zero() {
+                    wait_or_shutdown(&mut shutdown_rx, wait_dur).await;
+                }
             }
             continue;
         }
@@ -2063,9 +2102,9 @@ async fn run_actor_supervisor(
                     }
                 }
                 ctx.client = Some(fresh_client);
-                if ctx.relay_clock.is_none() {
-                    ctx.refresh_relay_clock().await;
-                }
+                // Always refresh relay clock on reconnect before applying `initial_rooms` so OS
+                // sleep pauses on monotonic `Instant` never backdate `room_joined_at`.
+                ctx.refresh_relay_clock().await;
                 ctx.auth_revoked = false;
                 clear_actor_auth_pause(&shared, &ctx.bots);
                 shared.set_actor_stream_mode(&actor, "push");
@@ -2190,7 +2229,6 @@ async fn run_actor_supervisor(
                 }
 
                 let mut last_reconcile = Instant::now();
-                let mut needs_resync = false;
                 let mut unauthorized_exit = false;
 
                 while !*shutdown_rx.borrow() {
@@ -2300,7 +2338,7 @@ async fn run_actor_supervisor(
                         );
                     }
 
-                    if reconcile_due || pending_resync || needs_resync || retry_due {
+                    if reconcile_due || pending_resync || retry_due {
                         if reconcile_due {
                             last_reconcile = Instant::now();
                             ctx.refresh_relay_clock().await;
@@ -2308,7 +2346,6 @@ async fn run_actor_supervisor(
                         }
                         let reenqueue_rooms = match ctx.refresh_rooms(&shared).await {
                             Ok(()) => {
-                                needs_resync = false;
                                 let sync_res =
                                     sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false)
                                         .await;
@@ -2333,9 +2370,12 @@ async fn run_actor_supervisor(
                                 break;
                             }
                             Err(_) => {
-                                // Retain resync retry while syncing ALL known rooms so 257th+
-                                // rooms in a burst are never dropped during transient Rooms errors.
-                                needs_resync = true;
+                                // Retain resync retry with explicit 5s backoff timer (preventing
+                                // both 1-hour reconcile delay and 0ms spin on `more_pending`).
+                                held_retry_at = merge_retry_instant(
+                                    held_retry_at,
+                                    Some(Instant::now() + Duration::from_secs(5)),
+                                );
                                 let sync_res =
                                     sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false)
                                         .await;
@@ -2384,7 +2424,10 @@ async fn run_actor_supervisor(
                                         break;
                                     }
                                     Err(_) => {
-                                        needs_resync = true;
+                                        held_retry_at = merge_retry_instant(
+                                            held_retry_at,
+                                            Some(Instant::now() + Duration::from_secs(5)),
+                                        );
                                     }
                                 }
                             }
@@ -3783,7 +3826,8 @@ async fn process_bot_event(
                     }
                     Err(err)
                         if err.is::<Rejected>()
-                            && !format!("{err:#}").contains("missing E2EE key") =>
+                            && !format!("{err:#}").contains("missing E2EE key")
+                            && !format!("{err:#}").contains("E2EE key sync required") =>
                     {
                         send_res = Some(Err(err));
                         break;
@@ -3875,7 +3919,8 @@ async fn process_bot_event(
                 }
                 Some(Err(err)) => {
                     let detail = format!("{err:#}");
-                    let missing_e2ee_key = detail.contains("missing E2EE key");
+                    let missing_e2ee_key = detail.contains("missing E2EE key")
+                        || detail.contains("E2EE key sync required");
                     let is_policy_reject = err.is::<Rejected>();
                     // Never trip the relay's 2-failure thread circuit breaker for E2EE key sync
                     // lag or relay policy rejections (e.g., reply-policy / expired deadline).

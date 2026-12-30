@@ -406,10 +406,10 @@ impl SecretEnv {
             raw.len() as u64 <= MAX_ENV_FILE_BYTES,
             "bot env file exceeds {MAX_ENV_FILE_BYTES} bytes"
         );
-        let text = Zeroizing::new(
-            String::from_utf8(std::mem::take(&mut *raw))
-                .map_err(|_| anyhow!("bot env file is not valid UTF-8"))?,
-        );
+        let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|err| {
+            let _ = Zeroizing::new(err.into_bytes());
+            anyhow!("bot env file is not valid UTF-8")
+        })?);
         Self::parse(&text)
     }
 
@@ -445,7 +445,7 @@ impl SecretEnv {
                 !parsed_val.contains(['\0', '\r', '\n']),
                 "bot env value contains invalid control character at line {line_no}"
             );
-            vars.insert(key.to_owned(), Zeroizing::new(parsed_val));
+            vars.insert(key.to_owned(), parsed_val);
         }
         Ok(Self { vars })
     }
@@ -1067,10 +1067,10 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
             .get_for_adapter(var)
             .filter(|v| !v.trim().is_empty())
             .with_context(|| format!("missing required secret environment variable `{var}`"))?;
-        let candidate = match prefix {
+        let candidate = Zeroizing::new(match prefix {
             Some(p) => format!("{p}{}", val.trim()),
             None => val.trim().to_owned(),
-        };
+        });
         HeaderValue::try_from(candidate.as_str()).map_err(|_| {
             anyhow!("secret environment variable `{var}` contains invalid HTTP header characters")
         })?;
@@ -1278,7 +1278,8 @@ async fn invoke_inner(
                     .get_for_adapter(var)
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| format!("missing secret env `{var}`"))?;
-                req = req.header("Authorization", format!("Bearer {}", token.trim()));
+                let bearer = Zeroizing::new(format!("Bearer {}", token.trim()));
+                req = req.header("Authorization", sensitive_header_value(&bearer, var)?);
             }
             req = apply_env_headers(req, extra_headers_env, env)?;
             let resp = req
@@ -1323,7 +1324,10 @@ async fn invoke_inner(
             let resp = http
                 .post(&url)
                 .header("Content-Type", "application/json")
-                .header("x-api-key", api_key.trim())
+                .header(
+                    "x-api-key",
+                    sensitive_header_value(api_key.trim(), api_key_env)?,
+                )
                 .header("anthropic-version", anthropic_version)
                 .body(serde_json::to_vec(&body)?)
                 .send()
@@ -1390,7 +1394,8 @@ async fn invoke_inner(
                     .get_for_adapter(var)
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| format!("missing secret env `{var}`"))?;
-                req = req.header("Authorization", format!("Bearer {}", token.trim()));
+                let bearer = Zeroizing::new(format!("Bearer {}", token.trim()));
+                req = req.header("Authorization", sensitive_header_value(&bearer, var)?);
             }
             if let Some(var) = hmac_secret_env {
                 let secret = env
@@ -1495,8 +1500,8 @@ async fn invoke_inner(
 pub fn sign_webhook_payload(secret: &[u8], timestamp: u64, body: &[u8]) -> String {
     let mut key_block = Zeroizing::new([0u8; 64]);
     if secret.len() > 64 {
-        let digest = Sha256::digest(secret);
-        key_block[..32].copy_from_slice(&digest);
+        let digest = Zeroizing::new(Sha256::digest(secret));
+        key_block[..32].copy_from_slice(digest.as_slice());
     } else {
         key_block[..secret.len()].copy_from_slice(secret);
     }
@@ -1528,6 +1533,15 @@ fn ensure_private_non_symlink_inbox_parent(parent: &Path) -> Result<()> {
                     !meta.file_type().is_symlink() && meta.is_dir(),
                     "inbox parent must be a real directory, not a symlink"
                 );
+                #[cfg(unix)]
+                if lowest_existing == parent {
+                    use std::os::unix::fs::PermissionsExt;
+                    ensure!(
+                        meta.permissions().mode() & 0o077 == 0,
+                        "inbox parent directory must be private (chmod 700): {}",
+                        parent.display()
+                    );
+                }
                 break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
@@ -1558,6 +1572,15 @@ fn ensure_private_non_symlink_inbox_parent(parent: &Path) -> Result<()> {
             !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
             "inbox parent must be a real directory, not a symlink"
         );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                parent_meta.permissions().mode() & 0o077 == 0,
+                "inbox parent directory must be private (chmod 700): {}",
+                parent.display()
+            );
+        }
     }
     Ok(())
 }
@@ -1590,9 +1613,20 @@ fn open_verified_private_file(path: &Path, append: bool, create_new: bool) -> Re
     };
     let mut options = OpenOptions::new();
     options.read(true);
-    if append {
-        options.append(true);
-    } else {
+    // On Windows `.append(true)` omits `FILE_WRITE_DATA`, causing `File::set_len()` rollback and
+    // partial-line truncation to fail with `ERROR_ACCESS_DENIED`; callers already hold both
+    // sidecar and file locks and explicitly seek to `SeekFrom::End(0)`.
+    #[cfg(unix)]
+    {
+        if append {
+            options.append(true);
+        } else {
+            options.write(true);
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = append;
         options.write(true);
     }
     if create_new {
@@ -1603,7 +1637,9 @@ fn open_verified_private_file(path: &Path, append: bool, create_new: bool) -> Re
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        options
+            .mode(0o600)
+            .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32);
     }
     let file = options
         .open(path)
@@ -1676,19 +1712,26 @@ fn truncate_trailing_partial_line(file: &mut File, file_len: u64) -> Result<u64>
     if last[0] == b'\n' {
         return Ok(file_len);
     }
-    // Recover from a previous crash/ENOSPC partial write by trimming back to the last complete
-    // newline boundary so the next event never concatenates onto corrupt trailing JSON bytes.
-    let scan_window = file_len.min(MIN_INBOX_DEDUP_WINDOW);
-    let start = file_len.saturating_sub(scan_window);
-    file.seek(SeekFrom::Start(start))?;
-    let mut tail = Vec::new();
-    std::io::Read::by_ref(file)
-        .take(scan_window)
-        .read_to_end(&mut tail)?;
-    let clean_len = match tail.iter().rposition(|&b| b == b'\n') {
-        Some(pos) => start + (pos as u64) + 1,
-        None => start,
-    };
+    // Recover from a previous crash/ENOSPC partial write by scanning backwards in bounded 64 KiB
+    // chunks all the way to offset 0 so even partial records >512 KiB truncate cleanly to the
+    // previous newline boundary (or 0 if no complete line exists).
+    const CHUNK: u64 = 64 * 1024;
+    let mut pos = file_len;
+    let mut clean_len = 0u64;
+    while pos > 0 {
+        let chunk_start = pos.saturating_sub(CHUNK);
+        let chunk_len = pos - chunk_start;
+        file.seek(SeekFrom::Start(chunk_start))?;
+        let mut buf = Vec::with_capacity(chunk_len as usize);
+        std::io::Read::by_ref(file)
+            .take(chunk_len)
+            .read_to_end(&mut buf)?;
+        if let Some(nl) = buf.iter().rposition(|&b| b == b'\n') {
+            clean_len = chunk_start + (nl as u64) + 1;
+            break;
+        }
+        pos = chunk_start;
+    }
     file.set_len(clean_len)?;
     file.sync_data()?;
     Ok(clean_len)
@@ -1818,13 +1861,31 @@ fn append_inbox_event(
         && rot_meta.is_file()
     {
         #[cfg(unix)]
-        let rot_private = {
-            use std::os::unix::fs::PermissionsExt;
-            rot_meta.permissions().mode() & 0o077 == 0
+        let rot_open = {
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            if rot_meta.permissions().mode() & 0o077 == 0 {
+                let flags =
+                    (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+                OpenOptions::new()
+                    .read(true)
+                    .custom_flags(flags)
+                    .open(&rotated)
+                    .ok()
+                    .filter(|f| {
+                        f.metadata().is_ok_and(|fm| {
+                            fm.is_file()
+                                && fm.ino() == rot_meta.ino()
+                                && fm.dev() == rot_meta.dev()
+                                && fm.permissions().mode() & 0o077 == 0
+                        })
+                    })
+            } else {
+                None
+            }
         };
         #[cfg(not(unix))]
-        let rot_private = true;
-        if rot_private && let Ok(mut rot_file) = File::open(&rotated) {
+        let rot_open = File::open(&rotated).ok();
+        if let Some(mut rot_file) = rot_open {
             let rot_len = rot_file.metadata().map(|m| m.len()).unwrap_or(0);
             if tail_contains_delivery_id(&mut rot_file, rot_len, dedup_window, &delivery_id)
                 .unwrap_or(false)
@@ -1998,7 +2059,7 @@ fn build_anthropic_messages(event: &BotEvent) -> Vec<Value> {
         .collect()
 }
 
-fn parse_env_value(raw: &str, line_no: usize) -> Result<String> {
+fn parse_env_value(raw: &str, line_no: usize) -> Result<Zeroizing<String>> {
     if let Some(rest) = raw.strip_prefix('\'') {
         let Some(end) = rest.find('\'') else {
             bail!("unterminated single-quoted value in bot env at line {line_no}");
@@ -2008,10 +2069,10 @@ fn parse_env_value(raw: &str, line_no: usize) -> Result<String> {
             trailing.is_empty() || trailing.starts_with('#'),
             "unexpected trailing characters after single-quoted value at line {line_no}"
         );
-        return Ok(rest[..end].to_owned());
+        return Ok(Zeroizing::new(rest[..end].to_owned()));
     }
     if let Some(rest) = raw.strip_prefix('"') {
-        let mut out = String::with_capacity(rest.len());
+        let mut out = Zeroizing::new(String::with_capacity(rest.len()));
         let mut chars = rest.char_indices();
         let mut closed_at = None;
         while let Some((idx, ch)) = chars.next() {
@@ -2050,7 +2111,7 @@ fn parse_env_value(raw: &str, line_no: usize) -> Result<String> {
         );
         return Ok(out);
     }
-    Ok(raw.to_owned())
+    Ok(Zeroizing::new(raw.to_owned()))
 }
 
 fn build_subprocess_command(
@@ -2077,6 +2138,14 @@ fn build_subprocess_command(
     cmd
 }
 
+fn sensitive_header_value(raw: &str, var_name: &str) -> Result<HeaderValue> {
+    let mut hv = HeaderValue::from_str(raw).map_err(|_| {
+        anyhow!("secret environment variable `{var_name}` contains invalid HTTP header characters")
+    })?;
+    hv.set_sensitive(true);
+    Ok(hv)
+}
+
 fn apply_env_headers(
     mut req: reqwest::RequestBuilder,
     headers_env: &BTreeMap<String, String>,
@@ -2087,7 +2156,10 @@ fn apply_env_headers(
             .get_for_adapter(env_name)
             .filter(|v| !v.trim().is_empty())
             .with_context(|| format!("missing header secret env `{env_name}`"))?;
-        req = req.header(header_name.as_str(), val.trim());
+        req = req.header(
+            header_name.as_str(),
+            sensitive_header_value(val.trim(), env_name)?,
+        );
     }
     Ok(req)
 }

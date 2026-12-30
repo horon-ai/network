@@ -1680,5 +1680,91 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         "switching actors on an authenticated /v1/ws socket must close with 4003"
     );
 
+    // MH-5: ProxyEnv Debug formatting must redact embedded proxy credentials.
+    let secret_proxy = ProxyEnv {
+        http_proxy: Some("http://user:top-secret-pw@proxy.example.com:8080".into()),
+        https_proxy: Some("https://user:another-secret@proxy.example.com:8443".into()),
+        all_proxy: None,
+        no_proxy: Some("localhost".into()),
+    };
+    let dbg = format!("{secret_proxy:?}");
+    assert!(!dbg.contains("top-secret-pw"), "password leaked: {dbg}");
+    assert!(!dbg.contains("another-secret"), "password leaked: {dbg}");
+    assert!(dbg.contains("REDACTED"), "expected REDACTED marker: {dbg}");
+
+    // H-1: E2EE sent_ciphertexts cache must bind `parent` so retrying the same `id` with a
+    // different parent after a rejected send produces a valid decryptable message.
+    admin
+        .call(Action::Create {
+            room: "r7e2ee".into(),
+            e2ee: true,
+        })
+        .await
+        .unwrap();
+    let root_seq = admin
+        .call(Action::Send {
+            room: "r7e2ee".into(),
+            text: "root".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert!(
+        admin
+            .call(Action::Send {
+                room: "r7e2ee".into(),
+                text: "reply body".into(),
+                parent: Some(999_999),
+                id: Some("same_id_diff_parent".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .is_err()
+    );
+    let ok_seq = admin
+        .call(Action::Send {
+            room: "r7e2ee".into(),
+            text: "reply body".into(),
+            parent: Some(root_seq),
+            id: Some("same_id_diff_parent".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let hist = admin
+        .call(Action::History {
+            room: "r7e2ee".into(),
+            after: root_seq,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    let row = hist
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["seq"].as_i64() == Some(ok_seq))
+        .unwrap();
+    assert_eq!(row["decrypted"], true);
+    assert_eq!(row["untrusted"]["text"], "reply body");
+
     relay.shutdown().await;
 }

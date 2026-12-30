@@ -79,8 +79,7 @@ use x_wing::{
     Ciphertext, DecapsulationKeyRejectNonContrib, Decapsulator as _, Encapsulate as _,
     EncapsulationKey, KeyExport as _, TryDecapsulate as _,
 };
-use zeroize::Zeroize as _;
-pub use zeroize::Zeroizing;
+pub use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(test)]
 mod tests;
@@ -386,7 +385,7 @@ impl Session {
     /// for follow-up channel encryption (such as authenticated server-push event frames).
     #[must_use]
     pub fn derive_key(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
-        Zeroizing::new(derive(&self.reply_key, label))
+        kdf(DERIVE_SALT, self.reply_key.as_slice(), &[label])
     }
 
     /// Encrypts the answer to the accepted request.

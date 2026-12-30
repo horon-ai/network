@@ -763,6 +763,7 @@ impl Home {
         )
     }
     pub async fn start(&self) -> Result<Value> {
+        self.prepare()?;
         let probe = self.local_client("admin")?;
         if self.endpoint_reachable().await
             && let Ok(v) = probe.call(Action::Status { room: None }).await
@@ -789,21 +790,40 @@ impl Home {
         }
         #[cfg(unix)]
         let log_path = {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
             let path = self.path("daemon-start.log");
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                ensure!(
-                    !meta.file_type().is_symlink() && meta.is_file(),
-                    "daemon log path must be a regular non-symlink file: {}",
-                    path.display()
-                );
-            }
+            let prior = match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.is_file(),
+                        "daemon log path must be a regular non-symlink file: {}",
+                        path.display()
+                    );
+                    Some(meta)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
             let file = OpenOptions::new()
                 .create(true)
                 .write(true)
-                .truncate(true)
                 .mode(0o600)
+                .custom_flags(rustix::fs::OFlags::NOFOLLOW.bits() as i32)
                 .open(&path)?;
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file() && fmeta.permissions().mode() & 0o077 == 0,
+                "daemon log must be a private regular file: {}",
+                path.display()
+            );
+            if let Some(ref meta) = prior {
+                ensure!(
+                    fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                    "daemon log changed concurrently: {}",
+                    path.display()
+                );
+            }
+            file.set_len(0)?;
             cmd.stderr(Stdio::from(file));
             path
         };

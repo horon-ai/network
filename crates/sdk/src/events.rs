@@ -14,7 +14,11 @@ use horon_network_core::Action;
 use horon_network_crypto::{Zeroizing, open, request};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{fmt, time::Duration};
+use std::{
+    collections::{HashSet, VecDeque},
+    fmt,
+    time::Duration,
+};
 use tokio::time::{Instant, timeout};
 use tokio_tungstenite::tungstenite::{
     Error as WsError, Message,
@@ -87,6 +91,8 @@ impl std::error::Error for EventStreamError {}
 
 const MAX_CLIENT_CONTROL_FRAMES_PER_WINDOW: u8 = 15;
 const CLIENT_CONTROL_WINDOW: Duration = Duration::from_secs(10);
+const MAX_SEEN_PUSH_FRAMES: usize = 512;
+const MAX_REPLAY_DROPS_PER_WINDOW: u8 = 32;
 
 /// Live authenticated WebSocket connection receiving encrypted [`RelayPushEvent`] frames.
 pub struct EventStream {
@@ -95,9 +101,13 @@ pub struct EventStream {
     last_activity: Instant,
     next_heartbeat: Option<Instant>,
     overdue_grace_until: Option<Instant>,
+    pending_ping_flush: bool,
     awaiting_pong: bool,
     control_window: Instant,
     control_count: u8,
+    replay_drops: u8,
+    seen_push_order: VecDeque<[u8; 24]>,
+    seen_push_set: HashSet<[u8; 24]>,
 }
 
 /// Converts a Horon Network endpoint URL (`http`, `https`, `ws`, `wss`) to its `/v1/events` WS URL.
@@ -286,9 +296,13 @@ impl EventStream {
                 last_activity: Instant::now(),
                 next_heartbeat: None,
                 overdue_grace_until: None,
+                pending_ping_flush: false,
                 awaiting_pong: false,
                 control_window: Instant::now(),
                 control_count: 0,
+                replay_drops: 0,
+                seen_push_order: VecDeque::new(),
+                seen_push_set: HashSet::new(),
             },
         ))
     }
@@ -305,29 +319,46 @@ impl EventStream {
         let idle_deadline = interval
             .saturating_mul(2)
             .saturating_add(Duration::from_secs(15));
-        let now_inst = Instant::now();
+        // Complete any previously fed ping whose flush was cancelled by an outer `select!`/`timeout`.
+        if self.pending_ping_flush {
+            timeout(Duration::from_secs(5), self.ws.flush())
+                .await
+                .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
+                .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+            self.pending_ping_flush = false;
+            self.awaiting_pong = true;
+            let next = Instant::now() + interval;
+            self.next_heartbeat = Some(next);
+            self.overdue_grace_until = Some(Instant::now() + Duration::from_secs(5));
+        }
 
+        let now_inst = Instant::now();
         // Initialize or keep persistent heartbeat schedule across repeated `next_event` calls.
         let mut ping_due = self.next_heartbeat.unwrap_or(now_inst + interval);
         if self.next_heartbeat.is_none() {
             self.next_heartbeat = Some(ping_due);
         }
 
-        // If a ping is already overdue (e.g., busy stream returned many push events before the
-        // interval elapsed, or caller spent time syncing), update heartbeat state BEFORE awaiting
-        // `ws.send` (cancel-safe under `tokio::select!`) and grant one bounded 5s grace window.
+        // If a ping is already overdue, split feed + flush so cancellation mid-flush resumes
+        // flushing cleanly on the next call instead of duplicating or dropping pings.
         if now_inst >= ping_due {
-            self.awaiting_pong = true;
-            ping_due = now_inst + interval;
-            self.next_heartbeat = Some(ping_due);
-            self.overdue_grace_until = Some(now_inst + Duration::from_secs(5));
             timeout(
                 Duration::from_secs(5),
-                self.ws.send(Message::Text(EVENTS_PING_TEXT.into())),
+                self.ws.feed(Message::Text(EVENTS_PING_TEXT.into())),
             )
             .await
             .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
             .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+            self.pending_ping_flush = true;
+            timeout(Duration::from_secs(5), self.ws.flush())
+                .await
+                .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
+                .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+            self.pending_ping_flush = false;
+            self.awaiting_pong = true;
+            ping_due = Instant::now() + interval;
+            self.next_heartbeat = Some(ping_due);
+            self.overdue_grace_until = Some(Instant::now() + Duration::from_secs(5));
         }
 
         let base_deadline = self
@@ -349,23 +380,26 @@ impl EventStream {
                     ));
                 }
                 _ = ping_sleep => {
-                    self.awaiting_pong = true;
-                    ping_due = Instant::now() + interval;
-                    self.next_heartbeat = Some(ping_due);
                     timeout(
                         Duration::from_secs(5),
-                        self.ws.send(Message::Text(EVENTS_PING_TEXT.into())),
+                        self.ws.feed(Message::Text(EVENTS_PING_TEXT.into())),
                     )
                     .await
                     .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
                     .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+                    self.pending_ping_flush = true;
+                    timeout(Duration::from_secs(5), self.ws.flush())
+                        .await
+                        .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
+                        .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+                    self.pending_ping_flush = false;
+                    self.awaiting_pong = true;
+                    ping_due = Instant::now() + interval;
+                    self.next_heartbeat = Some(ping_due);
                 }
                 item = self.ws.next() => {
                     match item {
                         Some(Ok(Message::Binary(bytes))) => {
-                            self.last_activity = Instant::now();
-                            self.overdue_grace_until = None;
-                            self.awaiting_pong = false;
                             if bytes.len() > MAX_PUSH_FRAME_BYTES {
                                 return Err(EventStreamError::Transport(anyhow!(
                                     "push event frame exceeds {MAX_PUSH_FRAME_BYTES} bytes"
@@ -376,6 +410,34 @@ impl EventStream {
                                     .context("push event authentication failed")
                                     .map_err(EventStreamError::Transport)?,
                             );
+                            // Reject replayed encrypted push frames (e.g., MITM replay on ws://)
+                            // using the unique 12-byte AEAD nonce + 12-byte ciphertext prefix.
+                            if let Ok(fp) = <[u8; 24]>::try_from(&bytes[..24]) {
+                                if self.seen_push_set.contains(&fp) {
+                                    if self.control_window.elapsed() >= CLIENT_CONTROL_WINDOW {
+                                        self.control_window = Instant::now();
+                                        self.control_count = 0;
+                                        self.replay_drops = 0;
+                                    }
+                                    self.replay_drops = self.replay_drops.saturating_add(1);
+                                    if self.replay_drops > MAX_REPLAY_DROPS_PER_WINDOW {
+                                        return Err(EventStreamError::Transport(anyhow!(
+                                            "excessive replayed push frames on /v1/events"
+                                        )));
+                                    }
+                                    continue;
+                                }
+                                if self.seen_push_order.len() >= MAX_SEEN_PUSH_FRAMES
+                                    && let Some(oldest) = self.seen_push_order.pop_front()
+                                {
+                                    self.seen_push_set.remove(&oldest);
+                                }
+                                self.seen_push_order.push_back(fp);
+                                self.seen_push_set.insert(fp);
+                            }
+                            self.last_activity = Instant::now();
+                            self.overdue_grace_until = None;
+                            self.awaiting_pong = false;
                             let event: RelayPushEvent = serde_json::from_slice(&plain)
                                 .context("invalid push event JSON")
                                 .map_err(EventStreamError::Transport)?;
@@ -475,12 +537,35 @@ fn classify_connect_error(err: anyhow::Error) -> EventStreamError {
     EventStreamError::Transport(err)
 }
 
+fn sanitize_close_reason(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if out.len() >= 160 {
+            break;
+        }
+        let is_bidi = matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        );
+        if ch.is_control() || is_bidi {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
 fn classify_close(frame: Option<CloseFrame>) -> EventStreamError {
     match frame {
         Some(cf) if u16::from(cf.code) == WS_CLOSE_UNAUTHORIZED => {
-            EventStreamError::Unauthorized(cf.reason.to_string())
+            EventStreamError::Unauthorized(sanitize_close_reason(cf.reason.as_str()))
         }
-        Some(cf) => EventStreamError::Closed(format!("close {} ({})", cf.code, cf.reason)),
+        Some(cf) => EventStreamError::Closed(format!(
+            "close {} ({})",
+            cf.code,
+            sanitize_close_reason(cf.reason.as_str())
+        )),
         None => EventStreamError::Closed("peer closed connection".to_owned()),
     }
 }

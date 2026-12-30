@@ -876,15 +876,20 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                             || lower.contains("not loaded");
                         if !not_loaded {
                             // Try explicit stop before failing closed so we never delete the unit
-                            // file while systemd still has an active running instance.
+                            // file while systemd still has an active/activating instance or when
+                            // D-Bus is unavailable while bot-daemon.lock is held.
                             let _ = run_service_cmd_status("systemctl", &["--user", "stop", &unit]);
-                            let (active_code, active_out, _) = run_service_cmd_status(
+                            let (_, active_out, _) = run_service_cmd_status(
                                 "systemctl",
                                 &["--user", "is-active", &unit],
                             )?;
+                            let confirmed_stopped =
+                                matches!(active_out.as_str(), "inactive" | "failed")
+                                    || (active_out.is_empty()
+                                        && !home.is_lock_held("bot-daemon.lock"));
                             ensure!(
-                                active_code != Some(0) && active_out != "active",
-                                "cannot unload active systemd unit `{unit}` ({detail}); keeping manifest at {}",
+                                confirmed_stopped,
+                                "cannot confirm systemd unit `{unit}` is stopped (state=`{active_out}`, detail=`{detail}`); keeping manifest at {}",
                                 target.display()
                             );
                         }
@@ -952,11 +957,59 @@ pub fn uninstall_managed_if_present(home: &Home) -> Result<Value> {
             }));
         }
     }
+    #[cfg(target_os = "linux")]
+    if running {
+        let unit = systemd_unit_name(&home.0);
+        if run_service_cmd("systemctl", &["--user", "stop", &unit]).is_ok() {
+            let _ = run_service_cmd("systemctl", &["--user", "daemon-reload"]);
+            let _ = run_service_cmd("systemctl", &["--user", "reset-failed", &unit]);
+            return Ok(json!({
+                "present": false,
+                "removed": false,
+                "unloaded": true,
+                "running_without_manifest": true,
+            }));
+        }
+    }
     Ok(json!({
         "present": false,
         "removed": false,
         "running_without_manifest": running,
     }))
+}
+
+/// Checks whether the OS service manager currently has this home's service loaded/active.
+pub fn is_service_active(home: &Home, opts: &ServiceOptions) -> bool {
+    match opts.platform {
+        ServicePlatform::MacOsLaunchAgent => {
+            #[cfg(target_os = "macos")]
+            {
+                macos_gui_domain().is_ok_and(|domain| {
+                    let service_ref = format!("{domain}/{}", launchd_label(&home.0));
+                    run_service_cmd("launchctl", &["print", &service_ref]).is_ok()
+                })
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = home;
+                false
+            }
+        }
+        ServicePlatform::LinuxSystemdUser => {
+            #[cfg(target_os = "linux")]
+            {
+                let unit = systemd_unit_name(&home.0);
+                run_service_cmd_status("systemctl", &["--user", "is-active", "--quiet", &unit])
+                    .is_ok_and(|(code, _, _)| code == Some(0))
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                let _ = home;
+                false
+            }
+        }
+        ServicePlatform::WindowsTaskHelper => false,
+    }
 }
 
 /// Controls an installed OS service (`start`, `stop`, or `restart`).

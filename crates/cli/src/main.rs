@@ -1084,7 +1084,18 @@ async fn execute(
                                     break;
                                 }
                                 Err(EventStreamError::Unauthorized(reason)) => {
-                                    return Err(Rejected(reason).into());
+                                    // Verify actual revocation via a signed RPC before exiting
+                                    // permanently so an unauthenticated MITM Close(4003) on ws://
+                                    // cannot kill `watch`.
+                                    match client.call(Action::Status { room: None }).await {
+                                        Err(err) if err.is::<Rejected>() => {
+                                            return Err(Rejected(reason).into());
+                                        }
+                                        _ => {
+                                            need_backoff = true;
+                                            break;
+                                        }
+                                    }
                                 }
                                 Err(_) => {
                                     need_backoff = true;
@@ -1110,7 +1121,21 @@ async fn execute(
                         polling_only = true;
                     }
                     Err(EventStreamError::Unauthorized(reason)) => {
-                        return Err(Rejected(reason).into());
+                        match client.call(Action::Status { room: None }).await {
+                            Err(err) if err.is::<Rejected>() => {
+                                return Err(Rejected(reason).into());
+                            }
+                            _ => {
+                                delay = (delay * 2).min(30);
+                                eprintln!(
+                                    "relay stream rejected, retrying in {delay}s from {after}"
+                                );
+                                tokio::select! {
+                                    _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                                }
+                            }
+                        }
                     }
                     Err(_) => {
                         delay = (delay * 2).min(30);
@@ -1489,6 +1514,22 @@ async fn run(cli: Cli) -> Result<()> {
     }
     Ok(())
 }
+fn sanitize_terminal_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let is_bidi = matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        );
+        if (ch.is_control() && ch != '\n' && ch != '\t') || is_bidi {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[tokio::main]
 async fn main() {
     // Opening a downloaded executable from a terminal should lead to the
@@ -1504,10 +1545,11 @@ async fn main() {
     };
     let compact = cli.json;
     if let Err(e) = run(cli).await {
+        let clean = sanitize_terminal_error(&format!("{e:#}"));
         if compact {
-            eprintln!("{}", json!({"error":format!("{e:#}")}))
+            eprintln!("{}", json!({"error": clean}))
         } else {
-            eprintln!("horon-network: {e:#}")
+            eprintln!("horon-network: {clean}")
         }
         std::process::exit(1)
     }

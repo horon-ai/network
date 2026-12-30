@@ -63,8 +63,11 @@ impl CaEnv {
     }
 }
 
+use horon_network_crypto::{Zeroize, Zeroizing};
+use std::fmt;
+
 /// HTTP, HTTPS, and WebSocket proxy settings captured from standard environment variables.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyEnv {
     /// Proxy URL from `HTTP_PROXY` / `http_proxy`.
     pub http_proxy: Option<String>,
@@ -76,6 +79,39 @@ pub struct ProxyEnv {
     pub no_proxy: Option<String>,
 }
 
+fn redact_proxy_url(raw: &str) -> String {
+    match reqwest::Url::parse(raw) {
+        Ok(mut parsed) => {
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                let _ = parsed.set_username("REDACTED");
+                let _ = parsed.set_password(None);
+            }
+            parsed.to_string()
+        }
+        Err(_) => "[invalid-proxy-url]".to_owned(),
+    }
+}
+
+impl fmt::Debug for ProxyEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyEnv")
+            .field(
+                "http_proxy",
+                &self.http_proxy.as_deref().map(redact_proxy_url),
+            )
+            .field(
+                "https_proxy",
+                &self.https_proxy.as_deref().map(redact_proxy_url),
+            )
+            .field(
+                "all_proxy",
+                &self.all_proxy.as_deref().map(redact_proxy_url),
+            )
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
+}
+
 impl ProxyEnv {
     /// Captures standard proxy variables from the current process environment.
     pub fn from_process() -> Self {
@@ -84,6 +120,19 @@ impl ProxyEnv {
             https_proxy: first_non_empty_env(&["HTTPS_PROXY", "https_proxy"]),
             all_proxy: first_non_empty_env(&["ALL_PROXY", "all_proxy"]),
             no_proxy: first_non_empty_env(&["NO_PROXY", "no_proxy"]),
+        }
+    }
+
+    /// Scrubs any embedded proxy credentials from memory in place.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut v) = self.http_proxy {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.https_proxy {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.all_proxy {
+            v.zeroize();
         }
     }
 }
@@ -710,18 +759,21 @@ fn percent_decode(input: &str) -> Vec<u8> {
     out
 }
 
-fn proxy_basic_auth_header(proxy_url: &reqwest::Url) -> Option<String> {
+fn proxy_basic_auth_header(proxy_url: &reqwest::Url) -> Option<Zeroizing<String>> {
     if proxy_url.username().is_empty() && proxy_url.password().is_none() {
         return None;
     }
-    let mut creds = percent_decode(proxy_url.username());
+    let mut creds = Zeroizing::new(percent_decode(proxy_url.username()));
     creds.push(b':');
     if let Some(pwd) = proxy_url.password() {
-        creds.extend_from_slice(&percent_decode(pwd));
+        let decoded_pwd = Zeroizing::new(percent_decode(pwd));
+        creds.extend_from_slice(&decoded_pwd);
     }
-    let encoded = encode_base64(&creds);
-    creds.fill(0);
-    Some(format!("Basic {encoded}"))
+    let encoded = Zeroizing::new(encode_base64(&creds));
+    let mut header = Zeroizing::new(String::with_capacity(6 + encoded.len()));
+    header.push_str("Basic ");
+    header.push_str(&encoded);
+    Some(header)
 }
 
 fn validate_target_host(host: &str) -> Result<()> {
@@ -811,21 +863,29 @@ async fn establish_connect_tunnel(
         TunnelStream::Plain(tcp)
     };
 
-    let mut req = format!("CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n");
-    if let Some(auth) = proxy_basic_auth_header(proxy_url) {
-        req.push_str("Proxy-Authorization: ");
-        req.push_str(&auth);
-        req.push_str("\r\n");
+    let auth = proxy_basic_auth_header(proxy_url);
+    let auth_extra = auth.as_ref().map_or(0, |a| 23 + a.len());
+    let mut req_bytes = Zeroizing::new(Vec::with_capacity(
+        32 + target_authority.len() * 2 + auth_extra,
+    ));
+    req_bytes.extend_from_slice(b"CONNECT ");
+    req_bytes.extend_from_slice(target_authority.as_bytes());
+    req_bytes.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req_bytes.extend_from_slice(target_authority.as_bytes());
+    req_bytes.extend_from_slice(b"\r\n");
+    if let Some(ref auth) = auth {
+        req_bytes.extend_from_slice(b"Proxy-Authorization: ");
+        req_bytes.extend_from_slice(auth.as_bytes());
+        req_bytes.extend_from_slice(b"\r\n");
     }
-    req.push_str("\r\n");
-    let mut req_bytes = req.into_bytes();
+    req_bytes.extend_from_slice(b"\r\n");
     let write_res = async {
         stream.write_all(&req_bytes).await?;
         stream.flush().await?;
         Ok::<(), io::Error>(())
     }
     .await;
-    req_bytes.fill(0);
+    drop(req_bytes);
     write_res.context("failed to write proxy CONNECT request")?;
 
     let response = read_connect_response(&mut stream).await?;

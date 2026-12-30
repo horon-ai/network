@@ -916,22 +916,22 @@ async fn apply_and_handover(
 
 fn restart_bot_service_after_upgrade(home: &Home, offline: bool) -> Option<Value> {
     let opts = crate::service::ServiceOptions::default();
-    let info = crate::service::service_info(home, &opts);
-    let installed = info["installed"] == true;
     let running = home.is_lock_held("bot-daemon.lock");
-    if !installed && !running {
+    if !running {
         return None;
     }
+    let info = crate::service::service_info(home, &opts);
+    let installed = info["installed"] == true;
     if offline {
         return Some(json!({
             "restarted": false,
             "installed": installed,
-            "running": running,
+            "running": true,
             "warning": "offline mode: restart the bot daemon manually to load the updated binary",
         }));
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    if installed && running {
+    if installed && crate::service::is_service_active(home, &opts) {
         return Some(
             match crate::service::control_service(home, &opts, "restart") {
                 Ok(res) => json!({
@@ -952,7 +952,7 @@ fn restart_bot_service_after_upgrade(home: &Home, offline: bool) -> Option<Value
     Some(json!({
         "restarted": false,
         "installed": installed,
-        "running": running,
+        "running": true,
         "warning": "bot daemon is still running on the previous binary; restart it manually",
     }))
 }

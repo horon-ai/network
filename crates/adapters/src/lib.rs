@@ -62,6 +62,8 @@
 //! A plugin runs with the full rights of the current user. Declaring one is a
 //! decision to trust that program.
 
+#![forbid(unsafe_code)]
+
 mod agents;
 pub mod bot;
 mod plugin;

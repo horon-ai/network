@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use horon_network_crypto::{Identity, Packet, accept, open, seal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     protocol::{Action, AuditEvent, MAX_PACKET, Request},
@@ -41,6 +41,8 @@ pub const MAX_EVENT_SOCKETS_PER_ACTOR: usize = 8;
 pub const MAX_UNAUTH_EVENT_SOCKETS: usize = 32;
 /// Cap on simultaneous unauthenticated `/v1/ws` sockets waiting for first signed RPC.
 pub const MAX_UNAUTH_RPC_SOCKETS: usize = 32;
+pub const MAX_RPC_SOCKETS_PER_ACTOR: usize = 8;
+pub const RPC_IDLE_TTL_SECS: i64 = 180;
 /// Unauthenticated sockets older than this many seconds are evicted (including via DO alarm).
 pub const UNAUTH_SOCKET_TTL_SECS: i64 = 15;
 
@@ -61,7 +63,7 @@ pub enum RelayPushEvent {
 }
 
 /// Persisted across Durable Object hibernation via `WebSocket::serialize_attachment` for `/v1/events`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventSocketAttachment {
     pub authenticated: bool,
     pub connected_at: i64,
@@ -71,6 +73,29 @@ pub struct EventSocketAttachment {
     pub fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub push_key_hex: Option<String>,
+}
+
+impl std::fmt::Debug for EventSocketAttachment {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EventSocketAttachment")
+            .field("authenticated", &self.authenticated)
+            .field("connected_at", &self.connected_at)
+            .field("actor", &self.actor)
+            .field("fingerprint", &self.fingerprint)
+            .field(
+                "push_key_hex",
+                &self.push_key_hex.as_ref().map(|_| "[REDACTED]"),
+            )
+            .finish()
+    }
+}
+
+impl Drop for EventSocketAttachment {
+    fn drop(&mut self) {
+        if let Some(ref mut hex_key) = self.push_key_hex {
+            hex_key.zeroize();
+        }
+    }
 }
 
 impl EventSocketAttachment {
@@ -122,13 +147,15 @@ impl EventSocketAttachment {
 }
 
 /// Persisted across Durable Object hibernation for `/v1/ws` RPC sockets so `auto_response`
-/// cannot pin unauthenticated `/v1/ws` slots indefinitely.
+/// cannot pin unauthenticated or idle `/v1/ws` slots indefinitely.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RpcSocketAttachment {
     pub authenticated: bool,
     pub connected_at: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actor: Option<String>,
+    #[serde(default)]
+    pub last_active_at: i64,
 }
 
 impl RpcSocketAttachment {
@@ -138,15 +165,17 @@ impl RpcSocketAttachment {
             authenticated: false,
             connected_at,
             actor: None,
+            last_active_at: connected_at,
         }
     }
 
     #[must_use]
-    pub fn authenticated(actor: String, connected_at: i64) -> Self {
+    pub fn authenticated(actor: String, now_secs: i64) -> Self {
         Self {
             authenticated: true,
-            connected_at,
+            connected_at: now_secs,
             actor: Some(actor),
+            last_active_at: now_secs,
         }
     }
 
@@ -154,6 +183,47 @@ impl RpcSocketAttachment {
     pub fn is_stale_unauthenticated(&self, now_secs: i64) -> bool {
         !self.authenticated && now_secs.saturating_sub(self.connected_at) > UNAUTH_SOCKET_TTL_SECS
     }
+
+    #[must_use]
+    pub fn is_idle_expired(&self, now_secs: i64) -> bool {
+        let last = if self.last_active_at > 0 {
+            self.last_active_at
+        } else {
+            self.connected_at
+        };
+        self.authenticated && now_secs.saturating_sub(last) > RPC_IDLE_TTL_SECS
+    }
+}
+
+/// Returns indices of oldest authenticated `/v1/ws` sockets belonging to `actor` that must be
+/// evicted so keeping the current socket stays within `max_per_actor`.
+pub fn select_excess_rpc_actor_sockets(
+    actor: &str,
+    attachments: &[Option<RpcSocketAttachment>],
+    max_per_actor: usize,
+) -> Vec<usize> {
+    if max_per_actor == 0 {
+        return Vec::new();
+    }
+    let mut matching: Vec<(usize, i64)> = attachments
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, att)| {
+            let a = att.as_ref()?;
+            let ts = if a.last_active_at > 0 {
+                a.last_active_at
+            } else {
+                a.connected_at
+            };
+            (a.authenticated && a.actor.as_deref() == Some(actor)).then_some((idx, ts))
+        })
+        .collect();
+    if matching.len() < max_per_actor {
+        return Vec::new();
+    }
+    matching.sort_by_key(|(_, ts)| *ts);
+    let drop_n = matching.len() + 1 - max_per_actor;
+    matching.into_iter().take(drop_n).map(|(i, _)| i).collect()
 }
 
 /// Returns indices of oldest authenticated `/v1/events` sockets belonging to `actor` that must be
@@ -460,7 +530,11 @@ pub fn evaluate_rpc_admission(
     for (idx, item) in attachments.iter().enumerate() {
         match item {
             None => evict.push(idx),
-            Some(att) if att.is_stale_unauthenticated(now_secs) => evict.push(idx),
+            Some(att)
+                if att.is_stale_unauthenticated(now_secs) || att.is_idle_expired(now_secs) =>
+            {
+                evict.push(idx);
+            }
             Some(att) if !att.authenticated => {
                 remaining_total += 1;
                 remaining_unauth += 1;
@@ -1050,5 +1124,38 @@ mod tests {
             &rpc_sockets,
         );
         assert_eq!(rpc_closes, vec![0]);
+
+        // 7. H-3 & H-2: EventSocketAttachment Debug redacts push_key_hex; per-actor /v1/ws cap
+        // evicts oldest excess sockets; evaluate_rpc_admission evicts idle authenticated sockets.
+        let dbg_att = format!("{:?}", att_list[0].as_ref().unwrap());
+        assert!(!dbg_att.contains(&hex::encode(*bot_key)));
+        assert!(dbg_att.contains("[REDACTED]"));
+
+        let mut rpc_many = Vec::new();
+        for i in 0..10 {
+            rpc_many.push(Some(RpcSocketAttachment::authenticated(
+                "bot".into(),
+                now + i,
+            )));
+        }
+        rpc_many.push(Some(RpcSocketAttachment::authenticated(
+            "bystander".into(),
+            now,
+        )));
+        assert_eq!(
+            select_excess_rpc_actor_sockets("bot", &rpc_many, MAX_RPC_SOCKETS_PER_ACTOR),
+            vec![0, 1, 2]
+        );
+        let idle_rpc = vec![
+            Some(RpcSocketAttachment::authenticated("bot".into(), now)),
+            Some(RpcSocketAttachment::authenticated(
+                "bystander".into(),
+                now + RPC_IDLE_TTL_SECS + 10,
+            )),
+        ];
+        let (evicted_idle, admit_idle) =
+            evaluate_rpc_admission(&idle_rpc, 2, now + RPC_IDLE_TTL_SECS + 10);
+        assert_eq!(evicted_idle, vec![0]);
+        assert!(admit_idle);
     }
 }
