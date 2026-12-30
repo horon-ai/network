@@ -692,10 +692,12 @@ pub fn seal_e2ee_message(
         &mut aad_heap,
     );
     let sealed = seal(&msg_key, aad, plain)?;
-    Ok(format!(
-        "{E2EE_MSG_PREFIX}{}",
-        Base64::encode_string(&sealed)
-    ))
+    let encoded_len = Base64::encoded_len(&sealed);
+    let mut out = vec![0u8; E2EE_MSG_PREFIX.len() + encoded_len];
+    out[..E2EE_MSG_PREFIX.len()].copy_from_slice(E2EE_MSG_PREFIX.as_bytes());
+    Base64::encode(&sealed, &mut out[E2EE_MSG_PREFIX.len()..])
+        .map_err(|_| anyhow!("cannot encode E2EE ciphertext"))?;
+    String::from_utf8(out).context("invalid UTF-8 in E2EE ciphertext")
 }
 
 /// Decrypts an E2EE room message sealed by [`seal_e2ee_message`], failing if the key,
