@@ -21,7 +21,95 @@ const MAX_LOCAL_JSON_BYTES: usize = 1024 * 1024;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_STATE_BYTES: usize = 64 * 1024;
 
-pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
+pub(crate) fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
+    use std::path::Component;
+    let abs = std::path::absolute(path)?;
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    bail!("path escapes root directory: {}", path.display());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let text = normalized.to_string_lossy();
+    ensure!(
+        !text.is_empty() && !text.chars().any(char::is_control),
+        "path contains control characters"
+    );
+    ensure!(
+        !normalized
+            .components()
+            .any(|c| matches!(c, Component::ParentDir)),
+        "path must not contain `..` segments"
+    );
+    Ok(normalized)
+}
+
+pub(crate) fn validate_relay_endpoint_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.contains('\\') && !trimmed.chars().any(char::is_control),
+        "relay URL must be a single line without backslashes or control characters"
+    );
+    if let Some(socket) = trimmed.strip_prefix("unix:") {
+        use std::path::Component;
+        ensure!(
+            socket.starts_with('/')
+                && !socket.chars().any(char::is_control)
+                && !Path::new(socket)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)),
+            "use a clean absolute Unix socket path without `..`"
+        );
+        return Ok(trimmed.to_owned());
+    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        bail!("relay URL must include scheme://host");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    ensure!(
+        !authority.contains('@'),
+        "relay URL must not embed credentials or userinfo"
+    );
+    let parsed = reqwest::Url::parse(trimmed).context("invalid relay endpoint URL")?;
+    ensure!(
+        matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
+            && parsed.host_str().is_some_and(|h| !h.is_empty())
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "relay URL must use http/https/ws/wss with a host and without credentials, query, or fragment"
+    );
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+pub(crate) fn open_regular_nofollow(path: &Path) -> std::io::Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    opts.open(path)
+}
+
+#[cfg(unix)]
+enum ReadAttempt<T> {
+    Done(T),
+    Retry,
+}
+
+#[cfg(unix)]
+fn read_once_unix<T: DeserializeOwned>(path: &Path, allow_retry: bool) -> Result<ReadAttempt<T>> {
+    use std::os::unix::fs::MetadataExt;
     let meta =
         fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
     ensure!(
@@ -34,10 +122,29 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
         path.display()
     );
+    let file =
+        open_regular_nofollow(path).with_context(|| format!("cannot open {}", path.display()))?;
+    let fmeta = file.metadata()?;
+    ensure!(
+        fmeta.is_file(),
+        "local file must be a regular non-symlink file: {}",
+        path.display()
+    );
+    if fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+        if allow_retry
+            && let Ok(fresh) = fs::symlink_metadata(path)
+            && !fresh.file_type().is_symlink()
+            && fresh.is_file()
+        {
+            return Ok(ReadAttempt::Retry);
+        }
+        bail!(
+            "local file changed concurrently or resolved through symlink: {}",
+            path.display()
+        );
+    }
     let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
-    File::open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?
-        .take(MAX_LOCAL_JSON_BYTES as u64 + 1)
+    file.take(MAX_LOCAL_JSON_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("cannot open {}", path.display()))?;
     ensure!(
@@ -45,13 +152,58 @@ pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
         "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
         path.display()
     );
-    serde_json::from_slice(&bytes).context("invalid local file")
+    Ok(ReadAttempt::Done(
+        serde_json::from_slice(&bytes).context("invalid local file")?,
+    ))
+}
+
+pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    #[cfg(unix)]
+    {
+        for attempt in 0..3u8 {
+            match read_once_unix(path, attempt < 2)? {
+                ReadAttempt::Done(value) => return Ok(value),
+                ReadAttempt::Retry => continue,
+            }
+        }
+        bail!(
+            "local file changed concurrently or resolved through symlink: {}",
+            path.display()
+        )
+    }
+    #[cfg(not(unix))]
+    {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "local file must be a regular non-symlink file: {}",
+            path.display()
+        );
+        ensure!(
+            meta.len() <= MAX_LOCAL_JSON_BYTES as u64,
+            "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+            path.display()
+        );
+        let file = open_regular_nofollow(path)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
+        file.take(MAX_LOCAL_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        ensure!(
+            bytes.len() <= MAX_LOCAL_JSON_BYTES,
+            "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+            path.display()
+        );
+        serde_json::from_slice(&bytes).context("invalid local file")
+    }
 }
 fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let meta =
         fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
     ensure!(
-        meta.is_file(),
+        !meta.file_type().is_symlink() && meta.is_file(),
         "secret file must be a regular file, not a symlink: {}",
         path.display()
     );
@@ -69,12 +221,27 @@ fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         "secret file exceeds {MAX_SECRET_BYTES} bytes: {}",
         path.display()
     );
+    let file =
+        open_regular_nofollow(path).with_context(|| format!("cannot open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fmeta = file.metadata()?;
+        ensure!(
+            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+            "secret file changed concurrently or resolved through symlink: {}",
+            path.display()
+        );
+        ensure!(
+            fmeta.permissions().mode() & 0o077 == 0,
+            "secret file must be private (chmod 600): {}",
+            path.display()
+        );
+    }
     let mut bytes = Zeroizing::new(Vec::with_capacity(
         (meta.len() as usize).min(MAX_SECRET_BYTES),
     ));
-    File::open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?
-        .take(MAX_SECRET_BYTES as u64 + 1)
+    file.take(MAX_SECRET_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("cannot open {}", path.display()))?;
     ensure!(
@@ -110,9 +277,28 @@ pub fn save(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
     f.write_all(bytes)?;
     f.as_file().sync_all()?;
     if replace {
-        f.persist(path)?;
+        let mut pending = f;
+        for attempt in 0..4u8 {
+            match pending.persist(path) {
+                Ok(_) => break,
+                Err(err)
+                    if attempt < 3 && err.error.kind() == std::io::ErrorKind::PermissionDenied =>
+                {
+                    pending = err.file;
+                    std::thread::sleep(Duration::from_millis(15));
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
     } else {
         f.persist_noclobber(path)?;
+    }
+    #[cfg(unix)]
+    if let Ok(parent_dir) = File::open(dir)
+        && let Err(err) = parent_dir.sync_all()
+        && err.kind() != std::io::ErrorKind::InvalidInput
+    {
+        return Err(err.into());
     }
     Ok(())
 }
@@ -195,12 +381,32 @@ impl Home {
     pub fn endpoint(&self) -> Result<Endpoint> {
         read(&self.path("endpoint.json")).context("run setup or connect first")
     }
-    pub fn client(&self, id: &str) -> Result<Client> {
+    pub fn resolved_endpoint(&self, url_override: Option<&str>) -> Result<Endpoint> {
         let mut ep = self.endpoint()?;
-        if let Ok(url) = std::env::var("HORON_NETWORK_URL") {
-            ep.url = url;
+        if let Some(url) = url_override.filter(|u| !u.trim().is_empty()) {
+            ep.url = validate_relay_endpoint_url(url)?;
+        } else if let Ok(url) = std::env::var("HORON_NETWORK_URL")
+            && !url.trim().is_empty()
+        {
+            ep.url = validate_relay_endpoint_url(&url)?;
+        } else {
+            ep.url = validate_relay_endpoint_url(&ep.url)?;
         }
+        Ok(ep)
+    }
+    pub fn client(&self, id: &str) -> Result<Client> {
+        let ep = self.resolved_endpoint(None)?;
         Client::new(ep, id.to_owned(), self.identity(id)?)
+    }
+    pub fn client_with_env(
+        &self,
+        id: &str,
+        ca_env: horon_network_sdk::net::CaEnv,
+        proxy_env: horon_network_sdk::net::ProxyEnv,
+        url_override: Option<&str>,
+    ) -> Result<Client> {
+        let ep = self.resolved_endpoint(url_override)?;
+        Client::new_with_env(ep, id.to_owned(), self.identity(id)?, ca_env, proxy_env)
     }
     pub fn local_client(&self, id: &str) -> Result<Client> {
         Client::new_direct(self.endpoint()?, id.to_owned(), self.identity(id)?)
@@ -216,32 +422,111 @@ impl Home {
             ep.relay.fingerprint() == fingerprint,
             "relay fingerprint mismatch"
         );
-        ep.url = url;
+        ep.url = validate_relay_endpoint_url(&url)?;
         Client::new(ep.clone(), "check".into(), Identity::generate())?;
         write(&self.path("endpoint.json"), &ep, true)?;
         Ok(json!({"pinned":fingerprint}))
     }
-    fn exclusive(&self, name: &str) -> Result<File> {
+    pub(crate) fn private_dir(path: &Path) -> Result<()> {
+        private(path)
+    }
+    pub(crate) fn lock_state(&self, name: &str) -> Result<bool> {
         let path = self.path(name);
-        match fs::symlink_metadata(&path) {
-            Ok(meta) => ensure!(
-                !meta.file_type().is_symlink() && meta.is_file(),
-                "lock file must be a regular non-symlink file: {}",
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "lock file must be a regular non-symlink file: {}",
+                    path.display()
+                );
+                meta
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot inspect {}", path.display()));
+            }
+        };
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+            options.custom_flags(flags);
+        }
+        let file = options
+            .open(&path)
+            .with_context(|| format!("cannot open lock file {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                "lock file changed concurrently or resolved through symlink: {}",
                 path.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            );
+        }
+        #[cfg(not(unix))]
+        let _ = meta;
+        match file.try_lock_shared() {
+            Ok(()) => Ok(false),
+            Err(fs::TryLockError::WouldBlock) => Ok(true),
+            Err(fs::TryLockError::Error(err)) => {
+                Err(err).with_context(|| format!("cannot probe lock {}", path.display()))
+            }
+        }
+    }
+    pub(crate) fn exclusive(&self, name: &str) -> Result<File> {
+        let path = self.path(name);
+        let prior_meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.is_file(),
+                    "lock file must be a regular non-symlink file: {}",
+                    path.display()
+                );
+                Some(meta)
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => {
                 return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
             }
-        }
+        };
         let mut options = OpenOptions::new();
         options.read(true).write(true).create(true).truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
+            let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+            options.mode(0o600).custom_flags(flags);
         }
         let file = options.open(&path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fmeta = file.metadata()?;
+            ensure!(fmeta.is_file(), "lock file must be a regular file");
+            if let Some(meta) = prior_meta {
+                ensure!(
+                    fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                    "lock file changed concurrently or resolved through symlink: {}",
+                    path.display()
+                );
+            } else {
+                let cur = fs::symlink_metadata(&path)?;
+                ensure!(
+                    !cur.file_type().is_symlink()
+                        && cur.is_file()
+                        && fmeta.ino() == cur.ino()
+                        && fmeta.dev() == cur.dev(),
+                    "lock file changed concurrently or resolved through symlink: {}",
+                    path.display()
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = prior_meta;
         file.try_lock()
             .context("another operation holds the lock, stop the daemon before restoring")?;
         Ok(file)
@@ -394,10 +679,20 @@ impl Home {
             meta.len() <= MAX_STATE_BYTES as u64,
             "daemon state exceeds {MAX_STATE_BYTES} bytes"
         );
+        let file = open_regular_nofollow(&path)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                "daemon state changed concurrently or resolved through symlink: {}",
+                path.display()
+            );
+        }
         let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_STATE_BYTES));
-        File::open(&path)
-            .with_context(|| format!("cannot read {}", path.display()))?
-            .take(MAX_STATE_BYTES as u64 + 1)
+        file.take(MAX_STATE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)
             .with_context(|| format!("cannot read {}", path.display()))?;
         ensure!(
@@ -414,9 +709,19 @@ impl Home {
         if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_STATE_BYTES as u64 {
             return;
         }
-        let Ok(file) = File::open(&path) else {
+        let Ok(file) = open_regular_nofollow(&path) else {
             return;
         };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let Ok(fmeta) = file.metadata() else {
+                return;
+            };
+            if !fmeta.is_file() || fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+                return;
+            }
+        }
         let mut bytes = Vec::new();
         if file
             .take(MAX_STATE_BYTES as u64 + 1)
@@ -437,6 +742,7 @@ impl Home {
         let mut options = ServeOptions::new(config.bind.unwrap_or(self.bind()?));
         options.socket = config.socket.map(Path::to_path_buf);
         options.handover = config.handover;
+        options.db_path = Some(self.path("network.db"));
         options.control_bind = Some(
             config
                 .control_bind
@@ -485,6 +791,8 @@ impl Home {
         options.ready_file = Some(probe_ready.clone());
 
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let (promoted_tx, promoted_rx) = tokio::sync::watch::channel(false);
+        options.handover_promoted = Some(promoted_rx);
         let promoted_lock: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
         let promoted_slot = promoted_lock.clone();
         let home_clone = self.clone();
@@ -500,6 +808,9 @@ impl Home {
                         *guard = Some(primary);
                     }
                     drop(held_handover.take());
+                    // Signal Relay to reload SQLite filters and resync pre-promotion /v1/events
+                    // sockets now that the old relay has exited and released daemon.lock.
+                    promoted_tx.send_replace(true);
                     // Wait briefly for ready metadata written by serve_with_options, then publish
                     // it as the canonical daemon-state.json now that we own daemon.lock.
                     for _ in 0..40 {
@@ -559,6 +870,7 @@ impl Home {
         )
     }
     pub async fn start(&self) -> Result<Value> {
+        self.prepare()?;
         let probe = self.local_client("admin")?;
         if self.endpoint_reachable().await
             && let Ok(v) = probe.call(Action::Status { room: None }).await
@@ -566,8 +878,12 @@ impl Home {
             return Ok(v);
         }
         let mut cmd = Command::new(std::env::current_exe()?);
-        cmd.arg("--home")
+        cmd.env_remove("HORON_NETWORK_ACTOR")
+            .env_remove("HORON_NETWORK_URL")
+            .arg("--home")
             .arg(&self.0)
+            .arg("--as")
+            .arg("admin")
             .arg("serve")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -581,21 +897,51 @@ impl Home {
         }
         #[cfg(unix)]
         let log_path = {
-            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
             let path = self.path("daemon-start.log");
-            if let Ok(meta) = fs::symlink_metadata(&path) {
-                ensure!(
-                    !meta.file_type().is_symlink() && meta.is_file(),
-                    "daemon log path must be a regular non-symlink file: {}",
-                    path.display()
-                );
-            }
+            let prior = match fs::symlink_metadata(&path) {
+                Ok(meta) => {
+                    ensure!(
+                        !meta.file_type().is_symlink() && meta.is_file(),
+                        "daemon log path must be a regular non-symlink file: {}",
+                        path.display()
+                    );
+                    Some(meta)
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+                Err(err) => return Err(err.into()),
+            };
+            let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
             let file = OpenOptions::new()
                 .create(true)
                 .write(true)
-                .truncate(true)
                 .mode(0o600)
+                .custom_flags(flags)
                 .open(&path)?;
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file() && fmeta.permissions().mode() & 0o077 == 0,
+                "daemon log must be a private regular file: {}",
+                path.display()
+            );
+            if let Some(ref meta) = prior {
+                ensure!(
+                    fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                    "daemon log changed concurrently: {}",
+                    path.display()
+                );
+            } else {
+                let cur = fs::symlink_metadata(&path)?;
+                ensure!(
+                    !cur.file_type().is_symlink()
+                        && cur.is_file()
+                        && fmeta.ino() == cur.ino()
+                        && fmeta.dev() == cur.dev(),
+                    "daemon log changed concurrently: {}",
+                    path.display()
+                );
+            }
+            file.set_len(0)?;
             cmd.stderr(Stdio::from(file));
             path
         };
@@ -606,7 +952,13 @@ impl Home {
                 let reason = fs::symlink_metadata(&log_path)
                     .ok()
                     .filter(|m| !m.file_type().is_symlink() && m.is_file())
-                    .and_then(|_| File::open(&log_path).ok())
+                    .and_then(|meta| {
+                        use std::os::unix::fs::MetadataExt;
+                        let file = open_regular_nofollow(&log_path).ok()?;
+                        let fm = file.metadata().ok()?;
+                        (fm.is_file() && fm.ino() == meta.ino() && fm.dev() == meta.dev())
+                            .then_some(file)
+                    })
                     .map(|file| {
                         let mut buf = Vec::new();
                         let _ = file.take(4096).read_to_end(&mut buf);
@@ -636,7 +988,8 @@ impl Home {
         bail!("daemon failed its signed readiness check")
     }
     pub fn is_daemon_stopped(&self) -> bool {
-        self.exclusive("daemon.lock").is_ok() && self.exclusive("daemon-handover.lock").is_ok()
+        matches!(self.lock_state("daemon.lock"), Ok(false))
+            && matches!(self.lock_state("daemon-handover.lock"), Ok(false))
     }
     pub async fn stop_if_running(&self) -> Result<()> {
         if self.is_daemon_stopped() {
@@ -740,7 +1093,7 @@ impl Home {
         let pending = path.with_extension("next.key");
         let next = secret(&pending)?;
         let fingerprint = next.public().fingerprint();
-        let replacement = Client::new(self.endpoint()?, id.into(), next)?;
+        let replacement = Client::new(self.resolved_endpoint(None)?, id.into(), next)?;
         if replacement
             .call(Action::Status { room: None })
             .await
@@ -901,5 +1254,23 @@ mod tests {
             .await
             .unwrap();
         releaser.await.unwrap();
+
+        // R10B-6: lock_state fails closed on symlinked lock files instead of returning Ok(false).
+        assert!(!home.lock_state("missing.lock").unwrap());
+        let held = home.exclusive("bot-daemon.lock").unwrap();
+        assert!(home.lock_state("bot-daemon.lock").unwrap());
+        drop(held);
+        assert!(!home.lock_state("bot-daemon.lock").unwrap());
+        #[cfg(unix)]
+        {
+            let target = dir.path().join("target.lock");
+            std::fs::write(&target, b"").unwrap();
+            let sym = home.path("sym.lock");
+            std::os::unix::fs::symlink(&target, &sym).unwrap();
+            assert!(
+                home.lock_state("sym.lock").is_err(),
+                "lock_state must fail closed on symlinked lock files"
+            );
+        }
     }
 }

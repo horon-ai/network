@@ -740,6 +740,7 @@ dependencies = [
  "horon-network-tools",
  "reqwest",
  "ring",
+ "rustix",
  "rustls",
  "rustls-pki-types",
  "serde",
@@ -758,12 +759,14 @@ version = "0.1.3"
 dependencies = [
  "anyhow",
  "hex",
+ "reqwest",
  "rustix",
  "serde",
  "serde_json",
  "sha2",
  "tempfile",
  "tokio",
+ "zeroize",
 ]
 
 [[package]]
@@ -811,6 +814,7 @@ dependencies = [
  "horon-network-crypto",
  "reqwest",
  "ring",
+ "rusqlite",
  "rustls",
  "rustls-native-certs",
  "rustls-pki-types",
@@ -831,6 +835,7 @@ version = "0.1.3"
 dependencies = [
  "anyhow",
  "horon-network-crypto",
+ "rustix",
  "semver",
  "serde",
  "serde_json",

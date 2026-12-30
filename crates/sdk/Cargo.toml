@@ -14,6 +14,7 @@ hex = "0.4"
 horon-network-core = { path = "../core", version = "0.1.3" }
 horon-network-crypto = { path = "../crypto", version = "0.1.3" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "gzip", "deflate"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 rustls-pki-types = { version = "1", features = ["std"] }

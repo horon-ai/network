@@ -28,6 +28,9 @@ tempfile = "3"
 shlex = "2"
 zeroize = "1.8"
 
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 flate2 = "1"
 ring = "0.17"

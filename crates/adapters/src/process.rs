@@ -54,13 +54,58 @@ pub(crate) async fn execute(mut command: Command, input: &[u8]) -> Result<Output
             _ => Ok(()),
         }
     };
-    let read = async {
+    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel::<()>();
+    let read = async move {
         let mut buffer = Vec::new();
-        stdout
-            .take(MAX_OUTPUT_BYTES as u64 + 1)
-            .read_to_end(&mut buffer)
-            .await
-            .context("cannot read agent output")?;
+        let mut reader = stdout.take(MAX_OUTPUT_BYTES as u64 + 1);
+        #[cfg(unix)]
+        {
+            drop(exit_rx);
+            reader
+                .read_to_end(&mut buffer)
+                .await
+                .context("cannot read agent output")?;
+        }
+        #[cfg(not(unix))]
+        {
+            // Without unsafe Win32 Job Objects, a stray grandchild on Windows may keep stdout open
+            // after the direct child exits. Drain briefly once the child exits instead of hanging
+            // until the outer adapter timeout.
+            let mut exit_rx = exit_rx;
+            let mut chunk = [0u8; 8192];
+            let mut child_exited = false;
+            let mut drain_deadline: Option<tokio::time::Instant> = None;
+            loop {
+                if buffer.len() > MAX_OUTPUT_BYTES {
+                    break;
+                }
+                if child_exited {
+                    let deadline = drain_deadline.get_or_insert_with(|| {
+                        tokio::time::Instant::now() + std::time::Duration::from_millis(500)
+                    });
+                    match tokio::time::timeout_at(*deadline, reader.read(&mut chunk)).await {
+                        Ok(Ok(0)) | Err(_) => break,
+                        Ok(Ok(n)) => buffer.extend_from_slice(&chunk[..n]),
+                        Ok(Err(err)) => {
+                            return Err(err).context("cannot read agent output");
+                        }
+                    }
+                } else {
+                    tokio::select! {
+                        res = reader.read(&mut chunk) => {
+                            match res {
+                                Ok(0) => break,
+                                Ok(n) => buffer.extend_from_slice(&chunk[..n]),
+                                Err(err) => return Err(err).context("cannot read agent output"),
+                            }
+                        }
+                        _ = &mut exit_rx => {
+                            child_exited = true;
+                        }
+                    }
+                }
+            }
+        }
         ensure!(
             buffer.len() <= MAX_OUTPUT_BYTES,
             "agent output exceeds {MAX_OUTPUT_BYTES} bytes"
@@ -71,6 +116,7 @@ pub(crate) async fn execute(mut command: Command, input: &[u8]) -> Result<Output
         let status = child.wait().await.context("cannot wait for agent")?;
         // Helpers left behind would otherwise keep stdout open.
         group.kill();
+        let _ = exit_tx.send(());
         Ok(status)
     };
 

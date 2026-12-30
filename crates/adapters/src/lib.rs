@@ -37,9 +37,11 @@
 //!
 //! * `command`: absolute path of the program. No shell or `PATH` lookup is used.
 //! * `args`: fixed arguments (optional).
-//! * `env`: names of environment variables to pass through (optional). Otherwise
-//!   the plugin sees only `PATH`, `HOME` and `SystemRoot`. The file holds names,
-//!   never secret values.
+//! * `env`: names of environment variables to pass through (optional; protected
+//!   `HORON_*` prefixes are blocked). Otherwise the plugin sees only a minimal
+//!   OS baseline (`PATH`, `HOME`, `TMPDIR` on Unix; `PATH`, `HOME`, `USERPROFILE`,
+//!   `TEMP`, `TMP`, `APPDATA`, `LOCALAPPDATA`, `SystemRoot`, `SystemDrive`,
+//!   `PATHEXT`, `WINDIR` on Windows). The file holds names, never secret values.
 //! * `timeout_secs`: 1 to 3600, default 300.
 //!
 //! The plugin receives one line on stdin, then end of file:
@@ -62,7 +64,10 @@
 //! A plugin runs with the full rights of the current user. Declaring one is a
 //! decision to trust that program.
 
+#![forbid(unsafe_code)]
+
 mod agents;
+pub mod bot;
 mod plugin;
 mod process;
 mod skill;

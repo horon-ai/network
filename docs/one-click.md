@@ -14,7 +14,7 @@ Every template follows the same six-step contract:
 1. **Deploy**: Provision one relay instance attached to a persistent `/data` volume (single writer for SQLite `WAL` + `synchronous=FULL`).
 2. **Health check**: Verify `GET /health` via the container's built-in `horon-network health` subcommand (no `curl` in the runtime image).
 3. **Safe one-time bootstrap**: On an empty `/data` volume, initialize `store.key`, `relay.key`, `actor-admin.key`, `endpoint.json`, and `network.db` once and log **only the 64-character public relay fingerprint**. Private keys stay strictly on `/data` (mode `0600`) and are never printed to logs or stored in Git.
-4. **HTTPS / WSS termination**: Terminate TLS at Caddy, Railway Edge, or Cloudflare Edge and forward `POST /v1/rpc` and WebSocket `GET /v1/ws` to the private relay port.
+4. **HTTPS / WSS termination**: Terminate TLS at Caddy, Railway Edge, or Cloudflare Edge and forward `POST /v1/rpc`, WebSocket `GET /v1/ws`, and real-time push WebSocket `GET /v1/events` to the private relay port.
 5. **Client enrollment**: Generate a key on each remote device (`horon-network keygen <id>`), verify the fingerprint out-of-band, register it on the relay (`register <id> <fingerprint> --human`), and connect with `horon-network connect ./endpoint.json <RELAY_FINGERPRINT> https://<domain>`.
 6. **Backup, upgrade, rollback**: Export encrypted `.hn` snapshots (`backup`), store `store.key` and `actor-admin.key` separately, and upgrade or roll back container tags/digests against the same persistent `/data` volume.
 

@@ -63,8 +63,11 @@ impl CaEnv {
     }
 }
 
+use horon_network_crypto::{Zeroize, Zeroizing};
+use std::fmt;
+
 /// HTTP, HTTPS, and WebSocket proxy settings captured from standard environment variables.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct ProxyEnv {
     /// Proxy URL from `HTTP_PROXY` / `http_proxy`.
     pub http_proxy: Option<String>,
@@ -76,6 +79,100 @@ pub struct ProxyEnv {
     pub no_proxy: Option<String>,
 }
 
+fn is_valid_rfc3986_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn parse_proxy_url_any_scheme(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control) && !trimmed.contains('\\'),
+        "proxy URL must not be empty or contain control characters or backslashes"
+    );
+    let (has_scheme, after_scheme) = if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        ensure!(is_valid_rfc3986_scheme(scheme_raw), "invalid proxy URL");
+        (true, rest)
+    } else {
+        ensure!(!trimmed.contains(":/"), "invalid proxy URL");
+        (false, trimmed)
+    };
+    ensure!(
+        !after_scheme.is_empty()
+            && !after_scheme.starts_with('/')
+            && !after_scheme.contains(['?', '#'])
+            && after_scheme
+                .find('/')
+                .is_none_or(|idx| idx + 1 == after_scheme.len()),
+        "proxy URL must not contain a path, query, or fragment"
+    );
+    let parsed = if has_scheme {
+        reqwest::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
+    } else {
+        let with_scheme = Zeroizing::new(format!("http://{trimmed}"));
+        reqwest::Url::parse(&with_scheme).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
+    };
+    ensure!(
+        !parsed.cannot_be_a_base() && parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "proxy URL must include a host"
+    );
+    ensure!(
+        matches!(parsed.path(), "" | "/")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "proxy URL must not contain a path, query, or fragment"
+    );
+    ensure!(parsed.port() != Some(0), "proxy URL must not use port 0");
+    Ok(parsed)
+}
+
+fn redact_proxy_url(raw: &str) -> String {
+    match parse_proxy_url_any_scheme(raw) {
+        Ok(parsed) => {
+            let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+                return "[invalid-proxy-url]".to_owned();
+            };
+            if parsed.scheme() == "file" {
+                return "[invalid-proxy-url]".to_owned();
+            }
+            let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+                "REDACTED@"
+            } else {
+                ""
+            };
+            match parsed.port() {
+                Some(port) => format!("{}://{auth}{host}:{port}", parsed.scheme()),
+                None => format!("{}://{auth}{host}", parsed.scheme()),
+            }
+        }
+        Err(_) => "[invalid-proxy-url]".to_owned(),
+    }
+}
+
+impl fmt::Debug for ProxyEnv {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ProxyEnv")
+            .field(
+                "http_proxy",
+                &self.http_proxy.as_deref().map(redact_proxy_url),
+            )
+            .field(
+                "https_proxy",
+                &self.https_proxy.as_deref().map(redact_proxy_url),
+            )
+            .field(
+                "all_proxy",
+                &self.all_proxy.as_deref().map(redact_proxy_url),
+            )
+            .field("no_proxy", &self.no_proxy)
+            .finish()
+    }
+}
+
 impl ProxyEnv {
     /// Captures standard proxy variables from the current process environment.
     pub fn from_process() -> Self {
@@ -85,6 +182,25 @@ impl ProxyEnv {
             all_proxy: first_non_empty_env(&["ALL_PROXY", "all_proxy"]),
             no_proxy: first_non_empty_env(&["NO_PROXY", "no_proxy"]),
         }
+    }
+
+    /// Scrubs any embedded proxy credentials from memory in place.
+    pub fn zeroize_secrets(&mut self) {
+        if let Some(ref mut v) = self.http_proxy {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.https_proxy {
+            v.zeroize();
+        }
+        if let Some(ref mut v) = self.all_proxy {
+            v.zeroize();
+        }
+    }
+}
+
+impl Drop for ProxyEnv {
+    fn drop(&mut self) {
+        self.zeroize_secrets();
     }
 }
 
@@ -202,8 +318,9 @@ fn read_bounded_ca_file(path: &Path, label: &str, max_bytes: usize) -> Result<Ve
 
 fn load_explicit_ca_file(roots: &mut RootCertStore, path: &Path, label: &str) -> Result<()> {
     let bytes = read_bounded_ca_file(path, label, MAX_CA_FILE_BYTES)?;
+    let pem = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
     let mut parsed = Vec::new();
-    for item in CertificateDer::pem_slice_iter(&bytes) {
+    for item in CertificateDer::pem_slice_iter(pem) {
         let cert = item
             .with_context(|| format!("invalid PEM certificate in {label} ({})", path.display()))?;
         parsed.push(cert);
@@ -280,8 +397,9 @@ fn load_explicit_ca_dirs(roots: &mut RootCertStore, raw_dirs: &OsStr) -> Result<
             files_read += 1;
             total_bytes += bytes.len();
 
+            let pem = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
             let mut parsed = Vec::new();
-            for item in CertificateDer::pem_slice_iter(&bytes) {
+            for item in CertificateDer::pem_slice_iter(pem) {
                 match item {
                     Ok(cert) => parsed.push(cert),
                     Err(_) => break,
@@ -477,26 +595,32 @@ fn matches_no_proxy_entry(target: &reqwest::Url, entry: &str) -> bool {
         return dst_ip == Some(entry_ip);
     }
 
-    // Domain suffix match (`example.com` and `.example.com` match both apex and subdomains).
+    // Domain suffix match (`example.com` and `.example.com` match apex + subdomains;
+    // `*.example.com` matches subdomains only, matching macOS/Windows/Kubernetes conventions).
     if dst_ip.is_some() {
         return false;
     }
     let Some(dst_host) = target.host_str() else {
         return false;
     };
-    let pat = host_part
-        .strip_prefix('.')
-        .unwrap_or(host_part)
-        .trim_end_matches('.')
-        .to_ascii_lowercase();
-    if pat.is_empty() || pat.starts_with('.') {
+    let (wildcard_sub, raw_pat) = if let Some(rest) = host_part.strip_prefix("*.") {
+        (true, rest)
+    } else {
+        (false, host_part.strip_prefix('.').unwrap_or(host_part))
+    };
+    let pat = raw_pat.trim_end_matches('.').to_ascii_lowercase();
+    if pat.is_empty() || pat.starts_with('.') || pat.contains('*') {
         return false;
     }
     let dom = dst_host.trim_end_matches('.').to_ascii_lowercase();
-    dom == pat
-        || (dom.len() > pat.len()
-            && dom.ends_with(&pat)
-            && dom.as_bytes()[dom.len() - pat.len() - 1] == b'.')
+    let is_subdomain = dom.len() > pat.len()
+        && dom.ends_with(&pat)
+        && dom.as_bytes()[dom.len() - pat.len() - 1] == b'.';
+    if wildcard_sub {
+        is_subdomain
+    } else {
+        dom == pat || is_subdomain
+    }
 }
 
 /// Returns `true` if `target` matches any curl-compatible rule in `no_proxy`.
@@ -507,25 +631,11 @@ pub fn matches_no_proxy(target: &reqwest::Url, no_proxy: &str) -> bool {
 }
 
 fn parse_proxy_url(raw: &str) -> Result<reqwest::Url> {
-    let trimmed = raw.trim();
-    ensure!(
-        !trimmed.chars().any(char::is_control),
-        "proxy URL must not contain control characters"
-    );
-    let parsed = if trimmed.contains("://") {
-        reqwest::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
-    } else {
-        reqwest::Url::parse(&format!("http://{trimmed}"))
-            .map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
-    };
+    let parsed = parse_proxy_url_any_scheme(raw)?;
     ensure!(
         matches!(parsed.scheme(), "http" | "https"),
         "unsupported proxy scheme `{}` (only http:// and https:// proxies are supported)",
         parsed.scheme()
-    );
-    ensure!(
-        parsed.host_str().is_some_and(|h| !h.is_empty()),
-        "proxy URL must include a host"
     );
     Ok(parsed)
 }
@@ -565,20 +675,53 @@ pub fn http_client_builder_with(
     ca_env: &CaEnv,
     proxy_env: &ProxyEnv,
 ) -> Result<reqwest::ClientBuilder> {
+    http_client_builder_internal(ca_env, proxy_env, false)
+}
+
+/// Builds a `reqwest::ClientBuilder` for external bot adapters that bypasses HTTP proxies for
+/// plaintext loopback (`http://127.0.0.1` / `http://[::1]` / `http://localhost`) endpoints so
+/// Bearer tokens and decrypted E2EE messages are never forwarded in plaintext to a remote proxy,
+/// while still honoring proxy rules for `https://` endpoints (including custom-CA TLS tests).
+pub fn http_client_builder_for_adapters(
+    ca_env: &CaEnv,
+    proxy_env: &ProxyEnv,
+) -> Result<reqwest::ClientBuilder> {
+    http_client_builder_internal(ca_env, proxy_env, true)
+}
+
+fn is_plaintext_loopback_http(url: &reqwest::Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn http_client_builder_internal(
+    ca_env: &CaEnv,
+    proxy_env: &ProxyEnv,
+    bypass_plaintext_loopback: bool,
+) -> Result<reqwest::ClientBuilder> {
     let tls = build_tls_config(ca_env)?;
     let wildcard_no_proxy = trim_non_empty(proxy_env.no_proxy.as_deref())
         .is_some_and(|list| list.split(',').any(|entry| entry.trim() == "*"));
 
     let mut has_any_proxy = false;
     if !wildcard_no_proxy {
-        for raw in [
-            trim_non_empty(proxy_env.http_proxy.as_deref()),
-            trim_non_empty(proxy_env.https_proxy.as_deref()),
-            trim_non_empty(proxy_env.all_proxy.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        // Validate only reachable effective proxies (matching `resolve_proxy` precedence) so a
+        // shadowed `ALL_PROXY=socks5://` does not break environments that set HTTP_PROXY+HTTPS_PROXY.
+        let http_eff = trim_non_empty(proxy_env.http_proxy.as_deref())
+            .or_else(|| trim_non_empty(proxy_env.all_proxy.as_deref()));
+        let https_eff = trim_non_empty(proxy_env.https_proxy.as_deref())
+            .or_else(|| trim_non_empty(proxy_env.all_proxy.as_deref()));
+        for raw in [http_eff, https_eff].into_iter().flatten() {
             let _ = parse_proxy_url(raw)?;
             has_any_proxy = true;
         }
@@ -590,6 +733,9 @@ pub fn http_client_builder_with(
     if has_any_proxy {
         let env = proxy_env.clone();
         builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            if bypass_plaintext_loopback && is_plaintext_loopback_http(url) {
+                return None;
+            }
             resolve_proxy(url, &env).ok().flatten()
         }));
     }
@@ -674,18 +820,21 @@ fn percent_decode(input: &str) -> Vec<u8> {
     out
 }
 
-fn proxy_basic_auth_header(proxy_url: &reqwest::Url) -> Option<String> {
+fn proxy_basic_auth_header(proxy_url: &reqwest::Url) -> Option<Zeroizing<String>> {
     if proxy_url.username().is_empty() && proxy_url.password().is_none() {
         return None;
     }
-    let mut creds = percent_decode(proxy_url.username());
+    let mut creds = Zeroizing::new(percent_decode(proxy_url.username()));
     creds.push(b':');
     if let Some(pwd) = proxy_url.password() {
-        creds.extend_from_slice(&percent_decode(pwd));
+        let decoded_pwd = Zeroizing::new(percent_decode(pwd));
+        creds.extend_from_slice(&decoded_pwd);
     }
-    let encoded = encode_base64(&creds);
-    creds.fill(0);
-    Some(format!("Basic {encoded}"))
+    let encoded = Zeroizing::new(encode_base64(&creds));
+    let mut header = Zeroizing::new(String::with_capacity(6 + encoded.len()));
+    header.push_str("Basic ");
+    header.push_str(&encoded);
+    Some(header)
 }
 
 fn validate_target_host(host: &str) -> Result<()> {
@@ -775,21 +924,29 @@ async fn establish_connect_tunnel(
         TunnelStream::Plain(tcp)
     };
 
-    let mut req = format!("CONNECT {target_authority} HTTP/1.1\r\nHost: {target_authority}\r\n");
-    if let Some(auth) = proxy_basic_auth_header(proxy_url) {
-        req.push_str("Proxy-Authorization: ");
-        req.push_str(&auth);
-        req.push_str("\r\n");
+    let auth = proxy_basic_auth_header(proxy_url);
+    let auth_extra = auth.as_ref().map_or(0, |a| 23 + a.len());
+    let mut req_bytes = Zeroizing::new(Vec::with_capacity(
+        32 + target_authority.len() * 2 + auth_extra,
+    ));
+    req_bytes.extend_from_slice(b"CONNECT ");
+    req_bytes.extend_from_slice(target_authority.as_bytes());
+    req_bytes.extend_from_slice(b" HTTP/1.1\r\nHost: ");
+    req_bytes.extend_from_slice(target_authority.as_bytes());
+    req_bytes.extend_from_slice(b"\r\n");
+    if let Some(ref auth) = auth {
+        req_bytes.extend_from_slice(b"Proxy-Authorization: ");
+        req_bytes.extend_from_slice(auth.as_bytes());
+        req_bytes.extend_from_slice(b"\r\n");
     }
-    req.push_str("\r\n");
-    let mut req_bytes = req.into_bytes();
+    req_bytes.extend_from_slice(b"\r\n");
     let write_res = async {
         stream.write_all(&req_bytes).await?;
         stream.flush().await?;
         Ok::<(), io::Error>(())
     }
     .await;
-    req_bytes.fill(0);
+    drop(req_bytes);
     write_res.context("failed to write proxy CONNECT request")?;
 
     let response = read_connect_response(&mut stream).await?;
@@ -877,7 +1034,7 @@ pub(crate) async fn connect_websocket_with_parts(
 
     let (ws, _) = timeout(
         connect_timeout,
-        client_async_tls_with_config(ws_url, stream, Some(config), Some(connector)),
+        client_async_tls_with_config(parsed.as_str(), stream, Some(config), Some(connector)),
     )
     .await
     .context("timed out completing WebSocket handshake")??;

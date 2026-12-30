@@ -12,7 +12,22 @@ use tokio::process::Command;
 
 const MAX_CONFIG_BYTES: u64 = 64 * 1024;
 const MAX_TIMEOUT_SECS: u64 = 3600;
-const BASE_ENV: [&str; 3] = ["PATH", "HOME", "SystemRoot"];
+#[cfg(windows)]
+const BASE_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "USERPROFILE",
+    "TEMP",
+    "TMP",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "SystemRoot",
+    "SystemDrive",
+    "PATHEXT",
+    "WINDIR",
+];
+#[cfg(not(windows))]
+const BASE_ENV: &[&str] = &["PATH", "HOME", "TMPDIR"];
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,11 +62,31 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
         !meta.file_type().is_symlink() && meta.is_file(),
         "plugin config must be a regular non-symlink file"
     );
-    let mut json = Vec::new();
-    tokio::fs::File::open(path)
+    let mut opts = tokio::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        opts.custom_flags(flags);
+    }
+    let file = opts
+        .open(path)
         .await
-        .context("cannot open the plugin config")?
-        .take(MAX_CONFIG_BYTES + 1)
+        .context("cannot open the plugin config")?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let fmeta = file
+            .metadata()
+            .await
+            .context("cannot inspect opened plugin config")?;
+        ensure!(
+            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+            "plugin config changed concurrently or resolved through symlink"
+        );
+    }
+    let mut json = Vec::new();
+    file.take(MAX_CONFIG_BYTES + 1)
         .read_to_end(&mut json)
         .await
         .context("cannot read the plugin config")?;
@@ -84,9 +119,7 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
     );
     // Windows runs batch files through `cmd.exe`, which is a shell.
     ensure!(
-        !plugin.command.extension().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
-        }),
+        !crate::bot::is_windows_batch_path(&plugin.command),
         "plugin command must not be a batch file"
     );
     ensure!(
@@ -95,6 +128,13 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
             .iter()
             .all(|name| !name.is_empty() && !name.contains(['=', '\0'])),
         "plugin env must list variable names"
+    );
+    ensure!(
+        plugin
+            .env
+            .iter()
+            .all(|name| !crate::bot::is_protected_horon_env(name)),
+        "plugin env cannot forward protected HORON_* environment variables"
     );
     ensure!(
         plugin
@@ -114,10 +154,13 @@ pub(crate) async fn run(config: &Path, kind: &str, workdir: &Path, prompt: &str)
     let mut command = Command::new(&plugin.command);
     command.args(&plugin.args).current_dir(workdir).env_clear();
     for name in BASE_ENV
-        .into_iter()
+        .iter()
+        .copied()
         .chain(plugin.env.iter().map(String::as_str))
     {
-        if let Some(value) = std::env::var_os(name) {
+        if !crate::bot::is_protected_horon_env(name)
+            && let Some(value) = std::env::var_os(name)
+        {
             command.env(name, value);
         }
     }

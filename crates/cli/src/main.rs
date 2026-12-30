@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 mod automation;
+mod bot_daemon;
 mod gui;
 mod home;
+mod service;
 mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
 use clap::{CommandFactory, Parser, Subcommand};
 use home::{Home, LocalServeConfig};
-use horon_network_sdk::{Action, Client, Rejected, random_id};
+use horon_network_sdk::{
+    Action, Client, EventStream, EventStreamError, Rejected, RelayPushEvent, random_id,
+};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -58,6 +62,18 @@ enum Cmd {
         bind: Option<SocketAddr>,
         #[arg(long)]
         no_start: bool,
+        /// Also initialize bots.json and install the background real-time bot daemon service.
+        #[arg(long)]
+        bot_daemon: bool,
+        /// Bot preset to initialize with --bot-daemon when bots.json does not exist yet.
+        #[arg(long, requires = "bot_daemon")]
+        bot_preset: Option<String>,
+        /// Override target OS service directory when using --bot-daemon (for isolated tests).
+        #[arg(long, hide = true, requires = "bot_daemon")]
+        bot_service_dir: Option<PathBuf>,
+        /// Write the OS service manifest without loading it into launchd/systemd (--bot-daemon).
+        #[arg(long, hide = true, requires = "bot_daemon")]
+        bot_no_load: bool,
     },
     /// Start an initialized relay in the foreground. Stop with Ctrl-C.
     #[command(visible_aliases=["relay","daemon","server"])]
@@ -199,7 +215,7 @@ enum Cmd {
         #[arg(long)]
         public_out: Option<PathBuf>,
     },
-    /// Remove managed launchers and executable. Keeps keys, data and user edits.
+    /// Stop the local relay and managed bot OS service, and remove managed launchers and executable. Keeps keys, data and user edits.
     Uninstall,
     /// Retry messages in the encrypted local outbox.
     Flush,
@@ -251,6 +267,12 @@ enum Cmd {
     },
     /// Synchronize and distribute post-quantum E2EE room keys for active members.
     SyncKeys { room: String },
+    /// Manage the always-on real-time bot daemon, templates, logs, and OS auto-start service.
+    #[command(visible_alias = "bridge")]
+    Bot {
+        #[command(subcommand)]
+        command: BotCommand,
+    },
     /// Create, inspect, share or run an immutable skill.
     Skill {
         #[command(subcommand)]
@@ -259,6 +281,161 @@ enum Cmd {
     #[command(flatten)]
     Network(Action),
 }
+#[derive(Subcommand)]
+enum BotCommand {
+    /// Initialize or update bots.json with a preset (pickle, grok-bot, muse, claude-duet, omp, ...).
+    Init {
+        /// Preset name (pickle, grok-bot, muse, claude-duet, omp, horon-agent, claude, codex, omo, openai, anthropic, webhook, ndjson, command, inbox).
+        preset: String,
+        /// Relay actor identity bound to this bot (defaults to preset's built-in agent or `horon`).
+        #[arg(long = "actor")]
+        bot_actor: Option<String>,
+        /// Room name to subscribe to (repeat for multiple rooms; omit for all joined rooms).
+        #[arg(long = "room")]
+        rooms: Vec<String>,
+        /// Optional custom path for bots.json.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Overwrite an existing bot entry with the same preset name.
+        #[arg(long)]
+        force: bool,
+    },
+    /// Print a preset bots.json snippet and required bot.env variables without writing files.
+    Template {
+        /// Preset name (pickle, grok-bot, muse, claude-duet, omp, horon-agent, claude, codex, omo, openai, anthropic, webhook, ndjson, command, inbox).
+        preset: String,
+        /// Relay actor identity bound to this bot (defaults to preset's built-in agent or `horon`).
+        #[arg(long = "actor")]
+        bot_actor: Option<String>,
+        /// Room name to subscribe to (repeat for multiple rooms; omit for all joined rooms).
+        #[arg(long = "room")]
+        rooms: Vec<String>,
+    },
+    /// Run the real-time bot supervisor in the foreground until Ctrl-C/SIGTERM (or one pass with --once).
+    Run {
+        /// Optional custom path for bots.json.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Perform one synchronization pass across enabled bots and exit.
+        #[arg(long)]
+        once: bool,
+    },
+    /// Install the per-home OS background auto-start service (macOS LaunchAgent, Linux systemd --user, or Windows helper).
+    Install {
+        /// Optional custom path for bots.json.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override destination directory for the generated service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Write the service manifest without invoking launchctl/systemctl.
+        #[arg(long)]
+        no_load: bool,
+        /// Override target platform format (macos, linux, windows) for manifest generation.
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Unload and remove the managed OS background service manifest (keeps keys, bots.json, and data).
+    Uninstall {
+        /// Override destination directory containing the service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Remove the service manifest without invoking launchctl/systemctl.
+        #[arg(long)]
+        no_load: bool,
+        /// Override target platform format (macos, linux, windows).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Start the installed OS background bot service.
+    Start {
+        /// Override destination directory containing the service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Validate configuration without invoking launchctl/systemctl.
+        #[arg(long)]
+        no_load: bool,
+        /// Override target platform format (macos, linux, windows).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Stop the installed OS background bot service.
+    Stop {
+        /// Override destination directory containing the service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Skip invoking launchctl/systemctl.
+        #[arg(long)]
+        no_load: bool,
+        /// Override target platform format (macos, linux, windows).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Restart the installed OS background bot service.
+    Restart {
+        /// Override destination directory containing the service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Skip invoking launchctl/systemctl.
+        #[arg(long)]
+        no_load: bool,
+        /// Override target platform format (macos, linux, windows).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Show live bot daemon status, cursors, failure counters, and OS service installation state.
+    Status {
+        /// Override destination directory containing the service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Override target platform format (macos, linux, windows).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+    /// Print recent metadata-only JSONL log entries from logs/bot-daemon.jsonl.
+    Logs {
+        /// Maximum number of recent JSONL log entries to print.
+        #[arg(long, default_value_t = 50)]
+        lines: usize,
+    },
+    /// Verify bots.json, bot.env permissions/secrets, agent keys, and relay /v1/events push support.
+    Doctor {
+        /// Optional custom path for bots.json.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override destination directory containing the service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Override target platform format (macos, linux, windows).
+        #[arg(long)]
+        platform: Option<String>,
+    },
+}
+
+fn parse_service_platform(raw: Option<&str>) -> Result<service::ServicePlatform> {
+    match raw.map(str::trim) {
+        None | Some("") | Some("auto") => Ok(service::ServicePlatform::current()),
+        Some(v) if v.eq_ignore_ascii_case("macos") || v.eq_ignore_ascii_case("launchd") => {
+            Ok(service::ServicePlatform::MacOsLaunchAgent)
+        }
+        Some(v) if v.eq_ignore_ascii_case("linux") || v.eq_ignore_ascii_case("systemd") => {
+            Ok(service::ServicePlatform::LinuxSystemdUser)
+        }
+        Some(v) if v.eq_ignore_ascii_case("windows") || v.eq_ignore_ascii_case("win") => {
+            Ok(service::ServicePlatform::WindowsTaskHelper)
+        }
+        Some(other) => bail!("unknown service platform `{other}` (use macos, linux, or windows)"),
+    }
+}
+
+fn default_preset_actor(preset: &str) -> &str {
+    match preset {
+        "horon-agent" => "horon",
+        "omp" | "claude" | "codex" | "omo" => preset,
+        _ => "horon",
+    }
+}
+
 #[derive(Subcommand)]
 enum SkillCommand {
     New {
@@ -280,11 +457,12 @@ enum SkillCommand {
         input: String,
     },
 }
-fn print_result(v: Value, compact: bool) {
+fn print_result(v: Value, compact: bool) -> io::Result<()> {
+    let mut out = io::stdout().lock();
     if compact {
-        println!("{v}")
+        writeln!(out, "{v}")
     } else {
-        println!("{v:#}")
+        writeln!(out, "{v:#}")
     }
 }
 fn home_path(cli: &Cli) -> Result<Home> {
@@ -294,7 +472,7 @@ fn home_path(cli: &Cli) -> Result<Home> {
             .context("pass --home with a private directory")?
             .join(".horon-network"),
     };
-    Ok(Home(std::path::absolute(dir)?))
+    Ok(Home(home::normalize_absolute_path(&dir)?))
 }
 fn available(program: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|path| {
@@ -307,17 +485,20 @@ fn available(program: &str) -> bool {
 async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value> {
     const MAX_HEALTH_BODY: usize = 16 * 1024;
     let raw = url_override
-        .or_else(|| std::env::var("HORON_NETWORK_URL").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HORON_NETWORK_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| home.endpoint().ok().map(|ep| ep.url))
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
-    let trimmed = raw.trim_end_matches('/');
-    let (builder, target_url) = if let Some(socket) = trimmed.strip_prefix("unix:") {
+    let validated = home::validate_relay_endpoint_url(&raw).context("invalid health URL")?;
+    let (builder, target_url) = if let Some(socket) = validated.strip_prefix("unix:") {
         #[cfg(unix)]
         {
-            ensure!(
-                socket.starts_with('/') && !socket.chars().any(char::is_control),
-                "use an absolute Unix socket path"
-            );
             (
                 horon_network_sdk::net::local_http_client_builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -333,30 +514,20 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
             bail!("Unix sockets are only supported on macOS and Linux");
         }
     } else {
-        let normalized = if let Some(rest) = trimmed.strip_prefix("ws://") {
+        let http_base = if let Some(rest) = validated.strip_prefix("ws://") {
             format!("http://{rest}")
-        } else if let Some(rest) = trimmed.strip_prefix("wss://") {
+        } else if let Some(rest) = validated.strip_prefix("wss://") {
             format!("https://{rest}")
         } else {
-            trimmed.to_owned()
+            validated
         };
-        let parsed = reqwest::Url::parse(&normalized).context("invalid health URL")?;
-        ensure!(
-            matches!(parsed.scheme(), "http" | "https")
-                && parsed.host_str().is_some_and(|h| !h.is_empty())
-                && !normalized.contains('\\')
-                && parsed.username().is_empty()
-                && parsed.password().is_none()
-                && parsed.query().is_none()
-                && parsed.fragment().is_none(),
-            "health URL must use http/https with a host and without credentials, backslashes, query, or fragment"
-        );
+        let parsed = reqwest::Url::parse(&http_base).context("invalid health URL")?;
         (
             horon_network_sdk::net::http_client_builder()?
                 .redirect(reqwest::redirect::Policy::none())
                 .connect_timeout(Duration::from_secs(2))
                 .timeout(Duration::from_secs(3)),
-            format!("{}/health", normalized.trim_end_matches('/')),
+            format!("{}/health", parsed.as_str().trim_end_matches('/')),
         )
     };
     let client = builder.build().context("cannot initialize HTTP client")?;
@@ -419,6 +590,7 @@ async fn execute(
             | Watch { .. }
             | SyncKeys { .. }
             | Adapter { .. }
+            | Bot { .. }
             | Mcp
             | Skill { .. }
             | Tool { .. }
@@ -426,6 +598,10 @@ async fn execute(
             | Health { .. }
             | Flush
             | Completions { .. }
+            | Keygen { .. }
+            | Connect { .. }
+            | Rotate { .. }
+            | Uninstall
     ) {
         ensure!(
             actor == "admin",
@@ -441,7 +617,81 @@ async fn execute(
     }
     match cmd {
         Gui { no_open } => gui::serve(home, no_open).await,
-        Setup { bind, no_start } => home.setup(bind, no_start).await,
+        Setup {
+            bind,
+            no_start,
+            bot_daemon,
+            bot_preset,
+            bot_service_dir,
+            bot_no_load,
+        } => {
+            // Validate bot preset, existing bots.json/bot.env, and OS service target paths BEFORE
+            // mutating the home or starting the local relay.
+            let preset_name = bot_preset.as_deref().unwrap_or("omp");
+            if bot_daemon {
+                let inbox_dir = home.path("inbox");
+                let _ = horon_network_adapters::bot::preset_bot_in_home(
+                    preset_name,
+                    default_preset_actor(preset_name),
+                    Vec::new(),
+                    Some(&inbox_dir),
+                )?;
+                let bots_path = home.path("bots.json");
+                match std::fs::symlink_metadata(&bots_path) {
+                    Ok(_) => {
+                        let _ = horon_network_adapters::bot::load_bots_config(&bots_path)?;
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+                let _ = horon_network_adapters::bot::SecretEnv::load_optional_file(
+                    &home.path("bot.env"),
+                )?;
+                let preflight_opts = service::ServiceOptions {
+                    platform: service::ServicePlatform::current(),
+                    service_dir: bot_service_dir.clone(),
+                    config_path: None,
+                    no_load: bot_no_load || no_start,
+                    executable: None,
+                };
+                service::validate_install_preflight(home, &preflight_opts)?;
+            }
+            let mut out = home.setup(bind, no_start).await?;
+            if bot_daemon {
+                let bots_exists = std::fs::symlink_metadata(home.path("bots.json")).is_ok();
+                let init_info = if !bots_exists {
+                    Some(bot_daemon::init_bot_config(
+                        home,
+                        preset_name,
+                        default_preset_actor(preset_name),
+                        Vec::new(),
+                        None,
+                        false,
+                    )?)
+                } else {
+                    None
+                };
+                let installed_exe = out["install"]["binary"].as_str().map(PathBuf::from);
+                let svc_opts = service::ServiceOptions {
+                    platform: service::ServicePlatform::current(),
+                    service_dir: bot_service_dir,
+                    config_path: None,
+                    no_load: bot_no_load || no_start,
+                    executable: installed_exe,
+                };
+                let installed_svc = service::install_service(home, &svc_opts)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert(
+                        "bot_daemon".to_owned(),
+                        json!({
+                            "initialized": init_info,
+                            "service": installed_svc,
+                        }),
+                    );
+                }
+            }
+            Ok(out)
+        }
         Serve {
             bind,
             socket,
@@ -480,6 +730,8 @@ async fn execute(
             .into_iter()
             .map(|p| (p.to_owned(), Value::Bool(available(p))))
             .collect::<serde_json::Map<_, _>>();
+            let bot_summary = bot_daemon::read_status(home, &service::ServiceOptions::default())
+                .unwrap_or_else(|e| json!({"error": format!("{e:#}")}));
             Ok(json!({
                 "ok": true,
                 "version": env!("CARGO_PKG_VERSION"),
@@ -488,6 +740,7 @@ async fn execute(
                 "outbox_pending": home.outbox_pending(actor),
                 "status": status,
                 "executables": programs,
+                "bot_daemon": bot_summary,
             }))
         }
         Keygen { id } => home.generate(&id),
@@ -496,7 +749,13 @@ async fn execute(
             fingerprint,
             url,
         } => home.connect(&file, &fingerprint, url),
-        Rotate { id } => home.rotate(&id).await,
+        Rotate { id } => {
+            ensure!(
+                actor == "admin" || id == actor,
+                "select the local administrator to rotate another actor's key"
+            );
+            home.rotate(&id).await
+        }
         Backup { file } => home.backup(&file),
         Restore { file } => home.restore(&file),
         Update {
@@ -566,8 +825,13 @@ async fn execute(
             public_out,
         } => upgrade::sign_manifest_file(&manifest, &key, &output, public_out.as_deref()),
         Uninstall => {
+            let bot_service = service::uninstall_managed_if_present(home)?;
             home.stop_if_running().await?;
-            horon_network_setup::uninstall(&home.0)
+            let mut out = horon_network_setup::uninstall(&home.0)?;
+            if let Some(obj) = out.as_object_mut() {
+                obj.insert("bot_service".to_owned(), bot_service);
+            }
+            Ok(out)
         }
         Flush => home.flush(actor).await,
         SyncKeys { room } => {
@@ -578,37 +842,352 @@ async fn execute(
         Watch { room, mut after } => {
             ensure!(after >= 0, "after cursor must be non-negative");
             let client = cached_client(home, actor, cache)?;
-            let mut delay = 1;
-            loop {
-                let response = tokio::select! {_=tokio::signal::ctrl_c()=>break, r=client.call(Action::History{room:room.clone(),after,thread:None})=>r};
-                let mut full_page = false;
-                match response {
-                    Ok(page) => {
-                        delay = 1;
-                        let rows = page.as_array().context("invalid history")?;
-                        full_page = rows.len() >= 32;
-                        for msg in rows {
-                            let seq = msg["seq"].as_i64().context("no cursor")?;
-                            ensure!(
-                                seq > after,
-                                "relay returned non-monotonic message cursor {seq} <= {after}"
-                            );
-                            after = seq;
-                            print_result(msg.clone(), compact);
+            let endpoint = home.resolved_endpoint(None)?;
+            let identity = home.identity(actor)?;
+            let mut polling_only = false;
+            let mut delay = 1u64;
+            let mut e2ee_warned = false;
+            let mut broken_pipe = false;
+
+            // Install ONE persistent shutdown listener across the entire `watch` lifetime so
+            // SIGINT/SIGTERM arriving between `select!` polls can never be dropped.
+            let (shutdown_tx, mut shutdown_rx) = tokio::sync::watch::channel(false);
+            let signal_task = tokio::spawn(async move {
+                bot_daemon::shutdown_signal().await;
+                let _ = shutdown_tx.send(true);
+            });
+            struct AbortOnDrop(tokio::task::JoinHandle<()>);
+            impl Drop for AbortOnDrop {
+                fn drop(&mut self) {
+                    self.0.abort();
+                }
+            }
+            let _signal_guard = AbortOnDrop(signal_task);
+
+            async fn wait_watch_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+                if *rx.borrow() {
+                    return;
+                }
+                while rx.changed().await.is_ok() {
+                    if *rx.borrow() {
+                        return;
+                    }
+                }
+            }
+
+            enum WatchDrainError {
+                Fatal(anyhow::Error),
+                Transient,
+                BrokenPipe,
+            }
+
+            async fn drain_watch_room(
+                client: &Client,
+                room: &str,
+                after: &mut i64,
+                compact: bool,
+                e2ee_warned: &mut bool,
+            ) -> std::result::Result<(), WatchDrainError> {
+                loop {
+                    let page = match client
+                        .call(Action::History {
+                            room: room.to_owned(),
+                            after: *after,
+                            thread: None,
+                        })
+                        .await
+                    {
+                        Ok(p) => p,
+                        Err(e) if e.is::<Rejected>() => return Err(WatchDrainError::Fatal(e)),
+                        Err(_) => return Err(WatchDrainError::Transient),
+                    };
+                    let rows = page
+                        .as_array()
+                        .context("invalid history")
+                        .map_err(WatchDrainError::Fatal)?;
+                    let full_page = rows.len() >= 32;
+                    for msg in rows {
+                        let seq = msg["seq"]
+                            .as_i64()
+                            .context("no cursor")
+                            .map_err(WatchDrainError::Fatal)?;
+                        if seq <= *after {
+                            return Err(WatchDrainError::Fatal(anyhow::anyhow!(
+                                "relay returned non-monotonic message cursor {seq} <= {}",
+                                *after
+                            )));
+                        }
+                        if msg["e2ee"] == true && msg["decrypted"] != true {
+                            let reason = msg["decrypt_error"].as_str();
+                            if !matches!(
+                                reason,
+                                Some("unavailable_past_epoch" | "malformed_ciphertext")
+                            ) {
+                                // Hold cursor before an undecryptable current-epoch E2EE message
+                                // until the room owner runs `sync-keys` and `RoomsChanged` arrives.
+                                if !*e2ee_warned {
+                                    eprintln!("waiting for E2EE room key on `{room}` at seq {seq}");
+                                    *e2ee_warned = true;
+                                }
+                                return Ok(());
+                            }
+                        }
+                        *e2ee_warned = false;
+                        *after = seq;
+                        if let Err(err) = print_result(msg.clone(), compact) {
+                            if err.kind() == io::ErrorKind::BrokenPipe {
+                                return Err(WatchDrainError::BrokenPipe);
+                            }
+                            return Err(WatchDrainError::Fatal(err.into()));
                         }
                     }
-                    Err(e) if e.is::<Rejected>() => return Err(e),
+                    if !full_page {
+                        return Ok(());
+                    }
+                }
+            }
+
+            'outer: loop {
+                if *shutdown_rx.borrow() {
+                    break 'outer;
+                }
+                if polling_only {
+                    let response = tokio::select! {
+                        _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                        r = drain_watch_room(&client, &room, &mut after, compact, &mut e2ee_warned) => r,
+                    };
+                    match response {
+                        Ok(()) => delay = 1,
+                        Err(WatchDrainError::BrokenPipe) => {
+                            broken_pipe = true;
+                            break 'outer;
+                        }
+                        Err(WatchDrainError::Fatal(e)) => return Err(e),
+                        Err(WatchDrainError::Transient) => {
+                            delay = (delay * 2).min(30);
+                            eprintln!("relay unavailable, retrying in {delay}s from {after}");
+                        }
+                    }
+                    tokio::select! {
+                        _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                        _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    }
+                    continue;
+                }
+
+                let connect = tokio::select! {
+                    _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                    res = EventStream::connect(&endpoint, actor, &identity) => res,
+                };
+                match connect {
+                    Ok((_, mut stream)) => {
+                        let connected_at = Instant::now();
+                        let catchup = tokio::select! {
+                            _ = wait_watch_shutdown(&mut shutdown_rx) => {
+                                stream.close().await;
+                                break 'outer;
+                            }
+                            r = drain_watch_room(&client, &room, &mut after, compact, &mut e2ee_warned) => r,
+                        };
+                        match catchup {
+                            Ok(()) => {}
+                            Err(WatchDrainError::BrokenPipe) => {
+                                stream.close().await;
+                                broken_pipe = true;
+                                break 'outer;
+                            }
+                            Err(WatchDrainError::Fatal(e)) => {
+                                stream.close().await;
+                                return Err(e);
+                            }
+                            Err(WatchDrainError::Transient) => {
+                                stream.close().await;
+                                delay = (delay * 2).min(30);
+                                eprintln!("relay unavailable, retrying in {delay}s from {after}");
+                                tokio::select! {
+                                    _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                                }
+                                continue;
+                            }
+                        }
+
+                        let mut need_backoff = false;
+                        loop {
+                            if *shutdown_rx.borrow() {
+                                stream.close().await;
+                                break 'outer;
+                            }
+                            if connected_at.elapsed() >= Duration::from_secs(10) {
+                                delay = 1;
+                            }
+                            let ev = tokio::select! {
+                                _ = wait_watch_shutdown(&mut shutdown_rx) => {
+                                    stream.close().await;
+                                    break 'outer;
+                                }
+                                r = stream.next_event(Duration::from_secs(25)) => r,
+                            };
+                            match ev {
+                                Ok(RelayPushEvent::Message { room: r, seq, .. })
+                                    if r == room && seq > after =>
+                                {
+                                    let res = tokio::select! {
+                                        _ = wait_watch_shutdown(&mut shutdown_rx) => {
+                                            stream.close().await;
+                                            break 'outer;
+                                        }
+                                        r = drain_watch_room(&client, &room, &mut after, compact, &mut e2ee_warned) => r,
+                                    };
+                                    match res {
+                                        Ok(()) => {}
+                                        Err(WatchDrainError::BrokenPipe) => {
+                                            stream.close().await;
+                                            broken_pipe = true;
+                                            break 'outer;
+                                        }
+                                        Err(WatchDrainError::Fatal(e)) => {
+                                            stream.close().await;
+                                            return Err(e);
+                                        }
+                                        Err(WatchDrainError::Transient) => {
+                                            stream.close().await;
+                                            need_backoff = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(RelayPushEvent::RoomsChanged { room: changed })
+                                    if changed.as_deref().is_none_or(|r| r == room) =>
+                                {
+                                    client.clear_unavailable_past_epochs(&room).await;
+                                    let res = tokio::select! {
+                                        _ = wait_watch_shutdown(&mut shutdown_rx) => {
+                                            stream.close().await;
+                                            break 'outer;
+                                        }
+                                        r = drain_watch_room(&client, &room, &mut after, compact, &mut e2ee_warned) => r,
+                                    };
+                                    match res {
+                                        Ok(()) => {}
+                                        Err(WatchDrainError::BrokenPipe) => {
+                                            stream.close().await;
+                                            broken_pipe = true;
+                                            break 'outer;
+                                        }
+                                        Err(WatchDrainError::Fatal(e)) => {
+                                            stream.close().await;
+                                            return Err(e);
+                                        }
+                                        Err(WatchDrainError::Transient) => {
+                                            stream.close().await;
+                                            need_backoff = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(RelayPushEvent::Resync) => {
+                                    client.clear_unavailable_past_epochs(&room).await;
+                                    let res = tokio::select! {
+                                        _ = wait_watch_shutdown(&mut shutdown_rx) => {
+                                            stream.close().await;
+                                            break 'outer;
+                                        }
+                                        r = drain_watch_room(&client, &room, &mut after, compact, &mut e2ee_warned) => r,
+                                    };
+                                    match res {
+                                        Ok(()) => {}
+                                        Err(WatchDrainError::BrokenPipe) => {
+                                            stream.close().await;
+                                            broken_pipe = true;
+                                            break 'outer;
+                                        }
+                                        Err(WatchDrainError::Fatal(e)) => {
+                                            stream.close().await;
+                                            return Err(e);
+                                        }
+                                        Err(WatchDrainError::Transient) => {
+                                            stream.close().await;
+                                            need_backoff = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Ok(RelayPushEvent::Message { .. })
+                                | Ok(RelayPushEvent::RoomsChanged { .. }) => {}
+                                Err(EventStreamError::Unsupported(_)) => {
+                                    polling_only = true;
+                                    break;
+                                }
+                                Err(EventStreamError::Unauthorized(reason)) => {
+                                    // Verify actual revocation via a signed RPC before exiting
+                                    // permanently so an unauthenticated MITM Close(4003) on ws://
+                                    // cannot kill `watch`.
+                                    match client.call(Action::Status { room: None }).await {
+                                        Err(err) if err.is::<Rejected>() => {
+                                            return Err(Rejected(reason).into());
+                                        }
+                                        _ => {
+                                            need_backoff = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    need_backoff = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if need_backoff {
+                            if connected_at.elapsed() >= Duration::from_secs(10) {
+                                delay = 1;
+                            }
+                            delay = (delay * 2).min(30);
+                            eprintln!(
+                                "relay stream interrupted, retrying in {delay}s from {after}"
+                            );
+                            tokio::select! {
+                                _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                            }
+                        }
+                    }
+                    Err(EventStreamError::Unsupported(_)) => {
+                        polling_only = true;
+                    }
+                    Err(EventStreamError::Unauthorized(reason)) => {
+                        match client.call(Action::Status { room: None }).await {
+                            Err(err) if err.is::<Rejected>() => {
+                                return Err(Rejected(reason).into());
+                            }
+                            _ => {
+                                delay = (delay * 2).min(30);
+                                eprintln!(
+                                    "relay stream rejected, retrying in {delay}s from {after}"
+                                );
+                                tokio::select! {
+                                    _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                                }
+                            }
+                        }
+                    }
                     Err(_) => {
                         delay = (delay * 2).min(30);
                         eprintln!("relay unavailable, retrying in {delay}s from {after}");
+                        tokio::select! {
+                            _ = wait_watch_shutdown(&mut shutdown_rx) => break 'outer,
+                            _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                        }
                     }
                 }
-                if full_page {
-                    continue;
-                }
-                tokio::select! {_=tokio::signal::ctrl_c()=>break,_=tokio::time::sleep(Duration::from_secs(delay))=>{}}
             }
-            Ok(json!({"after":after}))
+            if broken_pipe {
+                Ok(Value::Null)
+            } else {
+                Ok(json!({"after":after}))
+            }
         }
         Completions { shell } => {
             clap_complete::generate(
@@ -654,6 +1233,152 @@ async fn execute(
                 serde_json::from_str(&arguments)?,
             )
             .await
+        }
+        Bot { command } => {
+            use BotCommand::*;
+            match command {
+                Init {
+                    preset,
+                    bot_actor,
+                    rooms,
+                    config,
+                    force,
+                } => {
+                    let resolved_actor = bot_actor
+                        .as_deref()
+                        .unwrap_or_else(|| default_preset_actor(&preset));
+                    bot_daemon::init_bot_config(
+                        home,
+                        &preset,
+                        resolved_actor,
+                        rooms,
+                        config.as_deref(),
+                        force,
+                    )
+                }
+                Template {
+                    preset,
+                    bot_actor,
+                    rooms,
+                } => {
+                    let resolved_actor = bot_actor
+                        .as_deref()
+                        .unwrap_or_else(|| default_preset_actor(&preset));
+                    bot_daemon::render_template(home, &preset, resolved_actor, rooms)
+                }
+                Run { config, once } => {
+                    bot_daemon::run_daemon(
+                        home,
+                        bot_daemon::RunOptions {
+                            config_path: config,
+                            once,
+                        },
+                    )
+                    .await
+                }
+                Install {
+                    config,
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: config,
+                        no_load,
+                        executable: None,
+                    };
+                    service::install_service(home, &opts)
+                }
+                Uninstall {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::uninstall_service(home, &opts)
+                }
+                Start {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::control_service(home, &opts, "start")
+                }
+                Stop {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::control_service(home, &opts, "stop")
+                }
+                Restart {
+                    service_dir,
+                    no_load,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load,
+                        executable: None,
+                    };
+                    service::control_service(home, &opts, "restart")
+                }
+                Status {
+                    service_dir,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: None,
+                        no_load: true,
+                        executable: None,
+                    };
+                    bot_daemon::read_status(home, &opts)
+                }
+                Logs { lines } => {
+                    let entries = bot_daemon::read_logs(home, lines)?;
+                    Ok(json!({"lines": entries.len(), "entries": entries}))
+                }
+                Doctor {
+                    config,
+                    service_dir,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: config.clone(),
+                        no_load: true,
+                        executable: None,
+                    };
+                    bot_daemon::doctor_bots(home, config.as_deref(), &opts).await
+                }
+            }
         }
         Skill { command } => {
             use SkillCommand::*;
@@ -713,25 +1438,43 @@ async fn execute(
 async fn run(cli: Cli) -> Result<()> {
     let home = home_path(&cli)?;
     if matches!(cli.cmd, Cmd::Shell) {
-        use std::io::{BufRead, Read};
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt};
         const MAX_SHELL_LINE: usize = 64 * 1024;
         let mut cache = Some(HashMap::new());
-        let mut stdin = io::BufReader::new(io::stdin());
+        let mut stdin = tokio::io::BufReader::new(tokio::io::stdin());
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         loop {
             eprint!("{}> ", cli.actor);
-            io::stderr().flush()?;
+            let _ = io::stderr().flush();
             let mut line = String::new();
-            let read = stdin
-                .by_ref()
-                .take((MAX_SHELL_LINE + 1) as u64)
-                .read_line(&mut line)?;
+            let read_res = {
+                let mut reader = (&mut stdin).take((MAX_SHELL_LINE + 1) as u64);
+                #[cfg(unix)]
+                {
+                    if let Some(ref mut term) = sigterm {
+                        tokio::select! {
+                            _ = term.recv() => break,
+                            res = reader.read_line(&mut line) => res,
+                        }
+                    } else {
+                        reader.read_line(&mut line).await
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    reader.read_line(&mut line).await
+                }
+            };
+            let read = read_res?;
             if read == 0 {
                 break;
             }
             if line.len() > MAX_SHELL_LINE {
                 if !line.ends_with('\n') {
                     loop {
-                        let buf = stdin.fill_buf()?;
+                        let buf = stdin.fill_buf().await?;
                         if buf.is_empty() {
                             break;
                         }
@@ -769,14 +1512,31 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let parsed = Cli::try_parse_from(args.into_iter().chain(parts));
             match parsed {
-                Ok(sub) if matches!(sub.cmd, Cmd::Mcp) => {
-                    eprintln!("exit the shell to run mcp");
+                Ok(sub)
+                    if matches!(
+                        sub.cmd,
+                        Cmd::Mcp
+                            | Cmd::Serve { .. }
+                            | Cmd::Gui { .. }
+                            | Cmd::Bot {
+                                command: BotCommand::Run { .. }
+                            }
+                    ) =>
+                {
+                    eprintln!("exit the shell to run long-lived serve, gui, mcp, or bot daemon");
                 }
                 Ok(sub) => {
                     match execute(&home, &sub.actor, sub.cmd, cli.json || sub.json, &mut cache)
                         .await
                     {
-                        Ok(v) if !v.is_null() => print_result(v, cli.json || sub.json),
+                        Ok(v) if !v.is_null() => {
+                            if let Err(err) = print_result(v, cli.json || sub.json) {
+                                if err.kind() == io::ErrorKind::BrokenPipe {
+                                    break;
+                                }
+                                return Err(err.into());
+                            }
+                        }
                         Err(e) => eprintln!("{e:#}"),
                         _ => {}
                     }
@@ -787,12 +1547,31 @@ async fn run(cli: Cli) -> Result<()> {
     } else {
         let mut cache = None;
         let value = execute(&home, &cli.actor, cli.cmd, cli.json, &mut cache).await?;
-        if !value.is_null() {
-            print_result(value, cli.json)
+        if !value.is_null()
+            && let Err(err) = print_result(value, cli.json)
+            && err.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(err.into());
         }
     }
     Ok(())
 }
+fn sanitize_terminal_error(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        let is_bidi = matches!(
+            ch,
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}' | '\u{061C}'
+        );
+        if (ch.is_control() && ch != '\n' && ch != '\t') || is_bidi {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
 #[tokio::main]
 async fn main() {
     // Opening a downloaded executable from a terminal should lead to the
@@ -808,10 +1587,11 @@ async fn main() {
     };
     let compact = cli.json;
     if let Err(e) = run(cli).await {
+        let clean = sanitize_terminal_error(&format!("{e:#}"));
         if compact {
-            eprintln!("{}", json!({"error":format!("{e:#}")}))
+            eprintln!("{}", json!({"error": clean}))
         } else {
-            eprintln!("horon-network: {e:#}")
+            eprintln!("horon-network: {clean}")
         }
         std::process::exit(1)
     }

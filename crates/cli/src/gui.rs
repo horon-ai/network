@@ -245,7 +245,9 @@ async fn shutdown_signal() {
 
 pub async fn serve(home: &Home, no_open: bool) -> Result<Value> {
     ensure!(
-        std::env::var_os("HORON_NETWORK_URL").is_none(),
+        std::env::var("HORON_NETWORK_URL")
+            .ok()
+            .is_none_or(|v| v.trim().is_empty()),
         "gui only uses this computer. Unset HORON_NETWORK_URL to continue."
     );
     home.prepare()?;

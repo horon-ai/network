@@ -27,15 +27,52 @@ impl Agent {
         }
     }
 
+    pub fn passes_prompt_as_argv(self) -> bool {
+        matches!(self, Self::Horon | Self::Omo)
+    }
+
+    pub fn prompt_fits_argv(prompt: &str) -> bool {
+        let message = format!(
+            "Reply to the message below.\n\n{}",
+            neutralize_mentions(prompt)
+        );
+        #[cfg(windows)]
+        {
+            // Stay safely below Windows CreateProcessW's 32,767 UTF-16 character limit after
+            // Win32 CommandLineToArgvW quoting and backslash/quote escaping expansion.
+            win32_quoted_arg_utf16_len(&message) <= 28_000
+        }
+        #[cfg(not(windows))]
+        {
+            // Stay safely below Linux MAX_ARG_STRLEN (128 KiB) even after UTF-8 mention neutralization.
+            message.len() <= 100_000
+        }
+    }
+
     pub async fn run(self, workdir: &Path, prompt: &str) -> Result<String> {
+        self.run_with_env(workdir, prompt, &[]).await
+    }
+
+    pub async fn run_with_env(
+        self,
+        workdir: &Path,
+        prompt: &str,
+        extra_env: &[(String, zeroize::Zeroizing<String>)],
+    ) -> Result<String> {
         // The fixed first line keeps a message from being read as a command.
         let message = format!(
             "Reply to the message below.\n\n{}",
             neutralize_mentions(prompt)
         );
+        if self.passes_prompt_as_argv() {
+            ensure!(
+                Self::prompt_fits_argv(prompt),
+                "prompt exceeds OS command-line argument length limit"
+            );
+        }
         match self {
             Self::Horon => {
-                let mut command = command("horon-agent", workdir);
+                let mut command = command_with_env("horon-agent", workdir, extra_env);
                 command
                     .env("HORON_AGENT_MEMORY_BACKEND", "off")
                     .env("HORON_AGENT_DISABLE_CLAUDE_MCP", "1")
@@ -47,7 +84,7 @@ impl Agent {
                 parse_horon(&execute(command, b"").await?.text()?)
             }
             Self::Omp => {
-                let mut command = command("omp", workdir);
+                let mut command = command_with_env("omp", workdir, extra_env);
                 command
                     .args(["--print", "--mode", "text", "--no-session", "--no-title"])
                     .args(["--no-tools", "--no-lsp", "--no-extensions"])
@@ -55,7 +92,7 @@ impl Agent {
                 execute(command, message.as_bytes()).await?.text()
             }
             Self::Claude => {
-                let mut command = command("claude", workdir);
+                let mut command = command_with_env("claude", workdir, extra_env);
                 command
                     .args(["--print", "--output-format", "text", "--safe-mode"])
                     // The Read rule also covers `@file` attachments.
@@ -66,7 +103,7 @@ impl Agent {
                 execute(command, message.as_bytes()).await?.text()
             }
             Self::Codex => {
-                let mut command = command("codex", workdir);
+                let mut command = command_with_env("codex", workdir, extra_env);
                 command
                     .args(["exec", "--ephemeral", "--skip-git-repo-check"])
                     .args(["--ignore-user-config", "--ignore-rules", "--color", "never"])
@@ -90,10 +127,50 @@ impl Agent {
                 command.arg("-");
                 execute(command, message.as_bytes()).await?.text()
             }
-            Self::Omo => run_omo(workdir, &message).await,
+            Self::Omo => run_omo(workdir, &message, extra_env).await,
         }
     }
 }
+
+/// Computes the exact UTF-16 code unit length of `arg` after Win32 `CommandLineToArgvW`
+/// quoting and `\"` / trailing-backslash escaping (matching Rust `std::process::Command`).
+#[cfg(any(windows, test))]
+#[must_use]
+fn win32_quoted_arg_utf16_len(arg: &str) -> usize {
+    let needs_quotes = arg.is_empty() || arg.bytes().any(|b| matches!(b, b' ' | b'\t' | b'"'));
+    let mut len = if needs_quotes { 2 } else { 0 };
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+                len += 1;
+            }
+            '"' => {
+                // Every immediately preceding backslash is doubled, plus one backslash before `"`.
+                len += backslashes + 2;
+                backslashes = 0;
+            }
+            _ => {
+                backslashes = 0;
+                len += ch.len_utf16();
+            }
+        }
+    }
+    if needs_quotes {
+        // Trailing backslashes immediately before the closing `"` are doubled.
+        len += backslashes;
+    }
+    len
+}
+
+#[cfg(unix)]
+const PROXY_CASE_PAIRS: &[(&str, &str)] = &[
+    ("HTTP_PROXY", "http_proxy"),
+    ("HTTPS_PROXY", "https_proxy"),
+    ("ALL_PROXY", "all_proxy"),
+    ("NO_PROXY", "no_proxy"),
+];
 
 fn is_blocked_env(name: &str) -> bool {
     [
@@ -111,7 +188,41 @@ fn is_blocked_env(name: &str) -> bool {
     })
 }
 
-fn command(program: &str, workdir: &Path) -> Command {
+#[cfg(unix)]
+fn empty_proxy_counterparts_to_remove<'a>(
+    extra_env: &[(String, zeroize::Zeroizing<String>)],
+    parent_var: impl Fn(&str) -> Option<String>,
+) -> Vec<&'a str> {
+    let mut to_remove = Vec::new();
+    for (name, value) in extra_env {
+        if is_blocked_env(name) || value.trim().is_empty() {
+            continue;
+        }
+        for &(upper, lower) in PROXY_CASE_PAIRS {
+            let counterpart = if name == upper {
+                Some(lower)
+            } else if name == lower {
+                Some(upper)
+            } else {
+                None
+            };
+            if let Some(other) = counterpart
+                && !extra_env.iter().any(|(k, _)| k == other)
+                && parent_var(other).is_some_and(|v| v.trim().is_empty())
+                && !to_remove.contains(&other)
+            {
+                to_remove.push(other);
+            }
+        }
+    }
+    to_remove
+}
+
+fn command_with_env(
+    program: &str,
+    workdir: &Path,
+    extra_env: &[(String, zeroize::Zeroizing<String>)],
+) -> Command {
     let mut command = Command::new(program);
     command.current_dir(workdir);
     for (name, _) in std::env::vars_os() {
@@ -119,14 +230,27 @@ fn command(program: &str, workdir: &Path) -> Command {
             command.env_remove(name);
         }
     }
+    #[cfg(unix)]
+    for other in empty_proxy_counterparts_to_remove(extra_env, |k| std::env::var(k).ok()) {
+        command.env_remove(other);
+    }
+    for (name, value) in extra_env {
+        if !is_blocked_env(name) {
+            command.env(name, value.as_str());
+        }
+    }
     command
 }
 
 /// `omo run --json` reports only a 200 character summary, so the reply is read
 /// from the stored session.
-async fn run_omo(workdir: &Path, message: &str) -> Result<String> {
+async fn run_omo(
+    workdir: &Path,
+    message: &str,
+    extra_env: &[(String, zeroize::Zeroizing<String>)],
+) -> Result<String> {
     let opencode_command = |program| {
-        let mut command = command(program, workdir);
+        let mut command = command_with_env(program, workdir, extra_env);
         command
             .env("OPENCODE_PERMISSION", r#"{"*":"deny"}"#)
             .env("OPENCODE_DISABLE_PROJECT_CONFIG", "1")
@@ -156,8 +280,8 @@ async fn run_omo(workdir: &Path, message: &str) -> Result<String> {
 
     let mut delete = opencode_command("opencode");
     delete.args(["session", "delete", &session]);
-    // Cleanup failure must not discard a reply that was already paid for.
-    let _ = execute(delete, b"").await;
+    // Cleanup failure or hang must not discard a reply that was already paid for.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(5), execute(delete, b"")).await;
     reply
 }
 
@@ -310,5 +434,51 @@ mod tests {
         for allowed in ["PATH", "HOME", "HORON_HOME", "HORON_AGENT_MEMORY_BACKEND"] {
             assert!(!is_blocked_env(allowed), "should keep {allowed}");
         }
+    }
+
+    #[test]
+    fn win32_quoted_arg_utf16_len_accounts_for_quote_and_backslash_expansion() {
+        assert_eq!(win32_quoted_arg_utf16_len(""), 2);
+        assert_eq!(win32_quoted_arg_utf16_len("hello"), 5);
+        // `a\"b\` -> `"a\\\"b\\"` = 10 UTF-16 code units.
+        assert_eq!(win32_quoted_arg_utf16_len(r#"a\"b\"#), 10);
+        let heavy_quotes = "\"".repeat(18_000);
+        assert_eq!(win32_quoted_arg_utf16_len(&heavy_quotes), 36_002);
+        assert!(win32_quoted_arg_utf16_len(&heavy_quotes) > 28_000);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn empty_proxy_counterparts_to_remove_never_deletes_explicit_extra_env_entries() {
+        // Case 1: parent has empty `https_proxy=""` while `extra_env` injects non-empty `HTTPS_PROXY`
+        // -> remove empty `https_proxy` so libcurl/CLI does not ignore `HTTPS_PROXY`.
+        let only_upper = vec![(
+            "HTTPS_PROXY".to_owned(),
+            zeroize::Zeroizing::new("http://proxy.corp:8080".to_owned()),
+        )];
+        let removed = empty_proxy_counterparts_to_remove(&only_upper, |k| {
+            (k == "https_proxy").then(String::new)
+        });
+        assert_eq!(removed, vec!["https_proxy"]);
+
+        // Case 2: `extra_env` contains both `HTTP_PROXY` (non-empty) and `http_proxy` (empty),
+        // while parent has `HTTP_PROXY=""` -> must NOT mark `HTTP_PROXY` for removal!
+        let both_cases = vec![
+            (
+                "HTTP_PROXY".to_owned(),
+                zeroize::Zeroizing::new("http://proxy.corp:8080".to_owned()),
+            ),
+            (
+                "http_proxy".to_owned(),
+                zeroize::Zeroizing::new(String::new()),
+            ),
+        ];
+        let removed_both = empty_proxy_counterparts_to_remove(&both_cases, |k| {
+            matches!(k, "HTTP_PROXY" | "http_proxy").then(String::new)
+        });
+        assert!(
+            removed_both.is_empty(),
+            "must never remove a counterpart already present in extra_env: {removed_both:?}"
+        );
     }
 }

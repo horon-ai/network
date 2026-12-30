@@ -672,8 +672,10 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
 
     let proxy_url = format!("http://proxyuser:s%3Aecret@{}", proxy.addr);
     let proxied_env = ProxyEnv {
+        http_proxy: None,
         https_proxy: Some(proxy_url.clone()),
-        ..ProxyEnv::default()
+        all_proxy: None,
+        no_proxy: None,
     };
 
     // 1. HTTPS RPC routes through proxy and increments proxy hit counter.
@@ -750,7 +752,9 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
 
     let ws_http_proxy_env = ProxyEnv {
         http_proxy: Some(proxy_url.clone()),
-        ..ProxyEnv::default()
+        https_proxy: None,
+        all_proxy: None,
+        no_proxy: None,
     };
     let ws_client = Client::new_with_env(
         Endpoint {
@@ -782,9 +786,10 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
         format!("127.0.0.1:{}", tls.addr.port()),
     ] {
         let bypass_env = ProxyEnv {
+            http_proxy: None,
             https_proxy: Some(proxy_url.clone()),
+            all_proxy: None,
             no_proxy: Some(no_proxy_rule.clone()),
-            ..ProxyEnv::default()
         };
         let before = proxy.hits();
         for scheme in ["https", "wss"] {
@@ -835,8 +840,10 @@ async fn http_connect_proxy_routes_https_and_wss_and_no_proxy_bypasses() {
     )
     .await;
     let tls_proxy_env = ProxyEnv {
+        http_proxy: None,
+        https_proxy: None,
         all_proxy: Some(format!("https://127.0.0.1:{}", tls_proxy.addr.port())),
-        ..ProxyEnv::default()
+        no_proxy: None,
     };
     let wss_via_tls_proxy = Client::new_with_env(
         Endpoint {
@@ -1201,7 +1208,8 @@ async fn security_unsupported_proxy_scheme_fails_closed_without_direct_fallback(
     let proxy_env = ProxyEnv {
         http_proxy: Some(socks_url.clone()),
         https_proxy: Some(socks_url),
-        ..ProxyEnv::default()
+        all_proxy: None,
+        no_proxy: None,
     };
 
     let builder_err = net::http_client_builder_with(&CaEnv::default(), &proxy_env).unwrap_err();
@@ -1273,8 +1281,10 @@ async fn security_proxy_connect_407_and_502_fail_closed_without_leaking_secrets(
         let proxy =
             LocalProxy::start(ProxyBehavior::RejectRawResponse(raw_resp.into()), None).await;
         let proxy_env = ProxyEnv {
+            http_proxy: None,
             https_proxy: Some(format!("http://alice:{secret_pwd}@{}", proxy.addr)),
-            ..ProxyEnv::default()
+            all_proxy: None,
+            no_proxy: None,
         };
 
         // Check WSS CONNECT path.
@@ -1356,7 +1366,9 @@ async fn security_websocket_connect_rejects_crlf_host() {
         &CaEnv::default(),
         &ProxyEnv {
             http_proxy: Some("http://127.0.0.1:1".into()),
-            ..ProxyEnv::default()
+            https_proxy: None,
+            all_proxy: None,
+            no_proxy: None,
         },
         Duration::from_secs(2),
     )
@@ -1364,4 +1376,49 @@ async fn security_websocket_connect_rejects_crlf_host() {
     .err()
     .expect("CRLF in WebSocket URL must be rejected");
     assert!(format!("{err:#}").contains("control characters"));
+}
+
+#[test]
+fn round9_ca_pem_utf8_bom_and_no_proxy_wildcard_subdomains() {
+    let pki = EphemeralPki::generate();
+    let dir = tempfile::tempdir().unwrap();
+
+    // R9B-4: Windows PowerShell/Notepad PEM files often start with a UTF-8 BOM (`\xEF\xBB\xBF`).
+    // Both SSL_CERT_FILE and SSL_CERT_DIR must strip the BOM and load the first certificate.
+    let mut bom_pem = b"\xEF\xBB\xBF".to_vec();
+    bom_pem.extend_from_slice(pki.ca_pem.as_bytes());
+    let bom_file = dir.path().join("bom-ca.pem");
+    std::fs::write(&bom_file, &bom_pem).unwrap();
+    let _ = net::http_client_builder_with(
+        &CaEnv {
+            ssl_cert_file: Some(bom_file),
+            ..CaEnv::default()
+        },
+        &ProxyEnv::default(),
+    )
+    .expect("SSL_CERT_FILE with leading UTF-8 BOM must parse the first PEM certificate");
+
+    let bom_dir = dir.path().join("ca-dir");
+    std::fs::create_dir(&bom_dir).unwrap();
+    std::fs::write(bom_dir.join("01-bom.pem"), &bom_pem).unwrap();
+    let tls_cfg = net::build_tls_config(&CaEnv {
+        ssl_cert_dir: Some(bom_dir.into_os_string()),
+        ..CaEnv::default()
+    })
+    .expect("SSL_CERT_DIR with UTF-8 BOM PEM file must succeed");
+    let _ = tls_cfg;
+
+    // R9B-6: NO_PROXY `*.example.com` matches subdomains (and respects optional port) without
+    // matching apex or unrelated suffix-colliding domains.
+    let sub = reqwest::Url::parse("https://relay.corp.local/v1/rpc").unwrap();
+    let deep = reqwest::Url::parse("wss://a.b.corp.local:8443/v1/events").unwrap();
+    let apex = reqwest::Url::parse("https://corp.local/v1/rpc").unwrap();
+    let spoof = reqwest::Url::parse("https://evilcorp.local/v1/rpc").unwrap();
+
+    assert!(net::matches_no_proxy(&sub, "*.corp.local"));
+    assert!(net::matches_no_proxy(&deep, "*.corp.local"));
+    assert!(!net::matches_no_proxy(&apex, "*.corp.local"));
+    assert!(!net::matches_no_proxy(&spoof, "*.corp.local"));
+    assert!(net::matches_no_proxy(&deep, "*.corp.local:8443"));
+    assert!(!net::matches_no_proxy(&sub, "*.corp.local:8443"));
 }
