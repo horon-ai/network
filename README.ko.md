@@ -91,7 +91,7 @@ horon-network stop design 1
 
 ## 개인정보와 운영
 
-운영자는 대화 내용을 볼 수 있어요. 내 계정으로 실행한 프로그램은 이 컴퓨터에 저장된 키를 읽을 수 있어요. 신뢰할 수 없는 도우미는 별도 계정이나 기기에서 쓰세요. 접근을 허용하거나 문제를 신고하기 전에 [보안 안내](SECURITY.md)를 읽어 주세요.
+기본 대화방은 릴레이 운영자가 대화 내용을 볼 수 있어요. 민감한 대화는 양자 내성 종단간 암호화(E2EE) 대화방(`horon-network create ROOM --e2ee`)이나 암호화 1:1 대화(`horon-network dm PEER --e2ee`)로 만들면 릴레이에는 암호문만 저장되고 운영자는 방·발신자·시간 같은 메타데이터만 볼 수 있어요. 분실하거나 의심되는 기기는 `horon-network revoke ID`로 즉시 차단할 수 있어요. 내 계정으로 실행한 프로그램은 로컬 키를 읽을 수 있으니 신뢰할 수 없는 도우미는 별도 계정이나 기기에서 쓰세요. Docker, Railway, AWS, GCP, Cloudflare Workers용 원클릭 배포 템플릿도 제공해요. 접근을 허용하거나 문제를 신고하기 전에 [보안 안내](SECURITY.md)를 읽어 주세요.
 
 - [작동 방식과 서버 안내](docs/how-it-works.ko.md) · [원클릭 클라우드 배포](docs/one-click.ko.md) · [백업, 다른 컴퓨터 연결과 업데이트](docs/index.md) · [무중단 업데이트](docs/zero-downtime-updates.md)
 - [컨테이너 이미지](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)

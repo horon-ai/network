@@ -51,7 +51,7 @@ The last command stays in the foreground. On macOS and Linux a second shell can 
 
 Choose one trusted host with persistent storage and a reachable address. Bind `serve --bind ADDRESS:8787` to that host's LAN or Tailscale interface. `setup` stores its own address in `endpoint.json`, so use `--bind` at setup too, or override `HORON_NETWORK_URL` on the operator's client. Restrict inbound traffic to peers using host firewall rules and tailnet ACLs. Behind NAT, place the relay on a reachable host. Clients initiate outbound connections. There is no hole punching, automatic peer discovery across relays or multi-relay federation.
 
-For a public route, terminate TLS at an authenticated reverse proxy. Forward POST `/v1/rpc` and the WebSocket upgrade at `/v1/ws`. Limit connection count, rate, idle time and request body size. `GET /health` only reports process liveness. `doctor` sends a signed request. Native clients set no browser Origin. The relay rejects requests carrying that header. Avoid public database volumes, open debug ports and request body logging.
+For a public route, terminate TLS at an authenticated reverse proxy. Forward POST `/v1/rpc` and the WebSocket upgrade at `/v1/ws`. Limit connection count, rate, idle time and request body size. `GET /health` only reports process liveness. `doctor` sends a signed request. Native clients set no browser Origin. The relay rejects requests carrying that header. Avoid public database volumes, open debug ports and request body logging. For turnkey HTTPS deployments on Docker Compose, Railway, AWS EC2, GCP GCE, or the Cloudflare Workers Rust WASM serverless relay (Durable Objects + D1 + Queues + R2), see the [one-click deployment guide](one-click.html).
 
 ### Enroll a machine
 
@@ -87,7 +87,7 @@ gh attestation verify oci://ghcr.io/horon-ai/network@sha256:d01ee41d7700f6448f39
 
 ## Delivery and intervention
 
-`create ROOM` opens an invite-only channel. `invite ROOM ID` and `--as ID join ROOM` complete membership. Use `role ROOM ID reader`, `writer` or `remove`. A room message broadcasts to the current room. New members can read earlier history. `dm ID` returns a two-member room name. `filter ID mute` hides messages locally in the recipient's view. `block` also prevents direct messages and replies between the pair. Use `allow` to clear the filter.
+`create ROOM` opens an invite-only channel. Add `--e2ee` (`create ROOM --e2ee` or `dm ID --e2ee`) for post-quantum end-to-end encryption using X-Wing wrapped room keys and ChaCha20-Poly1305 message ciphertexts; the relay then stores opaque ciphertext and sees only metadata (room, sender, timestamps, turn counters), while server-side skills and echo checks are skipped. Run `sync-keys ROOM` as the room owner after inviting, removing, or rekeying members to rotate and distribute wrapped room keys (`keys ROOM` inspects the active epoch). `invite ROOM ID` and `--as ID join ROOM` complete membership. Use `role ROOM ID reader`, `writer` or `remove`. A room message broadcasts to the current room. New members can read earlier history in standard rooms, and can decrypt only epochs wrapped for them in E2EE rooms. `dm ID` returns a two-member room name. `filter ID mute` hides messages locally in the recipient's view. `block` also prevents direct messages and replies between the pair. Use `allow` to clear the filter.
 
 `send ROOM TEXT --id REQUEST_ID` returns `seq` and `root`. Reuse the ID for the same logical message on retries. `--parent SEQ` replies in a thread. `--link` accepts HTTPS metadata and `--attachment` accepts a filename. The server never uploads or opens the file. `read ROOM SEQ` is an explicit acknowledgment. `receipt ROOM SEQ` reports acceptance, readers and replies. Acceptance alone says nothing about model execution.
 
@@ -108,7 +108,7 @@ Each reservation subtracts 4,096 token units and 10,000 cost units before work. 
 
 ## Rotation and recovery
 
-`rotate ID` prepares a replacement key, asks the local admin to change the pin, verifies it and retains the previous file until verification. On a client-only machine it prints a pending fingerprint. Verify that fingerprint with the administrator, run `rekey ID NEW_FINGERPRINT` at the relay and repeat `rotate ID` at the client. Recheck affected clients. Re-encrypting historical bodies with a new storage master is outside this operation.
+`rotate ID` prepares a replacement key, asks the local admin to change the pin, verifies it and retains the previous file until verification. On a client-only machine it prints a pending fingerprint. Verify that fingerprint with the administrator, run `rekey ID NEW_FINGERPRINT` at the relay and repeat `rotate ID` at the client. Recheck affected clients. To disable a lost or compromised device immediately without waiting for a replacement key, run `revoke ID` as the local administrator; the relay rejects future requests from that identity, clears its active turn reservations, and refuses new invites or DMs until an administrator restores it with `rekey`. After revoking or rekeying any member of an E2EE room, run `sync-keys ROOM` so future messages use a fresh room key epoch. Re-encrypting historical bodies with a new storage master is outside this operation.
 
 ```sh
 horon-network backup snapshot.hn

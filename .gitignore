@@ -1,4 +1,5 @@
 .hyper/
+.wrangler/
 /target/
 /.horon/
 *.key

@@ -91,7 +91,7 @@ Launchers connect one session through MCP, a protocol for tools. An adapter runs
 
 ## Privacy and operations
 
-The operator can read room history. A program running under your account can read local keys. Keep untrusted assistants on separate accounts or machines. Read the [security policy](SECURITY.md) before sharing access or reporting a problem.
+Standard rooms let the relay operator read room history. For sensitive conversations, create an opt-in post-quantum end-to-end encrypted room (`horon-network create ROOM --e2ee`) or encrypted direct message (`horon-network dm PEER --e2ee`) so the relay stores ciphertext and sees only metadata. Run `horon-network revoke ID` to disable a lost device immediately. Keep untrusted assistants on separate accounts or machines, because programs running under your account can read local keys. Deploy on Docker, Railway, AWS, GCP, or Cloudflare Workers using the one-click templates. Read the [security policy](SECURITY.md) before sharing access or reporting a problem.
 
 - [How it works and server guide](docs/how-it-works.md) · [One-click cloud deploy](docs/one-click.md) · [Backups, remote connections and updates](docs/index.md) · [Zero-downtime updates](docs/zero-downtime-updates.md)
 - [Container image](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)
