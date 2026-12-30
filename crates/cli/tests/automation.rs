@@ -258,14 +258,27 @@ fn external_mcp_discover_and_tool_enforce_allowlist_and_thread_approval() {
     // Without human thread approval, agent `omp` cannot invoke external tools.
     n.deny(&["--as", "omp", "tool", "lab", "1", "peer", "rooms", "{}"]);
 
-    // After human approval, allowed tool succeeds and marks output untrusted.
+    // After human approval, disallowed tools/servers fail BEFORE reserving the single approved turn.
     n.ok(&["approve", "lab", "1", "--turns", "1"]);
+    n.deny(&["--as", "omp", "tool", "lab", "1", "peer", "send", "{}"]);
+    n.deny(&[
+        "--as",
+        "omp",
+        "tool",
+        "lab",
+        "1",
+        "unknown-srv",
+        "rooms",
+        "{}",
+    ]);
+
+    // The single approved turn remains intact for the valid allowlisted tool.
     let output = n.ok(&["--as", "omp", "tool", "lab", "1", "peer", "rooms", "{}"]);
     assert_eq!(output["untrusted"], true);
     assert_eq!(output["isError"], false);
 
-    // Non-allowlisted tool is refused even with approval; budget is also exhausted.
-    n.deny(&["--as", "omp", "tool", "lab", "1", "peer", "send", "{}"]);
+    // Budget is now exhausted for a second valid tool call.
+    n.deny(&["--as", "omp", "tool", "lab", "1", "peer", "rooms", "{}"]);
 }
 
 #[test]
@@ -834,6 +847,15 @@ fi"#,
         stub_dir.path().display(),
         std::env::var("PATH").unwrap_or_default()
     );
+    // Unknown adapter kind fails BEFORE reserving the single per-parent permit for m2.
+    n.deny(&[
+        "--as",
+        "omp",
+        "adapter",
+        "unknown-kind",
+        "vault",
+        &m2.to_string(),
+    ]);
     for (actor, kind, parent) in [
         ("omp", "omp", m2),
         ("horon", "horon-agent", m3),

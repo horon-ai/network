@@ -9,7 +9,7 @@ use std::{
 };
 
 use anyhow::{Context, Result, anyhow, ensure};
-use horon_network_tools::{configured, discover, invoke, serve};
+use horon_network_tools::{check_allowed, configured, discover, invoke, serve};
 use serde_json::{Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncWriteExt, BufReader, Lines},
@@ -208,15 +208,36 @@ async fn allow_list() -> Result<()> {
                 "env": {"SECRET": "s3cret"},
             },
             "relative": {"command": "sh", "tools": ["read"]},
+            "bad-env-key": {
+                "command": std::env::current_exe()?,
+                "args": ["@marker", &marker],
+                "tools": ["read"],
+                "env": {"BAD=KEY": "1"},
+            },
+            "bad-env-val": {
+                "command": std::env::current_exe()?,
+                "args": ["@marker", &marker],
+                "tools": ["read"],
+                "env": {"GOOD_KEY": "bad\0val"},
+            },
         }),
     )?;
 
+    assert!(check_allowed(&config, "guarded", "read").await.is_ok());
     for (server, tool, arguments) in [
         ("guarded", "write", json!({})),
         ("other", "read", json!({})),
         ("guarded", "read", json!("--flag")),
         ("relative", "read", json!({})),
+        ("bad-env-key", "read", json!({})),
+        ("bad-env-val", "read", json!({})),
     ] {
+        if arguments.is_object() {
+            assert!(
+                check_allowed(&config, server, tool).await.is_err(),
+                "check_allowed unexpectedly accepted {server}/{tool}"
+            );
+        }
         let refused = invoke(&config, server, tool, arguments).await;
         assert!(refused.is_err(), "{server}/{tool} was not refused");
     }
@@ -225,6 +246,8 @@ async fn allow_list() -> Result<()> {
     assert_eq!(
         configured(&config).await?,
         json!({"servers": [
+            {"name": "bad-env-key", "tools": ["read"]},
+            {"name": "bad-env-val", "tools": ["read"]},
             {"name": "guarded", "tools": ["read"]},
             {"name": "relative", "tools": ["read"]},
         ]})

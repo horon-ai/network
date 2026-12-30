@@ -75,7 +75,7 @@ mod client;
 mod frame;
 mod server;
 
-pub use client::{configured, discover, invoke};
+pub use client::{check_allowed, configured, discover, invoke};
 pub use server::serve;
 
 const MODERN_VERSION: &str = "2026-07-28";

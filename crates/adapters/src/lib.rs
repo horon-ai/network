@@ -80,6 +80,26 @@ pub const MAX_RESPONSE_BYTES: usize = 256 * 1024;
 /// Time limit for built-in agents, and the default for plugins.
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Validates prompt bounds and verifies that `kind` is a built-in agent or a valid
+/// configured plugin in `config`, without spawning any subprocess.
+///
+/// # Errors
+///
+/// Fails when the prompt is empty, contains NUL, or exceeds [`MAX_PROMPT_BYTES`], or
+/// when `kind` is neither a built-in agent nor a valid plugin declaration in `config`.
+pub async fn validate_target(config: &Path, kind: &str, prompt: &str) -> Result<()> {
+    ensure!(!prompt.trim().is_empty(), "prompt is empty");
+    ensure!(!prompt.contains('\0'), "prompt contains a NUL byte");
+    ensure!(
+        prompt.len() <= MAX_PROMPT_BYTES,
+        "prompt exceeds {MAX_PROMPT_BYTES} bytes"
+    );
+    if agents::Agent::from_kind(kind).is_none() {
+        plugin::validate(config, kind).await?;
+    }
+    Ok(())
+}
+
 /// Sends `prompt` to the agent named `kind` and returns its trimmed reply.
 ///
 /// `config` is the plugin declaration file; built-in kinds never read it.

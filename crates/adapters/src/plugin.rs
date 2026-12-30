@@ -105,6 +105,10 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
     Ok(plugin)
 }
 
+pub(crate) async fn validate(config: &Path, kind: &str) -> Result<()> {
+    load(config, kind).await.map(|_| ())
+}
+
 pub(crate) async fn run(config: &Path, kind: &str, workdir: &Path, prompt: &str) -> Result<String> {
     let plugin = load(config, kind).await?;
     let mut command = Command::new(&plugin.command);

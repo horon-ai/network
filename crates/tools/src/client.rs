@@ -98,6 +98,12 @@ impl Config {
             (1..=MAX_TIMEOUT).contains(&server.timeout_secs),
             "MCP server `{name}`: timeout_secs must be between 1 and {MAX_TIMEOUT}"
         );
+        ensure!(
+            server.env.iter().all(|(key, value)| {
+                !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0')
+            }),
+            "MCP server `{name}`: env keys and values must be valid environment entries"
+        );
         Ok(server)
     }
 }
@@ -152,6 +158,23 @@ pub async fn discover(config: &Path, server: &str) -> Result<Value> {
     })
     .await?;
     Ok(json!({"untrusted": true, "server": server, "tools": tools}))
+}
+
+/// Validates that `server` and `tool` are configured and allow-listed in `config`
+/// without starting any subprocess.
+///
+/// # Errors
+///
+/// Fails when `config` cannot be read or validated, when `server` is not configured,
+/// or when `tool` is not in `server`'s allow list.
+pub async fn check_allowed(config: &Path, server: &str, tool: &str) -> Result<()> {
+    let settings = load(config).await?.server(server)?;
+    ensure!(
+        settings.tools.iter().any(|allowed| allowed == tool),
+        "tool `{}` is not allowed on MCP server `{server}`",
+        clean(tool)
+    );
+    Ok(())
 }
 
 /// Calls an allowed tool on a configured MCP server.
@@ -407,7 +430,10 @@ impl Session {
                     "MCP server sent too many unsolicited messages"
                 );
                 // Legacy servers may send requests; only `ping` is supported.
-                if let Some(id) = message.get("id") {
+                if let Some(id) = message
+                    .get("id")
+                    .filter(|id| id.is_string() || id.is_i64() || id.is_u64())
+                {
                     let reply = if theirs == "ping" {
                         json!({"jsonrpc": "2.0", "id": id, "result": {}})
                     } else {

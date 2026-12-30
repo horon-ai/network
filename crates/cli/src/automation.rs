@@ -53,14 +53,15 @@ pub async fn adapter(
         "parent message is end-to-end encrypted and cannot be decrypted; ask the room owner to run sync-keys"
     );
     let prompt = msg["untrusted"]["text"].as_str().context("missing text")?;
-    let permit = reserve(&client, room, parent, "reply").await?;
     let config = home.path("plugins.json");
+    horon_network_adapters::validate_target(&config, kind, prompt).await?;
+    let permit = reserve(&client, room, parent, "reply").await?;
     let answer = tokio::select! {
         _=tokio::signal::ctrl_c()=>Err(anyhow::anyhow!("cancelled")),
         r=tokio::time::timeout(Duration::from_secs(90),horon_network_adapters::run(&config,kind,prompt))=>r.context("agent timeout").and_then(|v|v),
     };
     let result = match answer {
-        Ok(text) if text.len() <= 8192 && !text.contains('\0') => {
+        Ok(text) if !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0') => {
             client
                 .call(response(room.into(), parent, text, permit.clone()))
                 .await
@@ -89,10 +90,12 @@ pub async fn tool(
 ) -> Result<Value> {
     ensure!(parent > 0, "use a positive message sequence");
     ensure!(args.is_object(), "tool arguments must be a JSON object");
+    let config = home.path("tools.json");
+    horon_network_tools::check_allowed(&config, server, tool).await?;
     let permit = reserve(c, room, parent, "tool").await?;
     let result = tokio::time::timeout(
         Duration::from_secs(90),
-        horon_network_tools::invoke(&home.path("tools.json"), server, tool, args),
+        horon_network_tools::invoke(&config, server, tool, args),
     )
     .await
     .context("tool timeout")
