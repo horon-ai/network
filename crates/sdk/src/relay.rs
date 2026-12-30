@@ -256,14 +256,24 @@ async fn frames(state: Shared, mut socket: WebSocket) {
         };
         match next {
             Ok(Some(Ok(Message::Binary(bytes)))) => {
-                let Ok(reply) = process(state.clone(), bytes).await else {
-                    let frame = if state.draining.load(Ordering::SeqCst) {
-                        restart_close_frame()
-                    } else {
-                        Message::Close(None)
-                    };
-                    let _ = timeout(Duration::from_secs(2), socket.send(frame)).await;
-                    break;
+                let reply = match process(state.clone(), bytes).await {
+                    Ok(reply) => reply,
+                    Err(status) => {
+                        let frame = if state.draining.load(Ordering::SeqCst)
+                            || status == StatusCode::SERVICE_UNAVAILABLE
+                        {
+                            restart_close_frame()
+                        } else if status == StatusCode::TOO_MANY_REQUESTS {
+                            Message::Close(Some(CloseFrame {
+                                code: 1013,
+                                reason: "try again later".into(),
+                            }))
+                        } else {
+                            Message::Close(None)
+                        };
+                        let _ = timeout(Duration::from_secs(2), socket.send(frame)).await;
+                        break;
+                    }
                 };
                 authenticated = true;
                 pings_since_rpc = 0;
@@ -432,15 +442,26 @@ fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAd
 }
 
 fn remove_ready_file_if_owned(path: &Path) {
+    use std::io::Read as _;
+    const MAX_READY_BYTES: u64 = 64 * 1024;
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
     };
-    if meta.file_type().is_symlink() || !meta.is_file() {
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > MAX_READY_BYTES {
         return;
     }
-    let Ok(bytes) = std::fs::read(path) else {
+    let Ok(file) = std::fs::File::open(path) else {
         return;
     };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_READY_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_READY_BYTES
+    {
+        return;
+    }
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return;
     };

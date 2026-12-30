@@ -743,6 +743,7 @@ impl Client {
                     }
                 };
                 ws.send(Message::Binary(payload.into())).await?;
+                let mut control_frames = 0u8;
                 while let Some(m) = ws.next().await {
                     match m? {
                         Message::Binary(bytes) => {
@@ -753,7 +754,14 @@ impl Client {
                             }));
                             return Ok(bytes.to_vec());
                         }
-                        Message::Ping(_) | Message::Pong(_) => continue,
+                        Message::Ping(_) | Message::Pong(_) => {
+                            control_frames = control_frames.saturating_add(1);
+                            ensure!(
+                                control_frames <= 16,
+                                "relay sent excessive control frames before reply"
+                            );
+                            continue;
+                        }
                         Message::Close(_) => bail!("relay closed session during restart"),
                         _ => bail!("expected sealed binary frame"),
                     }
@@ -768,6 +776,9 @@ impl Client {
                     .send()
                     .await?
                     .error_for_status()?;
+                if let Some(len) = res.content_length() {
+                    ensure!(len <= MAX_REPLY as u64, "reply exceeds limit");
+                }
                 let hint = res
                     .content_length()
                     .map_or(0, |len| (len as usize).min(MAX_REPLY));
