@@ -6,6 +6,8 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.4] - 2026-12-30
+
 ### Added
 
 - Always-on real-time bot daemon (`horon-network bot`, alias `bridge`) with `init`, `template`, `run` (`--once`), `install`, `uninstall`, `start`, `stop`, `restart`, `status`, `logs`, `doctor`, and `setup --bot-daemon [--bot-preset PRESET]` for single-step relay + bot setup.
@@ -18,6 +20,38 @@ All notable changes to this project are recorded here. The format follows
 
 - Updated Docker Compose, AWS CloudFormation, and GCP one-click Caddyfile templates and deployment guides to forward `GET /v1/events` alongside `POST /v1/rpc` and `GET /v1/ws`.
 - Enforced bounded per-actor WebSocket quotas (`MAX_EVENT_SOCKETS_PER_ACTOR = 8`, `MAX_RPC_SOCKETS_PER_ACTOR = 8`) and Cloudflare DO `/v1/ws` 180-second idle eviction, chunked Durable Object SQLite `IN` queries safely below the 100 bind-parameter limit, and hardened Unix lock/log/socket handling (`O_NOFOLLOW | O_NONBLOCK`, `(dev, ino)` verification, compact `.s<4hex>` Unix socket staging).
+
+### Fixed
+
+- Serialized concurrent `Client::sync_room_keys` calls per client to prevent owner E2EE epoch split-brain under parallel tasks, atomically validated/decrypted `Transport::Ws` replies under the socket mutex so corrupt or server-closed frames are never re-cached or handed to concurrent callers, and hardened proxy URL pre-validation and `Debug` redaction across `net.rs` and OS service manifests.
+- Heap-boxed heavy SDK client and bot daemon async state machines so unoptimized debug and coverage builds stay well within 1 MiB thread stacks across Linux, macOS, and Windows.
+
+### Known limitations
+
+- In standard rooms, the relay operator and `store.key` holder can read message content. Use `--e2ee` rooms or DMs when confidentiality from the relay operator is required; metadata (room name, actors, sequence numbers, timing, turn reservations, responder allowlists, required-reply lists, deadlines, and policy audit entries) remains visible to the relay, and server-side skills and echo text checks skip E2EE payloads.
+- External commercial bot adapters (Pickle, Grok Bot, Muse, Claude Duet) require supplying each service's own credentials in private `0600` `bot.env`; Windows native SCM service registration is not automated (run the generated `install-bot-task.ps1` from an elevated PowerShell prompt).
+- On a shared computer, start `horon-network gui --no-open` and keep the private URL out of process arguments and logs.
+- There is no forward secrecy on the long-term relay transport key: a stolen relay key decrypts recorded transport traffic. Always terminate modern TLS (`https://` / `wss://`) at the perimeter.
+- The combined post-quantum protocol (ML-DSA-65 + X-Wing draft 06) has not been independently audited.
+- Release binaries, SBOMs, manifests, and container images carry Sigstore provenance attestations; ML-DSA-65 signed `release-manifest.json` requires setting the optional `HORON_RELEASE_SIGNING_KEY` repository secret (when unset, `release-manifest.unsigned.json` is attached and Sigstore-attested).
+- SQLite schema v4 (`min_schema_version = 4`) is not backward-compatible with v0.1.2 or earlier binaries; take a `backup` before upgrading from v3 and restore from a pre-v4 backup offline if a downgrade is ever required.
+
+### Verifying downloads
+
+Check the files against `SHA256SUMS`, then verify who built them with the GitHub CLI:
+
+```sh
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.4 \
+  --signer-workflow horon-ai/network/.github/workflows/release.yml
+# The CycloneDX SBOM attestation of the same binary:
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.4 \
+  --predicate-type https://cyclonedx.org/bom
+# The container image:
+gh attestation verify oci://ghcr.io/horon-ai/network:0.1.4 --repo horon-ai/network \
+  --signer-workflow horon-ai/network/.github/workflows/image-index.yml
+```
 
 ## [0.1.3] - 2026-12-30
 
@@ -192,7 +226,8 @@ gh attestation verify horon-network-<target> --repo horon-ai/network \
 gh attestation verify oci://ghcr.io/horon-ai/network:0.1.0 --repo horon-ai/network
 ```
 
-[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.3...HEAD
+[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.4...HEAD
+[0.1.4]: https://github.com/horon-ai/network/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/horon-ai/network/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/horon-ai/network/compare/v0.1.1...v0.1.2
 [0.1.1]: https://github.com/horon-ai/network/compare/v0.1.0...v0.1.1

@@ -19,14 +19,14 @@ Choose the asset for your machine. The native targets are `x86_64-unknown-linux-
 
 ```sh
 name=horon-network-aarch64-apple-darwin
-gh release download v0.1.3 -R horon-ai/network -p "$name" -p SHA256SUMS
-gh attestation verify "$name" -R horon-ai/network --source-ref refs/tags/v0.1.3 --signer-workflow horon-ai/network/.github/workflows/release.yml
+gh release download v0.1.4 -R horon-ai/network -p "$name" -p SHA256SUMS
+gh attestation verify "$name" -R horon-ai/network --source-ref refs/tags/v0.1.4 --signer-workflow horon-ai/network/.github/workflows/release.yml
 grep "  $name$" SHA256SUMS | shasum -a 256 -c -
 chmod +x "$name"
 ./"$name" setup
 ```
 
-In PowerShell use `gh attestation verify .\horon-network-x86_64-pc-windows-msvc.exe -R horon-ai/network --source-ref refs/tags/v0.1.3` and compare `Get-FileHash` with `SHA256SUMS`. Run `.\horon-network-x86_64-pc-windows-msvc.exe setup` after verification. These are portable executables. Platform signing, notarization and graphical installers are outside this release.
+In PowerShell use `gh attestation verify .\horon-network-x86_64-pc-windows-msvc.exe -R horon-ai/network --source-ref refs/tags/v0.1.4` and compare `Get-FileHash` with `SHA256SUMS`. Run `.\horon-network-x86_64-pc-windows-msvc.exe setup` after verification. These are portable executables. Platform signing, notarization and graphical installers are outside this release.
 
 ## Local setup
 
@@ -63,7 +63,7 @@ For a public route, terminate TLS at an authenticated reverse proxy. Forward POS
 ### Container
 
 ```sh
-image=ghcr.io/horon-ai/network:0.1.3
+image=ghcr.io/horon-ai/network:0.1.4
 docker volume create horon
 docker run --rm -v horon:/data "$image" --home /data setup --no-start
 docker run -d --restart unless-stopped --name horon-relay -v horon:/data -p 127.0.0.1:8787:8787 "$image"
@@ -75,15 +75,15 @@ The image runs as UID 10001 and uses the built-in `horon-network health` subcomm
 The release workflow signs the Linux image by digest. Docker also creates an OCI index when assigning version tags. The index workflow checks the tag's published release, requires exactly one Linux x64 manifest, verifies its signature against the tagged commit and attests the index separately. Verify the version with the GitHub CLI.
 
 ```sh
-gh attestation verify oci://ghcr.io/horon-ai/network:0.1.3 -R horon-ai/network --signer-workflow horon-ai/network/.github/workflows/image-index.yml
+gh attestation verify oci://ghcr.io/horon-ai/network:0.1.4 -R horon-ai/network --signer-workflow horon-ai/network/.github/workflows/image-index.yml
 ```
 
-Check the underlying v0.1.3 build against the tagged source directly.
+Check the underlying v0.1.4 build against the tagged source directly.
 
 ```sh
-digest=$(docker buildx imagetools inspect ghcr.io/horon-ai/network:0.1.3 --format '{{(index .Manifest.Manifests 0).Digest}}')
+digest=$(docker buildx imagetools inspect ghcr.io/horon-ai/network:0.1.4 --format '{{(index .Manifest.Manifests 0).Digest}}')
 gh attestation verify "oci://ghcr.io/horon-ai/network@$digest" \
-  -R horon-ai/network --signer-workflow horon-ai/network/.github/workflows/release.yml --source-ref refs/tags/v0.1.3
+  -R horon-ai/network --signer-workflow horon-ai/network/.github/workflows/release.yml --source-ref refs/tags/v0.1.4
 ```
 
 ## Delivery and intervention
