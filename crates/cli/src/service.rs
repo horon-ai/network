@@ -233,13 +233,23 @@ where
             continue;
         }
         if PROXY_ENV_VARS.contains(&key) {
-            let has_creds = val.contains('@')
-                || reqwest::Url::parse(val)
-                    .map(|u| !u.username().is_empty() || u.password().is_some())
-                    .unwrap_or(true);
-            if has_creds {
+            let safe_proxy = val.split_once("://").is_some_and(|(_, rest)| {
+                !rest
+                    .split(['/', '?', '#'])
+                    .next()
+                    .unwrap_or(rest)
+                    .contains('@')
+            }) && reqwest::Url::parse(val).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.host_str().is_some_and(|h| !h.is_empty())
+                    && u.username().is_empty()
+                    && u.password().is_none()
+                    && u.query().is_none()
+                    && u.fragment().is_none()
+            });
+            if !safe_proxy {
                 warnings.push(format!(
-                    "omitted `{key}` from OS service manifest because it contains credentials or an invalid URL; keep proxy credentials in private 0600 bot.env instead"
+                    "omitted `{key}` from OS service manifest because it uses an unsupported scheme, query/fragment, or credentials; keep proxy credentials in private 0600 bot.env instead"
                 ));
             } else {
                 allowed.insert(key.to_owned(), val.to_owned());

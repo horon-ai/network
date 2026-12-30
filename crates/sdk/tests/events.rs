@@ -1460,3 +1460,134 @@ async fn round3_filter_survives_restart_publish_key_pushes_and_e2ee_retry_reuses
     let _ = admin.call(Action::Shutdown).await;
     let _ = tokio::time::timeout(Duration::from_secs(5), task2).await;
 }
+
+#[tokio::test]
+async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
+    use horon_network_sdk::events_ws_url;
+
+    // R4A-6: Reject scheme-relative userinfo without `://`; accept `@` in query string.
+    assert!(events_ws_url("https:@evil.example").is_err());
+    assert_eq!(
+        events_ws_url("https://relay.example.com/base").unwrap(),
+        "wss://relay.example.com/base/v1/events"
+    );
+
+    // R4A-7: Shadowed ALL_PROXY=socks5:// must not break builder when HTTP_PROXY & HTTPS_PROXY
+    // both override it with valid HTTP proxies.
+    let shadowed_proxy = ProxyEnv {
+        http_proxy: Some("http://127.0.0.1:8080".into()),
+        https_proxy: Some("http://127.0.0.1:8080".into()),
+        all_proxy: Some("socks5://127.0.0.1:1080".into()),
+        no_proxy: None,
+    };
+    assert!(
+        net::http_client_builder_with(&CaEnv::default(), &shadowed_proxy).is_ok(),
+        "shadowed ALL_PROXY=socks5:// should not fail when HTTP_PROXY and HTTPS_PROXY are set"
+    );
+
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    let bot_id = Identity::generate();
+    admin
+        .call(Action::Register {
+            id: "bot".into(),
+            fingerprint: bot_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+
+    // R4B-2: Unauthenticated /v1/ws socket whose first packet fails auth closes with 4003.
+    let rogue_id = Identity::generate();
+    let (mut rogue_ws, _) = connect_async(format!("ws://{}/v1/ws", relay.addr))
+        .await
+        .unwrap();
+    let rogue_plain = serde_json::to_vec(&Request {
+        actor: "bot".into(),
+        nonce: random_id(),
+        time: now(),
+        action: Action::Rooms,
+    })
+    .unwrap();
+    let (rogue_pkt, _) = request(&rogue_id, &relay.relay_pub, &rogue_plain).unwrap();
+    rogue_ws
+        .send(Message::Binary(
+            serde_json::to_vec(&rogue_pkt).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let rogue_close = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = rogue_ws.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        rogue_close,
+        Some(4003),
+        "failed unauthenticated /v1/ws handshake must close with 4003"
+    );
+
+    // R4B-3 (part 1): Per-actor /v1/events cap allows 8 simultaneous streams and rejects the 9th.
+    let mut streams = Vec::new();
+    for _ in 0..8 {
+        let (_, s) = EventStream::connect(&relay.endpoint(), "bot", &bot_id)
+            .await
+            .unwrap();
+        streams.push(s);
+    }
+    let ninth = EventStream::connect(&relay.endpoint(), "bot", &bot_id).await;
+    assert!(
+        ninth.is_err(),
+        "9th simultaneous /v1/events stream for the same actor must be rejected"
+    );
+    for mut s in streams {
+        s.close().await;
+    }
+
+    // R4B-3 (part 2): Authenticated /v1/ws socket closes with 4003 immediately on Action::Revoke.
+    let (mut auth_ws, _) = connect_async(format!("ws://{}/v1/ws", relay.addr))
+        .await
+        .unwrap();
+    let ok_plain = serde_json::to_vec(&Request {
+        actor: "bot".into(),
+        nonce: random_id(),
+        time: now(),
+        action: Action::Rooms,
+    })
+    .unwrap();
+    let (ok_pkt, _) = request(&bot_id, &relay.relay_pub, &ok_plain).unwrap();
+    auth_ws
+        .send(Message::Binary(serde_json::to_vec(&ok_pkt).unwrap().into()))
+        .await
+        .unwrap();
+    let _ = tokio::time::timeout(Duration::from_secs(3), auth_ws.next())
+        .await
+        .unwrap();
+    admin
+        .call(Action::Revoke { id: "bot".into() })
+        .await
+        .unwrap();
+    let revoke_close = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = auth_ws.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        revoke_close,
+        Some(4003),
+        "revoking an actor must close its authenticated /v1/ws socket with 4003"
+    );
+
+    relay.shutdown().await;
+}

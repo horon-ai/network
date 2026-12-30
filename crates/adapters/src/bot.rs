@@ -28,6 +28,19 @@ use std::{
 use tokio::process::Command;
 use zeroize::Zeroizing;
 
+/// Per-message input error that is permanently non-retryable and should skip the message
+/// without counting against the adapter's circuit breaker.
+#[derive(Clone, Debug)]
+pub struct PermanentInputError(pub String);
+
+impl std::fmt::Display for PermanentInputError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for PermanentInputError {}
+
 /// Current `bots.json` schema version.
 pub const BOTS_CONFIG_VERSION: u32 = 1;
 const MAX_BOTS_CONFIG_BYTES: u64 = 256 * 1024;
@@ -742,10 +755,7 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
                 spec.reply_mode != Some(ReplyMode::Reply),
                 "bot `{name}` inbox driver supports notify mode only"
             );
-            ensure!(
-                path.is_absolute() && !path.to_string_lossy().chars().any(char::is_control),
-                "bot `{name}` inbox path must be an absolute path without control characters"
-            );
+            validate_inbox_path(path, name)?;
             if let Some(cmd) = wake_command {
                 validate_command_path(cmd, name)?;
             }
@@ -1002,15 +1012,24 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
 /// Validates prompt bounds and driver declaration before claiming a non-refundable relay permit.
 pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) -> Result<()> {
     validate_bot_spec(&event.bot_name, spec)?;
-    ensure!(
-        !event.text.trim().is_empty(),
-        "incoming message text is empty"
-    );
-    ensure!(!event.text.contains('\0'), "incoming message contains NUL");
-    ensure!(
-        event.text.len() <= MAX_PROMPT_BYTES,
-        "incoming message exceeds {MAX_PROMPT_BYTES} bytes"
-    );
+    if validate_room_name(&event.room).is_err() {
+        return Err(PermanentInputError("incoming event room name is invalid".to_owned()).into());
+    }
+    if validate_identifier(&event.sender, "event sender").is_err() {
+        return Err(PermanentInputError("incoming event sender is invalid".to_owned()).into());
+    }
+    if event.text.trim().is_empty() {
+        return Err(PermanentInputError("incoming message text is empty".to_owned()).into());
+    }
+    if event.text.contains('\0') {
+        return Err(PermanentInputError("incoming message contains NUL".to_owned()).into());
+    }
+    if event.text.len() > MAX_PROMPT_BYTES {
+        return Err(PermanentInputError(format!(
+            "incoming message exceeds {MAX_PROMPT_BYTES} bytes"
+        ))
+        .into());
+    }
     if let Some(sys) = &event.system_prompt {
         ensure!(
             !sys.contains('\0') && sys.len() <= MAX_SYSTEM_PROMPT_BYTES,
@@ -1018,10 +1037,9 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
         );
     }
     for item in &event.history {
-        ensure!(
-            !item.text.contains('\0') && !item.actor.contains('\0'),
-            "history entry contains NUL"
-        );
+        if item.text.contains('\0') || item.actor.contains('\0') {
+            return Err(PermanentInputError("history entry contains NUL".to_owned()).into());
+        }
     }
     let require_header_secret = |var: &str, prefix: Option<&str>| -> Result<()> {
         let val = env
@@ -1342,8 +1360,10 @@ async fn invoke_inner(
                 "{}:{}:{}:{}",
                 event.room, event.seq, event.bot_actor, event.bot_name
             );
+            let target_url =
+                reqwest::Url::parse(url).map_err(|_| anyhow!("invalid webhook url"))?;
             let mut req = http
-                .post(url)
+                .post(target_url)
                 .header("Content-Type", "application/json")
                 .header("X-Horon-Event", "message")
                 .header("X-Horon-Delivery", delivery_id)
@@ -1475,44 +1495,57 @@ pub fn sign_webhook_payload(secret: &[u8], timestamp: u64, body: &[u8]) -> Strin
     hex::encode(outer.finalize())
 }
 
-fn append_inbox_event(
-    path: &Path,
-    event: &BotEvent,
-    cancel: &AtomicBool,
-    deadline: Instant,
-) -> Result<String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        match fs::symlink_metadata(parent) {
-            Ok(parent_meta) => {
+fn ensure_private_non_symlink_inbox_parent(parent: &Path) -> Result<()> {
+    let mut lowest_existing = parent;
+    loop {
+        match fs::symlink_metadata(lowest_existing) {
+            Ok(meta) => {
                 ensure!(
-                    !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
+                    !meta.file_type().is_symlink() && meta.is_dir(),
                     "inbox parent must be a real directory, not a symlink"
                 );
+                break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                let mut builder = fs::DirBuilder::new();
-                builder.recursive(true);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::DirBuilderExt;
-                    builder.mode(0o700);
+                let Some(up) = lowest_existing.parent() else {
+                    break;
+                };
+                if up.as_os_str().is_empty() {
+                    break;
                 }
-                builder
-                    .create(parent)
-                    .with_context(|| format!("cannot create inbox dir {}", parent.display()))?;
-                let parent_meta = fs::symlink_metadata(parent)?;
-                ensure!(
-                    !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
-                    "inbox parent must be a real directory, not a symlink"
-                );
+                lowest_existing = up;
             }
             Err(err) => return Err(err.into()),
         }
     }
+    if lowest_existing != parent {
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(parent)
+            .with_context(|| format!("cannot create inbox dir {}", parent.display()))?;
+        let parent_meta = fs::symlink_metadata(parent)?;
+        ensure!(
+            !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
+            "inbox parent must be a real directory, not a symlink"
+        );
+    }
+    Ok(())
+}
+
+fn open_verified_private_file(path: &Path, append: bool, create_new: bool) -> Result<File> {
     let prior_meta = match fs::symlink_metadata(path) {
         Ok(meta) => {
+            ensure!(
+                !create_new,
+                "inbox file unexpectedly already exists: {}",
+                path.display()
+            );
             ensure!(
                 !meta.file_type().is_symlink() && meta.is_file(),
                 "inbox path must be a regular non-symlink file"
@@ -1532,13 +1565,23 @@ fn append_inbox_event(
         Err(err) => return Err(err.into()),
     };
     let mut options = OpenOptions::new();
-    options.create(true).read(true).append(true);
+    options.read(true);
+    if append {
+        options.append(true);
+    } else {
+        options.write(true);
+    }
+    if create_new {
+        options.create_new(true);
+    } else {
+        options.create(true);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
+    let file = options
         .open(path)
         .with_context(|| format!("cannot open inbox {}", path.display()))?;
     #[cfg(unix)]
@@ -1572,12 +1615,18 @@ fn append_inbox_event(
     }
     #[cfg(not(unix))]
     let _ = prior_meta;
+    Ok(file)
+}
 
-    // Cancellable bounded exclusive lock serializes multi-bot writes and protects tail
-    // deduplication without hanging Tokio shutdown or leaking blocking pool threads.
+fn acquire_bounded_lock(
+    file: &File,
+    path: &Path,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<()> {
     loop {
         match file.try_lock() {
-            Ok(()) => break,
+            Ok(()) => return Ok(()),
             Err(fs::TryLockError::WouldBlock) => {
                 ensure!(
                     !cancel.load(Ordering::SeqCst) && Instant::now() < deadline,
@@ -1591,6 +1640,32 @@ fn append_inbox_event(
             }
         }
     }
+}
+
+fn append_inbox_event(
+    path: &Path,
+    event: &BotEvent,
+    cancel: &AtomicBool,
+    deadline: Instant,
+) -> Result<String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_non_symlink_inbox_parent(parent)?;
+    }
+
+    // Serialize all opens, deduplication reads, and rotations through a dedicated sidecar lock
+    // file so rotation never leaves a concurrent writer appending to an unlinked/renamed inode.
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let _sidecar_lock = open_verified_private_file(&lock_path, false, false)?;
+    acquire_bounded_lock(&_sidecar_lock, &lock_path, cancel, deadline)?;
+
+    let mut file = open_verified_private_file(path, true, false)?;
+    // Also lock the inbox file itself so external readers/writers coordinating on `path` stay
+    // synchronized with daemon appends.
+    acquire_bounded_lock(&file, path, cancel, deadline)?;
 
     let delivery_id = format!(
         "{}:{}:{}:{}",
@@ -1640,26 +1715,32 @@ fn append_inbox_event(
 
     // Rotate oversized inbox log before appending a new record (never rotate through a symlink).
     if file_len >= MAX_INBOX_FILE_BYTES {
-        let rotated = path.with_extension("jsonl.1");
+        let mut rotated_os = path.as_os_str().to_os_string();
+        rotated_os.push(".1");
+        let rotated = PathBuf::from(rotated_os);
         let rotated_ok = match fs::symlink_metadata(&rotated) {
             Ok(rm) => !rm.file_type().is_symlink() && rm.is_file(),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => true,
             Err(_) => false,
         };
-        if rotated_ok && fs::rename(path, &rotated).is_ok() {
-            let mut fresh_opts = OpenOptions::new();
-            fresh_opts.create(true).read(true).append(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                fresh_opts.mode(0o600);
-            }
-            if let Ok(mut fresh) = fresh_opts.open(path) {
-                fresh.write_all(line.as_bytes())?;
-                fresh.sync_data()?;
-                return Ok(line);
-            }
-        }
+        ensure!(
+            rotated_ok,
+            "refusing to rotate inbox into non-regular path {}",
+            rotated.display()
+        );
+        // Release `file` handle before rename so Windows can rename while `_sidecar_lock` stays held.
+        drop(file);
+        fs::rename(path, &rotated).with_context(|| {
+            format!(
+                "cannot rotate oversized inbox {} to {}",
+                path.display(),
+                rotated.display()
+            )
+        })?;
+        let mut fresh = open_verified_private_file(path, true, true)?;
+        fresh.write_all(line.as_bytes())?;
+        fresh.sync_data()?;
+        return Ok(line);
     }
 
     file.seek(SeekFrom::End(0))?;
@@ -1701,7 +1782,10 @@ fn format_bounded_text_prompt(event: &BotEvent, check_argv_limit: bool) -> Resul
             return Ok(candidate);
         }
     }
-    bail!("formatted prompt exceeds allowed size or OS command-line argument limit")
+    Err(PermanentInputError(
+        "formatted prompt exceeds allowed size or OS command-line argument limit".to_owned(),
+    )
+    .into())
 }
 
 fn build_openai_chat_url(base_url: &str) -> Result<String> {
@@ -1941,7 +2025,7 @@ fn validate_identifier(id: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_room_name(room: &str) -> Result<()> {
+pub fn validate_room_name(room: &str) -> Result<()> {
     ensure!(
         !room.is_empty()
             && room.len() <= 140
@@ -1951,6 +2035,65 @@ fn validate_room_name(room: &str) -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')),
         "invalid room name in bot config"
     );
+    Ok(())
+}
+
+fn is_windows_reserved_device_name(component: &str) -> bool {
+    let trimmed = component.trim_end_matches(['.', ' ']);
+    let stem = trimmed.split('.').next().unwrap_or(trimmed);
+    matches!(
+        stem.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+fn validate_inbox_path(path: &Path, bot_name: &str) -> Result<()> {
+    ensure!(
+        path.is_absolute()
+            && path.file_name().is_some()
+            && !path.to_string_lossy().chars().any(char::is_control),
+        "bot `{bot_name}` inbox path must be an absolute file path without control characters"
+    );
+    for comp in path.components() {
+        match comp {
+            std::path::Component::ParentDir => {
+                bail!("bot `{bot_name}` inbox path must not contain `..` segments");
+            }
+            std::path::Component::Normal(part) => {
+                let s = part.to_string_lossy();
+                ensure!(
+                    !s.contains(':'),
+                    "bot `{bot_name}` inbox path component must not contain `:`"
+                );
+                ensure!(
+                    !is_windows_reserved_device_name(&s),
+                    "bot `{bot_name}` inbox path must not use a reserved device name"
+                );
+            }
+            _ => {}
+        }
+    }
     Ok(())
 }
 
@@ -2094,13 +2237,14 @@ fn validate_http_endpoint(raw: &str, label: &str) -> Result<()> {
             && !raw.chars().any(char::is_control),
         "{label} must be a single-line URL without leading/trailing spaces or backslashes"
     );
-    if let Some((_, rest)) = raw.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or(rest);
-        ensure!(
-            !authority.contains('@'),
-            "{label} must not embed credentials or userinfo in the URL"
-        );
-    }
+    let Some((_, rest)) = raw.split_once("://") else {
+        bail!("{label} must include `://` scheme delimiter");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    ensure!(
+        !authority.contains('@'),
+        "{label} must not embed credentials or userinfo in the URL"
+    );
     let parsed = reqwest::Url::parse(raw).map_err(|_| anyhow!("invalid {label}"))?;
     let host = parsed
         .host_str()

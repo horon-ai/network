@@ -28,19 +28,25 @@ fn validate_relay_endpoint_url(raw: &str) -> Result<String> {
         "relay URL must be a single line without backslashes or control characters"
     );
     if let Some(socket) = trimmed.strip_prefix("unix:") {
+        use std::path::Component;
         ensure!(
-            socket.starts_with('/') && !socket.chars().any(char::is_control),
-            "use an absolute Unix socket path"
+            socket.starts_with('/')
+                && !socket.chars().any(char::is_control)
+                && !Path::new(socket)
+                    .components()
+                    .any(|c| matches!(c, Component::ParentDir)),
+            "use a clean absolute Unix socket path without `..`"
         );
         return Ok(trimmed.to_owned());
     }
-    if let Some((_, rest)) = trimmed.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or(rest);
-        ensure!(
-            !authority.contains('@'),
-            "relay URL must not embed credentials or userinfo"
-        );
-    }
+    let Some((_, rest)) = trimmed.split_once("://") else {
+        bail!("relay URL must include scheme://host");
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    ensure!(
+        !authority.contains('@'),
+        "relay URL must not embed credentials or userinfo"
+    );
     let parsed = reqwest::Url::parse(trimmed).context("invalid relay endpoint URL")?;
     ensure!(
         matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
@@ -292,6 +298,8 @@ impl Home {
             && !url.trim().is_empty()
         {
             ep.url = validate_relay_endpoint_url(&url)?;
+        } else {
+            ep.url = validate_relay_endpoint_url(&ep.url)?;
         }
         Ok(ep)
     }
@@ -323,7 +331,7 @@ impl Home {
             ep.relay.fingerprint() == fingerprint,
             "relay fingerprint mismatch"
         );
-        ep.url = url;
+        ep.url = validate_relay_endpoint_url(&url)?;
         Client::new(ep.clone(), "check".into(), Identity::generate())?;
         write(&self.path("endpoint.json"), &ep, true)?;
         Ok(json!({"pinned":fingerprint}))
@@ -640,6 +648,8 @@ impl Home {
         options.ready_file = Some(probe_ready.clone());
 
         let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+        let (promoted_tx, promoted_rx) = tokio::sync::watch::channel(false);
+        options.handover_promoted = Some(promoted_rx);
         let promoted_lock: Arc<Mutex<Option<File>>> = Arc::new(Mutex::new(None));
         let promoted_slot = promoted_lock.clone();
         let home_clone = self.clone();
@@ -655,6 +665,9 @@ impl Home {
                         *guard = Some(primary);
                     }
                     drop(held_handover.take());
+                    // Signal Relay to reload SQLite filters and resync pre-promotion /v1/events
+                    // sockets now that the old relay has exited and released daemon.lock.
+                    promoted_tx.send_replace(true);
                     // Wait briefly for ready metadata written by serve_with_options, then publish
                     // it as the canonical daemon-state.json now that we own daemon.lock.
                     for _ in 0..40 {

@@ -565,20 +565,53 @@ pub fn http_client_builder_with(
     ca_env: &CaEnv,
     proxy_env: &ProxyEnv,
 ) -> Result<reqwest::ClientBuilder> {
+    http_client_builder_internal(ca_env, proxy_env, false)
+}
+
+/// Builds a `reqwest::ClientBuilder` for external bot adapters that bypasses HTTP proxies for
+/// plaintext loopback (`http://127.0.0.1` / `http://[::1]` / `http://localhost`) endpoints so
+/// Bearer tokens and decrypted E2EE messages are never forwarded in plaintext to a remote proxy,
+/// while still honoring proxy rules for `https://` endpoints (including custom-CA TLS tests).
+pub fn http_client_builder_for_adapters(
+    ca_env: &CaEnv,
+    proxy_env: &ProxyEnv,
+) -> Result<reqwest::ClientBuilder> {
+    http_client_builder_internal(ca_env, proxy_env, true)
+}
+
+fn is_plaintext_loopback_http(url: &reqwest::Url) -> bool {
+    if url.scheme() != "http" {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    bare.eq_ignore_ascii_case("localhost")
+        || bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn http_client_builder_internal(
+    ca_env: &CaEnv,
+    proxy_env: &ProxyEnv,
+    bypass_plaintext_loopback: bool,
+) -> Result<reqwest::ClientBuilder> {
     let tls = build_tls_config(ca_env)?;
     let wildcard_no_proxy = trim_non_empty(proxy_env.no_proxy.as_deref())
         .is_some_and(|list| list.split(',').any(|entry| entry.trim() == "*"));
 
     let mut has_any_proxy = false;
     if !wildcard_no_proxy {
-        for raw in [
-            trim_non_empty(proxy_env.http_proxy.as_deref()),
-            trim_non_empty(proxy_env.https_proxy.as_deref()),
-            trim_non_empty(proxy_env.all_proxy.as_deref()),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        // Validate only reachable effective proxies (matching `resolve_proxy` precedence) so a
+        // shadowed `ALL_PROXY=socks5://` does not break environments that set HTTP_PROXY+HTTPS_PROXY.
+        let http_eff = trim_non_empty(proxy_env.http_proxy.as_deref())
+            .or_else(|| trim_non_empty(proxy_env.all_proxy.as_deref()));
+        let https_eff = trim_non_empty(proxy_env.https_proxy.as_deref())
+            .or_else(|| trim_non_empty(proxy_env.all_proxy.as_deref()));
+        for raw in [http_eff, https_eff].into_iter().flatten() {
             let _ = parse_proxy_url(raw)?;
             has_any_proxy = true;
         }
@@ -590,6 +623,9 @@ pub fn http_client_builder_with(
     if has_any_proxy {
         let env = proxy_env.clone();
         builder = builder.proxy(reqwest::Proxy::custom(move |url| {
+            if bypass_plaintext_loopback && is_plaintext_loopback_http(url) {
+                return None;
+            }
             resolve_proxy(url, &env).ok().flatten()
         }));
     }

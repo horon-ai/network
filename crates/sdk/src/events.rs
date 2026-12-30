@@ -85,12 +85,18 @@ impl fmt::Display for EventStreamError {
 
 impl std::error::Error for EventStreamError {}
 
+const MAX_CLIENT_CONTROL_FRAMES_PER_WINDOW: u8 = 15;
+const CLIENT_CONTROL_WINDOW: Duration = Duration::from_secs(10);
+
 /// Live authenticated WebSocket connection receiving encrypted [`RelayPushEvent`] frames.
 pub struct EventStream {
     ws: net::WsStream,
     push_key: Zeroizing<[u8; 32]>,
     last_activity: Instant,
     next_heartbeat: Option<Instant>,
+    awaiting_pong: bool,
+    control_window: Instant,
+    control_count: u8,
 }
 
 /// Converts a Horon Network endpoint URL (`http`, `https`, `ws`, `wss`) to its `/v1/events` WS URL.
@@ -106,14 +112,17 @@ pub fn events_ws_url(endpoint_url: &str) -> std::result::Result<String, EventStr
             "invalid relay URL for /v1/events"
         )));
     }
-    // Reject any raw '@' in the authority section (including empty userinfo like `http://@host`).
-    if let Some((_, rest)) = raw.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or(rest);
-        if authority.contains('@') {
-            return Err(EventStreamError::Transport(anyhow!(
-                "relay URL must not contain credentials or userinfo"
-            )));
-        }
+    // Explicitly require `://` and reject any `@` inside authority (blocks `https:@host`).
+    let Some((_, rest)) = raw.split_once("://") else {
+        return Err(EventStreamError::Transport(anyhow!(
+            "relay URL must include scheme://host"
+        )));
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+    if authority.contains('@') {
+        return Err(EventStreamError::Transport(anyhow!(
+            "relay URL must not contain credentials or userinfo"
+        )));
     }
     let mut parsed = reqwest::Url::parse(raw)
         .map_err(|e| EventStreamError::Transport(anyhow!("invalid /v1/events URL: {e}")))?;
@@ -275,6 +284,9 @@ impl EventStream {
                 push_key,
                 last_activity: Instant::now(),
                 next_heartbeat: None,
+                awaiting_pong: false,
+                control_window: Instant::now(),
+                control_count: 0,
             },
         ))
     }
@@ -309,6 +321,7 @@ impl EventStream {
             .await
             .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
             .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+            self.awaiting_pong = true;
             ping_due = Instant::now() + interval;
             self.next_heartbeat = Some(ping_due);
         }
@@ -339,6 +352,7 @@ impl EventStream {
                     .await
                     .map_err(|_| EventStreamError::Closed("heartbeat send timeout".to_owned()))?
                     .map_err(|e| EventStreamError::Closed(e.to_string()))?;
+                    self.awaiting_pong = true;
                     ping_due = Instant::now() + interval;
                     self.next_heartbeat = Some(ping_due);
                 }
@@ -346,6 +360,7 @@ impl EventStream {
                     match item {
                         Some(Ok(Message::Binary(bytes))) => {
                             self.last_activity = Instant::now();
+                            self.awaiting_pong = false;
                             if bytes.len() > MAX_PUSH_FRAME_BYTES {
                                 return Err(EventStreamError::Transport(anyhow!(
                                     "push event frame exceeds {MAX_PUSH_FRAME_BYTES} bytes"
@@ -362,13 +377,36 @@ impl EventStream {
                             return Ok(event);
                         }
                         Some(Ok(Message::Text(text))) if text.as_str() == EVENTS_PONG_TEXT => {
-                            self.last_activity = Instant::now();
-                            activity_deadline = self
-                                .last_activity
-                                .checked_add(idle_deadline)
-                                .unwrap_or_else(|| Instant::now() + idle_deadline);
+                            if self.control_window.elapsed() >= CLIENT_CONTROL_WINDOW {
+                                self.control_window = Instant::now();
+                                self.control_count = 0;
+                            }
+                            self.control_count = self.control_count.saturating_add(1);
+                            if self.control_count > MAX_CLIENT_CONTROL_FRAMES_PER_WINDOW {
+                                return Err(EventStreamError::Transport(anyhow!(
+                                    "excessive keepalive frames from relay"
+                                )));
+                            }
+                            if self.awaiting_pong {
+                                self.awaiting_pong = false;
+                                self.last_activity = Instant::now();
+                                activity_deadline = self
+                                    .last_activity
+                                    .checked_add(idle_deadline)
+                                    .unwrap_or_else(|| Instant::now() + idle_deadline);
+                            }
                         }
                         Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                            if self.control_window.elapsed() >= CLIENT_CONTROL_WINDOW {
+                                self.control_window = Instant::now();
+                                self.control_count = 0;
+                            }
+                            self.control_count = self.control_count.saturating_add(1);
+                            if self.control_count > MAX_CLIENT_CONTROL_FRAMES_PER_WINDOW {
+                                return Err(EventStreamError::Transport(anyhow!(
+                                    "excessive control frames from relay"
+                                )));
+                            }
                             self.last_activity = Instant::now();
                             activity_deadline = self
                                 .last_activity

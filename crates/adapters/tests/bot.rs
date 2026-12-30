@@ -1399,3 +1399,132 @@ async fn round2_adapter_security_secret_env_http_semantics_and_inbox_dedup() {
     );
     drop(lock_holder);
 }
+
+#[tokio::test]
+async fn round4_input_validation_inbox_hardening_and_url_authority() {
+    use horon_network_adapters::bot::PermanentInputError;
+
+    let env = SecretEnv::from_pairs([("TOK", "valid-token")]);
+    let spec = base_spec(
+        "b",
+        BotDriver::Webhook {
+            url: "https://hooks.example.com/in".into(),
+            auth_bearer_env: Some("TOK".into()),
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        },
+    );
+
+    // R4A-1: Per-message violations (NUL byte, invalid room) return PermanentInputError,
+    // whereas missing config secrets do not.
+    let mut nul_ev = sample_event("b", "b", "poison\0text");
+    let nul_err = validate_invocation(&spec, &nul_ev, &env).unwrap_err();
+    assert!(
+        nul_err.is::<PermanentInputError>(),
+        "NUL message must classify as PermanentInputError: {nul_err}"
+    );
+    nul_ev.text = "valid".into();
+    nul_ev.room = "../evil".into();
+    let room_err = validate_invocation(&spec, &nul_ev, &env).unwrap_err();
+    assert!(
+        room_err.is::<PermanentInputError>(),
+        "invalid room must classify as PermanentInputError: {room_err}"
+    );
+    let missing_err = validate_invocation(
+        &spec,
+        &sample_event("b", "b", "valid"),
+        &SecretEnv::default(),
+    )
+    .unwrap_err();
+    assert!(
+        !missing_err.is::<PermanentInputError>(),
+        "missing secret must stay retryable/config error, not PermanentInputError"
+    );
+
+    // R4A-5: Inbox paths reject `..`, Windows ADS `:`, reserved device names, and symlink ancestors.
+    for bad_path in [
+        PathBuf::from("/tmp/a/../b/muse.jsonl"),
+        PathBuf::from("/tmp/muse.jsonl:ads"),
+        PathBuf::from("/tmp/CON.jsonl"),
+    ] {
+        let mut s = base_spec(
+            "muse",
+            BotDriver::Inbox {
+                path: bad_path.clone(),
+                wake_command: None,
+                wake_args: vec![],
+                wake_env: vec![],
+            },
+        );
+        s.reply_mode = Some(ReplyMode::Notify);
+        assert!(
+            validate_bot_spec("muse", &s).is_err(),
+            "unsafe inbox path must be rejected: {}",
+            bad_path.display()
+        );
+    }
+
+    #[cfg(unix)]
+    {
+        let tmp = tempfile::tempdir().unwrap();
+        let real_dir = tmp.path().join("real");
+        std::fs::create_dir(&real_dir).unwrap();
+        let sym_dir = tmp.path().join("link");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+        let nested_under_symlink = sym_dir.join("new-sub").join("muse.jsonl");
+        let mut s = base_spec(
+            "muse",
+            BotDriver::Inbox {
+                path: nested_under_symlink,
+                wake_command: None,
+                wake_args: vec![],
+                wake_env: vec![],
+            },
+        );
+        s.reply_mode = Some(ReplyMode::Notify);
+        let http = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let err = invoke_bot(&s, &sample_event("muse", "muse", "hi"), &http, &env, None)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("symlink"),
+            "symlink ancestor must be refused: {err}"
+        );
+    }
+
+    // R4A-6: Missing `://` userinfo smuggling rejected; `@` inside query string accepted.
+    assert!(
+        validate_bot_spec(
+            "b",
+            &base_spec(
+                "b",
+                BotDriver::Webhook {
+                    url: "https:@evil.example/hook".into(),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+            )
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bot_spec(
+            "b",
+            &base_spec(
+                "b",
+                BotDriver::Webhook {
+                    url: "https://hooks.example.com?owner=alice@example.com".into(),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+            )
+        )
+        .is_ok()
+    );
+}

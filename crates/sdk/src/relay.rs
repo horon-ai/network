@@ -40,7 +40,9 @@ const WS_AUTH_TIMEOUT: Duration = Duration::from_secs(10);
 const WS_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const EVENTS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const EVENTS_CHANNEL_CAPACITY: usize = 1024;
+const MAX_UNAUTH_RPC_SOCKETS: usize = 32;
 const MAX_UNAUTH_EVENT_SOCKETS: usize = 32;
+const MAX_EVENT_SOCKETS_PER_ACTOR: usize = 8;
 const EVENTS_KEEPALIVE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_EVENTS_KEEPALIVES_PER_WINDOW: u8 = 15;
 const MAX_UNAUTH_PINGS: u8 = 2;
@@ -65,6 +67,10 @@ pub struct ServeOptions {
     pub drain_timeout: Duration,
     /// Optional SQLite database path used to preload persisted `filters` rules at relay startup.
     pub db_path: Option<PathBuf>,
+    /// Optional handover completion watch receiver; when flipped to `true` after the old relay
+    /// releases `daemon.lock`, reloads SQLite `filters` and closes pre-promotion `/v1/events`
+    /// sockets with `1013` so every subscriber re-authenticates against post-handover state.
+    pub handover_promoted: Option<watch::Receiver<bool>>,
 }
 
 impl ServeOptions {
@@ -79,6 +85,7 @@ impl ServeOptions {
             ready_file: None,
             drain_timeout: DEFAULT_DRAIN_TIMEOUT,
             db_path: None,
+            handover_promoted: None,
         }
     }
 }
@@ -110,6 +117,7 @@ enum RelayEvent {
         actor: String,
         reason: &'static str,
     },
+    HandoverResync,
 }
 
 enum PostAction {
@@ -268,8 +276,10 @@ struct Relay {
     store: Mutex<Store>,
     workers: Arc<Semaphore>,
     sockets: Arc<Semaphore>,
+    unauth_sockets: Arc<Semaphore>,
     event_sockets: Arc<Semaphore>,
     unauth_event_sockets: Arc<Semaphore>,
+    actor_event_sockets: Mutex<HashMap<String, usize>>,
     filters: Mutex<HashMap<(String, String), String>>,
     draining: AtomicBool,
     active_requests: AtomicUsize,
@@ -280,7 +290,41 @@ struct Relay {
 }
 type Shared = Arc<Relay>;
 
+struct ActorEventSocketGuard {
+    state: Shared,
+    actor: String,
+}
+
+impl Drop for ActorEventSocketGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.actor_event_sockets.lock()
+            && let Some(count) = map.get_mut(&self.actor)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.actor);
+            }
+        }
+    }
+}
+
 impl Relay {
+    fn try_acquire_actor_event_slot(
+        self: &Arc<Self>,
+        actor: &str,
+    ) -> Option<ActorEventSocketGuard> {
+        let mut map = self.actor_event_sockets.lock().ok()?;
+        let count = map.entry(actor.to_owned()).or_insert(0);
+        if *count >= MAX_EVENT_SOCKETS_PER_ACTOR {
+            return None;
+        }
+        *count += 1;
+        Some(ActorEventSocketGuard {
+            state: Arc::clone(self),
+            actor: actor.to_owned(),
+        })
+    }
+
     fn is_sender_filtered_for(&self, subscriber: &str, sender: &str) -> bool {
         let Ok(map) = self.filters.lock() else {
             return false;
@@ -359,7 +403,13 @@ async fn health(State(state): State<Shared>) -> impl IntoResponse {
     )
 }
 
-async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
+struct ProcessOutcome {
+    reply: Vec<u8>,
+    authenticated_actor: Option<String>,
+    retryable: bool,
+}
+
+async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCode> {
     if state.draining.load(Ordering::SeqCst) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -371,11 +421,12 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
     state.active_requests.fetch_add(1, Ordering::SeqCst);
     let _active = ActiveGuard(&state.active_requests);
     let state_bg = state.clone();
-    tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
+    tokio::task::spawn_blocking(move || -> Result<ProcessOutcome> {
         let _slot = slot;
         let (public, plain, session) = accept(&state_bg.key, serde_json::from_slice(&input)?)?;
         let plain = Zeroizing::new(plain);
         let req: Request = serde_json::from_slice(&plain)?;
+        let req_actor = req.actor.clone();
         let post_action = classify_post_action(&req);
         let result = {
             let mut store = state_bg
@@ -391,20 +442,35 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
             }
             out
         };
-        let response = match result {
+        let (response, authenticated_actor, retryable) = match result {
             Ok(v) if v["shutting_down"] == true => {
                 state_bg.draining.store(true, Ordering::SeqCst);
                 state_bg.quit.send_replace(true);
-                json!({"result": v})
+                (json!({"result": v}), Some(req_actor), false)
             }
-            Ok(v) if v.get("error").is_some() => json!({"error": v}),
-            Ok(v) => json!({"result": v}),
+            Ok(v) if v.get("error").is_some() => (json!({"error": v}), None, false),
+            Ok(v) => (json!({"result": v}), Some(req_actor), false),
             Err(e) => {
-                json!({"error": e.to_string(), "retryable": e.is::<horon_network_core::Deferred>()})
+                let retry = e.is::<horon_network_core::Deferred>();
+                let msg = e.to_string();
+                let auth_ok = !retry
+                    && !msg.eq_ignore_ascii_case("identity rejected")
+                    && !msg.eq_ignore_ascii_case("replayed request")
+                    && !msg.eq_ignore_ascii_case("clock skew");
+                (
+                    json!({"error": msg, "retryable": retry}),
+                    auth_ok.then_some(req_actor),
+                    retry,
+                )
             }
         };
         let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
-        session.reply(&encoded)
+        let reply = session.reply(&encoded)?;
+        Ok(ProcessOutcome {
+            reply,
+            authenticated_actor,
+            retryable,
+        })
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -429,7 +495,7 @@ async fn rpc(
         .await
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
         .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
-    process(state, bytes).await
+    process(state, bytes).await.map(|o| o.reply)
 }
 
 async fn upgrade(
@@ -448,6 +514,11 @@ async fn upgrade(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let unauth_slot = state
+        .unauth_sockets
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     Ok(upgrade
         .max_message_size(MAX_PACKET)
         .max_frame_size(MAX_PACKET)
@@ -455,7 +526,7 @@ async fn upgrade(
             let _slot = slot;
             state.active_sockets.fetch_add(1, Ordering::SeqCst);
             let _active = ActiveGuard(&state.active_sockets);
-            frames(state.clone(), socket).await
+            frames(state.clone(), socket, unauth_slot).await
         }))
 }
 
@@ -617,7 +688,7 @@ async fn event_frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSe
     // Phase 1: authenticated Action::Rooms handshake within fixed WS_AUTH_TIMEOUT.
     let auth_sleep = sleep(WS_AUTH_TIMEOUT);
     tokio::pin!(auth_sleep);
-    let mut sub = loop {
+    let (mut sub, _actor_guard) = loop {
         if *quit.borrow() || state.draining.load(Ordering::SeqCst) {
             let _ = timeout(Duration::from_secs(1), socket.send(restart_close_frame())).await;
             return;
@@ -641,6 +712,19 @@ async fn event_frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSe
             Some(Ok(Message::Binary(bytes))) => {
                 match authenticate_event_handshake(state.clone(), bytes).await {
                     Ok(EventHandshakeOutcome::Authenticated(reply, subscriber)) => {
+                        let Some(actor_guard) =
+                            state.try_acquire_actor_event_slot(&subscriber.actor)
+                        else {
+                            let _ = timeout(
+                                Duration::from_secs(1),
+                                socket.send(close_frame(
+                                    WS_CLOSE_TRY_AGAIN_LATER,
+                                    "per-actor socket limit",
+                                )),
+                            )
+                            .await;
+                            return;
+                        };
                         drop(unauth_slot);
                         if !matches!(
                             timeout(
@@ -652,7 +736,7 @@ async fn event_frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSe
                         ) {
                             return;
                         }
-                        break subscriber;
+                        break (subscriber, actor_guard);
                     }
                     Ok(EventHandshakeOutcome::Deferred(reply)) => {
                         let _ = timeout(
@@ -817,6 +901,14 @@ async fn event_frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSe
                             break;
                         }
                     }
+                    Ok(RelayEvent::HandoverResync) => {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(WS_CLOSE_TRY_AGAIN_LATER, "resync required")),
+                        )
+                        .await;
+                        break;
+                    }
                     Ok(_) => {}
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Fail closed on lag: a Revoke, Rekey, or Role remove may have been skipped.
@@ -897,31 +989,61 @@ async fn event_frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSe
     }
 }
 
-async fn frames(state: Shared, mut socket: WebSocket) {
+async fn frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSemaphorePermit) {
     let mut quit = state.quit.subscribe();
-    let mut authenticated = false;
+    let mut events_rx = state.events_tx.subscribe();
+    let mut unauth_slot = Some(unauth_slot);
+    let mut authenticated_actor: Option<String> = None;
     let mut pings_since_rpc: u8 = 0;
+    let idle_sleep = sleep(WS_AUTH_TIMEOUT);
+    tokio::pin!(idle_sleep);
     loop {
         if *quit.borrow() || state.draining.load(Ordering::SeqCst) {
             let _ = timeout(Duration::from_secs(2), socket.send(restart_close_frame())).await;
             break;
         }
-        let read_limit = if authenticated {
-            WS_IDLE_TIMEOUT
-        } else {
-            WS_AUTH_TIMEOUT
-        };
         let next = tokio::select! {
             _ = quit.changed() => {
                 let _ = timeout(Duration::from_secs(2), socket.send(restart_close_frame())).await;
                 break;
             }
-            msg = timeout(read_limit, socket.recv()) => msg,
+            _ = &mut idle_sleep => {
+                let _ = timeout(
+                    Duration::from_secs(1),
+                    socket.send(close_frame(1000, "idle timeout")),
+                )
+                .await;
+                break;
+            }
+            ev = events_rx.recv() => {
+                match ev {
+                    Ok(RelayEvent::ActorKeyChanged { actor, reason })
+                        if authenticated_actor.as_deref() == Some(actor.as_str()) =>
+                    {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(WS_CLOSE_UNAUTHORIZED, reason)),
+                        )
+                        .await;
+                        break;
+                    }
+                    Err(broadcast::error::RecvError::Lagged(_)) if authenticated_actor.is_some() => {
+                        let _ = timeout(
+                            Duration::from_secs(1),
+                            socket.send(close_frame(WS_CLOSE_TRY_AGAIN_LATER, "resync required")),
+                        )
+                        .await;
+                        break;
+                    }
+                    _ => continue,
+                }
+            }
+            msg = socket.recv() => msg,
         };
         match next {
-            Ok(Some(Ok(Message::Binary(bytes)))) => {
-                let reply = match process(state.clone(), bytes).await {
-                    Ok(reply) => reply,
+            Some(Ok(Message::Binary(bytes))) => {
+                let outcome = match process(state.clone(), bytes).await {
+                    Ok(outcome) => outcome,
                     Err(status) => {
                         let frame = if state.draining.load(Ordering::SeqCst)
                             || status == StatusCode::SERVICE_UNAVAILABLE
@@ -939,16 +1061,31 @@ async fn frames(state: Shared, mut socket: WebSocket) {
                         break;
                     }
                 };
-                authenticated = true;
-                pings_since_rpc = 0;
+                if let Some(actor) = outcome.authenticated_actor {
+                    authenticated_actor = Some(actor);
+                    drop(unauth_slot.take());
+                    pings_since_rpc = 0;
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + WS_IDLE_TIMEOUT);
+                }
                 if !matches!(
                     timeout(
                         Duration::from_secs(10),
-                        socket.send(Message::Binary(reply.into()))
+                        socket.send(Message::Binary(outcome.reply.into()))
                     )
                     .await,
                     Ok(Ok(()))
                 ) {
+                    break;
+                }
+                if authenticated_actor.is_none() {
+                    let frame = if outcome.retryable {
+                        close_frame(WS_CLOSE_TRY_AGAIN_LATER, "try again later")
+                    } else {
+                        close_frame(WS_CLOSE_UNAUTHORIZED, "unauthorized")
+                    };
+                    let _ = timeout(Duration::from_secs(2), socket.send(frame)).await;
                     break;
                 }
                 if state.draining.load(Ordering::SeqCst) {
@@ -957,9 +1094,9 @@ async fn frames(state: Shared, mut socket: WebSocket) {
                     break;
                 }
             }
-            Ok(Some(Ok(Message::Ping(_) | Message::Pong(_)))) => {
+            Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
                 pings_since_rpc = pings_since_rpc.saturating_add(1);
-                let max_pings = if authenticated {
+                let max_pings = if authenticated_actor.is_some() {
                     MAX_IDLE_PINGS
                 } else {
                     MAX_UNAUTH_PINGS
@@ -969,9 +1106,14 @@ async fn frames(state: Shared, mut socket: WebSocket) {
                         timeout(Duration::from_secs(2), socket.send(Message::Close(None))).await;
                     break;
                 }
+                if authenticated_actor.is_some() {
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + WS_IDLE_TIMEOUT);
+                }
                 continue;
             }
-            Ok(Some(Ok(Message::Text(_)))) => {
+            Some(Ok(Message::Text(_))) => {
                 let _ = timeout(
                     Duration::from_secs(2),
                     socket.send(Message::Close(Some(CloseFrame {
@@ -1151,6 +1293,7 @@ fn load_filters_from_sqlite(path: &Path) -> Result<HashMap<(String, String), Str
         path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
+    conn.busy_timeout(Duration::from_secs(5))?;
     let mut stmt =
         conn.prepare("SELECT actor, peer, mode FROM filters WHERE mode IN ('mute', 'block')")?;
     let rows = stmt.query_map([], |r| {
@@ -1167,25 +1310,43 @@ fn load_filters_from_sqlite(path: &Path) -> Result<HashMap<(String, String), Str
     Ok(out)
 }
 
-fn preload_filters(store: &Store, db_path: Option<&Path>) -> HashMap<(String, String), String> {
-    if let Some(path) = db_path
-        && let Ok(map) = load_filters_from_sqlite(path)
-    {
-        return map;
+fn preload_filters(
+    store: &Store,
+    db_path: Option<&Path>,
+) -> Result<HashMap<(String, String), String>> {
+    if let Some(path) = db_path {
+        // Fail closed when db_path is explicitly provided; NEVER fall back to /tmp backup.
+        return load_filters_from_sqlite(path)
+            .with_context(|| format!("cannot preload SQLite filters from {}", path.display()));
     }
-    // Fallback for embedders/tests calling `serve(store, ...)` without `db_path`:
-    // snapshot into a private temporary SQLite file, load `filters`, then delete immediately.
-    let tmp = std::env::temp_dir().join(format!(
-        "horon-relay-filters-{}-{}.db",
+    // Embedder/test fallback when db_path is omitted: create an exclusive 0700 temp directory
+    // with RAII cleanup so network.db is never exposed world-readable in /tmp.
+    struct PrivateTempDir(PathBuf);
+    impl Drop for PrivateTempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let dir_path = std::env::temp_dir().join(format!(
+        "horon-relay-filters-{}-{}",
         std::process::id(),
-        &super::random_id()[..12]
+        &super::random_id()[..16]
     ));
-    let loaded = store
-        .backup(&tmp)
-        .and_then(|()| load_filters_from_sqlite(&tmp))
-        .unwrap_or_default();
-    let _ = std::fs::remove_file(&tmp);
-    loaded
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(&dir_path)
+        .context("cannot create private temp dir for filter preload")?;
+    let _guard = PrivateTempDir(dir_path.clone());
+    let snap = dir_path.join("filters-snap.db");
+    store
+        .backup(&snap)
+        .context("cannot snapshot store for filter preload")?;
+    load_filters_from_sqlite(&snap).context("cannot read SQLite filters from snapshot")
 }
 
 /// Serve the authenticated relay with zero-downtime handover, drain timeout, and control options.
@@ -1196,7 +1357,7 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
             "control listener must bind to loopback"
         );
     }
-    let initial_filters = preload_filters(&store, options.db_path.as_deref());
+    let initial_filters = preload_filters(&store, options.db_path.as_deref())?;
     let listener = bind_tcp_listener(options.bind, options.handover).await?;
     let bound_addr = listener.local_addr()?;
 
@@ -1207,8 +1368,10 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         key,
         workers: Arc::new(Semaphore::new(16)),
         sockets: Arc::new(Semaphore::new(128)),
+        unauth_sockets: Arc::new(Semaphore::new(MAX_UNAUTH_RPC_SOCKETS)),
         event_sockets: Arc::new(Semaphore::new(256)),
         unauth_event_sockets: Arc::new(Semaphore::new(MAX_UNAUTH_EVENT_SOCKETS)),
+        actor_event_sockets: Mutex::new(HashMap::new()),
         filters: Mutex::new(initial_filters),
         draining: AtomicBool::new(false),
         active_requests: AtomicUsize::new(0),
@@ -1216,6 +1379,39 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         active_event_sockets: AtomicUsize::new(0),
         events_tx,
         quit: quit.clone(),
+    });
+    let handover_watcher = options.handover_promoted.map(|mut promoted_rx| {
+        let state_bg = state.clone();
+        let db_path = options.db_path.clone();
+        let mut quit_bg = quit.subscribe();
+        tokio::spawn(async move {
+            loop {
+                if *promoted_rx.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    _ = quit_bg.changed() => return,
+                    res = promoted_rx.changed() => {
+                        if res.is_err() {
+                            return;
+                        }
+                    }
+                }
+            }
+            // Reload SQLite filters under `store` lock so no concurrent Action::Filter is lost,
+            // then close pre-promotion /v1/events sockets with 1013 so membership/revocations resync.
+            let state_reload = state_bg.clone();
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Ok(store_guard) = state_reload.store.lock()
+                    && let Ok(reloaded) = preload_filters(&store_guard, db_path.as_deref())
+                    && let Ok(mut f) = state_reload.filters.lock()
+                {
+                    *f = reloaded;
+                }
+            })
+            .await;
+            let _ = state_bg.events_tx.send(RelayEvent::HandoverResync);
+        })
     });
     let app = Router::new()
         .route("/health", get(health))
@@ -1361,6 +1557,9 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         }
     }
 
+    if let Some(watcher) = handover_watcher {
+        watcher.abort();
+    }
     if let Some(ready_path) = options.ready_file.as_deref() {
         remove_ready_file_if_owned(ready_path);
     }

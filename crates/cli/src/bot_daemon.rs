@@ -23,10 +23,11 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use horon_network_adapters::bot::{
-    BotConfigFile, BotEvent, BotOutcome, BotSpec, ContextMessage, ReplyMode, SecretEnv, StartMode,
-    TriggerMode, invoke_bot, load_bots_config, preset_bot, required_env_vars, validate_bots_config,
-    validate_invocation,
+    BotConfigFile, BotEvent, BotOutcome, BotSpec, ContextMessage, PermanentInputError, ReplyMode,
+    SecretEnv, StartMode, TriggerMode, invoke_bot, load_bots_config, preset_bot, required_env_vars,
+    validate_bots_config, validate_invocation, validate_room_name,
 };
+use horon_network_core::valid_id;
 use horon_network_sdk::{
     Action, Client, EventStream, EventStreamError, Rejected, RelayPushEvent,
     net::{self, CaEnv, ProxyEnv},
@@ -317,7 +318,19 @@ fn driver_label(driver: &horon_network_adapters::bot::BotDriver) -> &'static str
 fn sanitize_detail(raw: &str) -> String {
     let clean: String = raw
         .chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
+        .map(|c| {
+            // Replace C0, C1 (including 8-bit CSI U+009B), and Unicode Bidi controls.
+            if c.is_control()
+                || matches!(
+                    c,
+                    '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{200E}' | '\u{200F}'
+                )
+            {
+                ' '
+            } else {
+                c
+            }
+        })
         .take(240)
         .collect();
     clean.trim().to_owned()
@@ -405,10 +418,21 @@ impl DaemonLogger {
             if !fmeta.is_file() {
                 return;
             }
-            if let Some(ref meta) = prior_meta
-                && (fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev())
-            {
-                return;
+            if let Some(ref meta) = prior_meta {
+                if fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+                    return;
+                }
+            } else {
+                let Ok(cur) = fs::symlink_metadata(&self.path) else {
+                    return;
+                };
+                if cur.file_type().is_symlink()
+                    || !cur.is_file()
+                    || fmeta.ino() != cur.ino()
+                    || fmeta.dev() != cur.dev()
+                {
+                    return;
+                }
             }
         }
         #[cfg(not(unix))]
@@ -418,13 +442,13 @@ impl DaemonLogger {
         obj.insert("level".into(), json!(level));
         obj.insert("event".into(), json!(event));
         if let Some(v) = bot {
-            obj.insert("bot".into(), json!(v));
+            obj.insert("bot".into(), json!(sanitize_detail(v)));
         }
         if let Some(v) = actor {
-            obj.insert("actor".into(), json!(v));
+            obj.insert("actor".into(), json!(sanitize_detail(v)));
         }
         if let Some(v) = room {
-            obj.insert("room".into(), json!(v));
+            obj.insert("room".into(), json!(sanitize_detail(v)));
         }
         if let Some(v) = seq {
             obj.insert("seq".into(), json!(v));
@@ -1062,7 +1086,7 @@ pub async fn run_daemon_with_shutdown(
         .exclusive("bot-daemon.lock")
         .context("another bot daemon is already running for this home")?;
     let endpoint = home.resolved_endpoint(url_override.as_deref())?;
-    let http = net::http_client_builder_with(&ca_env, &proxy_env)?
+    let http = net::http_client_builder_for_adapters(&ca_env, &proxy_env)?
         .redirect(reqwest::redirect::Policy::none())
         .connect_timeout(Duration::from_secs(10))
         .build()
@@ -1329,23 +1353,25 @@ fn finalize_shutdown(shared: &SharedRuntime) {
     );
 }
 
+fn normalize_rejected_message(raw: &str) -> String {
+    let trimmed = raw.trim();
+    serde_json::from_str::<String>(trimmed).unwrap_or_else(|_| trimmed.to_owned())
+}
+
 fn is_auth_rejection(err: &anyhow::Error) -> bool {
-    if !err.is::<Rejected>() {
+    let Some(rejected) = err.downcast_ref::<Rejected>() else {
         return false;
-    }
-    let lower = format!("{err:#}").to_ascii_lowercase();
-    lower.contains("identity rejected")
-        || lower.contains("unknown identity")
-        || lower.contains("revoked")
-        || lower.contains("unauthorized")
+    };
+    let msg = normalize_rejected_message(&rejected.0);
+    msg.eq_ignore_ascii_case("identity rejected") || msg.eq_ignore_ascii_case("unknown identity")
 }
 
 fn is_membership_rejection(err: &anyhow::Error) -> bool {
-    if !err.is::<Rejected>() {
+    let Some(rejected) = err.downcast_ref::<Rejected>() else {
         return false;
-    }
-    let lower = format!("{err:#}").to_ascii_lowercase();
-    lower.contains("room permission denied") || lower.contains("not a member")
+    };
+    let msg = normalize_rejected_message(&rejected.0);
+    msg.eq_ignore_ascii_case("room permission denied") || msg.eq_ignore_ascii_case("not a member")
 }
 
 struct ActorContext {
@@ -1416,6 +1442,7 @@ impl ActorContext {
             for row in arr {
                 if let (Some(room), Some(role)) = (row["room"].as_str(), row["role"].as_str())
                     && matches!(role, "writer" | "reader")
+                    && validate_room_name(room).is_ok()
                 {
                     next.insert(room.to_owned(), role.to_owned());
                 }
@@ -1906,6 +1933,7 @@ async fn run_actor_supervisor(
                                 actor: sender,
                             }) => {
                                 if sender != actor_for_reader
+                                    && validate_room_name(&room).is_ok()
                                     && let Ok(mut guard) = wake_state_bg.lock()
                                 {
                                     if guard.rooms.len() >= 256 {
@@ -1920,6 +1948,7 @@ async fn run_actor_supervisor(
                                 if let Ok(mut guard) = wake_state_bg.lock() {
                                     guard.resync = true;
                                     if let Some(r) = room
+                                        && validate_room_name(&r).is_ok()
                                         && guard.key_refresh_rooms.len() < 256
                                     {
                                         guard.key_refresh_rooms.insert(r);
@@ -2114,11 +2143,13 @@ async fn run_actor_supervisor(
                             ctx.room_rr_offset = ctx.room_rr_offset.wrapping_add(1);
                         }
                         let mut more_work_rooms = Vec::new();
+                        let mut refreshed_rooms_this_batch = false;
                         for room in sorted_rooms {
                             if *shutdown_rx.borrow() || ctx.auth_revoked {
                                 break;
                             }
-                            if !ctx.room_roles.contains_key(&room) {
+                            if !ctx.room_roles.contains_key(&room) && !refreshed_rooms_this_batch {
+                                refreshed_rooms_this_batch = true;
                                 match ctx.refresh_rooms(&shared).await {
                                     Ok(()) => {}
                                     Err(err) if is_auth_rejection(&err) => {
@@ -2486,6 +2517,7 @@ async fn fast_forward_room_tail(
         if rows.is_empty() {
             break;
         }
+        let page_start_tail = tail;
         let mut hit_cutoff = false;
         for row in rows {
             if let Some(cutoff) = cutoff_time
@@ -2496,12 +2528,28 @@ async fn fast_forward_room_tail(
             }
             if let Some(seq) = row["seq"].as_i64()
                 && seq > tail
+                && seq < i64::MAX
             {
                 tail = seq;
             }
         }
         if hit_cutoff || rows.len() < 32 {
             break;
+        }
+        if tail <= page_start_tail {
+            shared.logger.log(
+                "warn",
+                "non_monotonic_history_page",
+                Some(bot_name),
+                None,
+                Some(room),
+                Some(tail),
+                Some("deferred"),
+                None,
+                Some("fast-forward stopped because full history page did not advance cursor"),
+            );
+            persist_progress(shared, tail);
+            return None;
         }
         pages_since_save += 1;
         if pages_since_save >= 4 {
@@ -2671,6 +2719,7 @@ async fn sync_bot_room(
             return RoomSyncStatus::default();
         }
         let full_page = rows.len() >= 32;
+        let page_start_cursor = cursor;
         let mut dirty_cursor = false;
 
         for msg in rows {
@@ -2683,7 +2732,7 @@ async fn sync_bot_room(
             let Some(seq) = msg["seq"].as_i64() else {
                 continue;
             };
-            if seq <= cursor {
+            if seq <= cursor || seq == i64::MAX {
                 continue;
             }
             let ledger_key = format!("{room}:{seq}");
@@ -2743,7 +2792,9 @@ async fn sync_bot_room(
                 };
             }
             let text = msg["untrusted"]["text"].as_str().unwrap_or("").to_owned();
-            if !text.trim().is_empty() {
+            let valid_sender = valid_id(sender).is_ok();
+            let clean_text = !text.contains('\0') && text.len() <= MAX_REPLY_TEXT_BYTES;
+            if valid_sender && clean_text && !text.trim().is_empty() {
                 ctx.record_context_message(
                     bot_name,
                     room,
@@ -2757,8 +2808,21 @@ async fn sync_bot_room(
                 );
             }
 
-            // Never reply to self or empty text.
-            if sender == spec.actor || text.trim().is_empty() {
+            // Never reply to self, empty text, invalid sender, or malformed NUL/oversized text.
+            if !valid_sender || !clean_text || sender == spec.actor || text.trim().is_empty() {
+                if !clean_text || !valid_sender {
+                    shared.logger.log(
+                        "warn",
+                        "malformed_message_skipped",
+                        Some(bot_name),
+                        Some(&spec.actor),
+                        Some(room),
+                        Some(seq),
+                        Some("skipped"),
+                        None,
+                        Some("skipped message with invalid sender, NUL byte, or oversized text"),
+                    );
+                }
                 advance_cursor_mem(shared, bot_name, room, seq);
                 cursor = seq;
                 dirty_cursor = true;
@@ -2909,6 +2973,23 @@ async fn sync_bot_room(
         if !full_page {
             return RoomSyncStatus::default();
         }
+        if cursor <= page_start_cursor {
+            shared.logger.log(
+                "warn",
+                "non_monotonic_history_page",
+                Some(bot_name),
+                Some(&spec.actor),
+                Some(room),
+                Some(cursor),
+                Some("deferred"),
+                None,
+                Some("sync stopped because full history page did not advance cursor"),
+            );
+            return RoomSyncStatus {
+                more_pending: false,
+                retry_after: Some(Duration::from_secs(5)),
+            };
+        }
     }
 }
 
@@ -2975,6 +3056,29 @@ async fn process_bot_event(
     // Pre-claim validation (bounds, config, required secrets): NEVER burn a permit if invalid!
     if let Err(err) = validate_invocation(spec, event, &shared.secret_env) {
         let msg = format!("{err:#}");
+        if err.is::<PermanentInputError>() {
+            // Unrecoverable per-message input error (e.g., NUL byte or prompt exceeding OS argv
+            // cap): skip without incrementing adapter failure counters so a single poison pill
+            // can never pause the bot across all rooms.
+            if let Ok(mut st) = shared.state.lock() {
+                st.bots
+                    .entry(bot_name.to_owned())
+                    .or_default()
+                    .record_processed(ledger_key);
+            }
+            shared.logger.log(
+                "warn",
+                "permanent_input_skipped",
+                Some(bot_name),
+                Some(&spec.actor),
+                Some(&event.room),
+                Some(event.seq),
+                Some("skipped"),
+                Some(started.elapsed().as_millis() as u64),
+                Some(&msg),
+            );
+            return EventAction::Advance;
+        }
         let paused = record_adapter_failure(shared, bot_name, spec, &msg);
         shared.logger.log(
             "error",
@@ -3396,7 +3500,8 @@ async fn process_bot_event(
                 }
                 None => {
                     // Interrupted by shutdown while sending; release permit cleanly without
-                    // tripping the relay thread failure circuit breaker.
+                    // tripping the relay thread failure circuit breaker or marking exhausted
+                    // (so reply-policy required retries remain available upon restart).
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),
                         client.call(Action::Finish {
@@ -3405,12 +3510,6 @@ async fn process_bot_event(
                         }),
                     )
                     .await;
-                    if let Ok(mut st) = shared.state.lock() {
-                        st.bots
-                            .entry(bot_name.to_owned())
-                            .or_default()
-                            .record_exhausted(ledger_key);
-                    }
                     shared.persist_state_and_status();
                     EventAction::Hold { retry_after: None }
                 }
@@ -3434,19 +3533,22 @@ async fn process_bot_event(
                 Some(Err(err)) => {
                     let detail = format!("{err:#}");
                     let missing_e2ee_key = detail.contains("missing E2EE key");
-                    // Never trip the relay's 2-failure thread circuit breaker for transient E2EE
-                    // room key rotation waiting on owner sync-keys.
+                    let is_policy_reject = err.is::<Rejected>();
+                    // Never trip the relay's 2-failure thread circuit breaker for E2EE key sync
+                    // lag or relay policy rejections (e.g., reply-policy / expired deadline).
                     let _ = tokio::time::timeout(
                         Duration::from_secs(2),
                         client.call(Action::Finish {
                             permit,
-                            failed: !missing_e2ee_key,
+                            failed: !missing_e2ee_key && !is_policy_reject,
                         }),
                     )
                     .await;
                     if let Ok(mut st) = shared.state.lock() {
                         let entry = st.bots.entry(bot_name.to_owned()).or_default();
-                        entry.record_exhausted(ledger_key);
+                        if !missing_e2ee_key {
+                            entry.record_exhausted(ledger_key);
+                        }
                         entry.last_error = Some(sanitize_detail(&detail));
                     }
                     shared.logger.log(
@@ -3464,7 +3566,13 @@ async fn process_bot_event(
                         Some(started.elapsed().as_millis() as u64),
                         Some(&detail),
                     );
-                    EventAction::Advance
+                    if missing_e2ee_key {
+                        EventAction::Hold {
+                            retry_after: Some(Duration::from_secs(5)),
+                        }
+                    } else {
+                        EventAction::Advance
+                    }
                 }
             }
         }
@@ -3533,12 +3641,6 @@ async fn process_bot_event(
                 }),
             )
             .await;
-            if let Ok(mut st) = shared.state.lock() {
-                st.bots
-                    .entry(bot_name.to_owned())
-                    .or_default()
-                    .record_exhausted(ledger_key);
-            }
             if shutdown_aborted {
                 shared.persist_state_and_status();
                 shared.logger.log(
@@ -3553,6 +3655,12 @@ async fn process_bot_event(
                     None,
                 );
                 return EventAction::Hold { retry_after: None };
+            }
+            if let Ok(mut st) = shared.state.lock() {
+                st.bots
+                    .entry(bot_name.to_owned())
+                    .or_default()
+                    .record_exhausted(ledger_key);
             }
             let paused = record_adapter_failure(shared, bot_name, spec, &last_err);
             shared.logger.log(
@@ -5066,6 +5174,193 @@ mod tests {
         tx.send_replace(true);
         daemon.await.unwrap().unwrap();
         ok_srv.abort();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn round4_exact_auth_rejection_bidi_sanitize_and_e2ee_nul_poison_pill() {
+        // R4B-5: Exact auth rejection matching unwraps JSON-quoted SDK errors and never
+        // misclassifies policy/E2EE errors containing substrings like "revoked" or "unauthorized".
+        assert!(is_auth_rejection(&anyhow::Error::new(Rejected(
+            "\"identity rejected\"".into()
+        ))));
+        assert!(is_auth_rejection(&anyhow::Error::new(Rejected(
+            "identity rejected".into()
+        ))));
+        assert!(is_auth_rejection(&anyhow::Error::new(Rejected(
+            "unknown identity".into()
+        ))));
+        assert!(!is_auth_rejection(&anyhow::Error::new(Rejected(
+            "\"reply policy denied: actor 'revoked-bot' is not allowed\"".into()
+        ))));
+        assert!(!is_auth_rejection(&anyhow::Error::new(Rejected(
+            "\"missing E2EE key for room 'unauthorized-alerts'\"".into()
+        ))));
+
+        // R4A-4: sanitize_detail strips C1 CSI and Unicode Bidi controls while preserving clean text.
+        let dirty = "ok\u{009B}31m\u{202E}숨김\nnext";
+        let clean = sanitize_detail(dirty);
+        assert!(!clean.contains('\u{009B}'));
+        assert!(!clean.contains('\u{202E}'));
+        assert!(!clean.contains('\n'));
+        assert!(clean.contains("숨김"));
+
+        // R4A-1: E2EE message whose decrypted plaintext contains NUL is treated as malformed and
+        // skipped cleanly without incrementing consecutive_failures or poisoning subsequent replies.
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        admin
+            .call(Action::Create {
+                room: "sec".into(),
+                e2ee: true,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "sec".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+        bot_client
+            .call(Action::Join { room: "sec".into() })
+            .await
+            .unwrap();
+        admin.sync_room_keys("sec").await.unwrap();
+
+        let (wh_url, wh_srv) = spawn_webhook_responder(
+            200,
+            json!({"reply": "clean reply after poison"}).to_string(),
+        )
+        .await;
+        let mut cfg = BotConfigFile::default();
+        cfg.bots.insert(
+            "bot".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["sec".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Webhook {
+                    url: wh_url,
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 10,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 1,
+            },
+        );
+        home::save(
+            &relay.home.path("bots.json"),
+            &serde_json::to_vec_pretty(&cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+
+        // Send a crafted E2EE message whose decrypted plaintext contains a NUL byte, then a clean one.
+        let keys_info = admin
+            .call(Action::Keys { room: "sec".into() })
+            .await
+            .unwrap();
+        let entry = &keys_info["wrapped_keys"][0];
+        let epoch = entry["epoch"].as_i64().unwrap();
+        let wrapped: horon_network_sdk::WrappedRoomKey =
+            serde_json::from_value(entry["wrapped"].clone()).unwrap();
+        let admin_id = relay.home.identity("admin").unwrap();
+        let (_, room_key) =
+            horon_network_crypto::unwrap_room_key(&admin_id, "sec", epoch, &wrapped).unwrap();
+        let poison_plain = serde_json::to_vec(&json!({
+            "text": "bad\0poison",
+            "link": null,
+            "attachment": null
+        }))
+        .unwrap();
+        let poison_ct = horon_network_crypto::seal_e2ee_message(
+            &room_key,
+            "sec",
+            epoch,
+            "admin",
+            "poison_cid_01",
+            None,
+            &poison_plain,
+        )
+        .unwrap();
+        admin
+            .call(Action::Send {
+                room: "sec".into(),
+                text: String::new(),
+                parent: None,
+                id: Some("poison_cid_01".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: Some(poison_ct),
+                epoch: Some(epoch),
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Send {
+                room: "sec".into(),
+                text: "clean hello".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+            })
+            .await
+            .unwrap();
+
+        let (tx, rx) = watch::channel(false);
+        let home_bg = relay.home.clone();
+        let daemon = tokio::spawn(async move {
+            run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
+        });
+
+        let mut replied = false;
+        for _ in 0..80 {
+            let hist = admin
+                .call(Action::History {
+                    room: "sec".into(),
+                    after: 0,
+                    thread: None,
+                })
+                .await
+                .unwrap();
+            if hist.as_array().unwrap().iter().any(|m| {
+                m["actor"] == "bot" && m["untrusted"]["text"] == "clean reply after poison"
+            }) {
+                replied = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            replied,
+            "bot must skip E2EE NUL poison pill without pausing and reply to clean follow-up"
+        );
+        let st = load_state(&relay.home).unwrap();
+        let rt = st.bots.get("bot").unwrap();
+        assert!(!rt.paused);
+        assert_eq!(rt.consecutive_failures, 0);
+
+        tx.send_replace(true);
+        daemon.await.unwrap().unwrap();
+        wh_srv.abort();
         relay.shutdown().await;
     }
 }

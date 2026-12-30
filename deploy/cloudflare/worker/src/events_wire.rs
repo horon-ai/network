@@ -35,6 +35,8 @@ pub const EVENTS_WS_TAG: &str = "events";
 pub const RPC_WS_TAG: &str = "rpc";
 /// Dedicated concurrent socket limit for `/v1/events` (separate from `/v1/ws`).
 pub const MAX_EVENT_SOCKETS: usize = 256;
+/// Maximum simultaneous authenticated `/v1/events` sockets per actor (prevents single-actor DoS).
+pub const MAX_EVENT_SOCKETS_PER_ACTOR: usize = 8;
 /// Cap on simultaneous unauthenticated `/v1/events` sockets waiting for handshake.
 pub const MAX_UNAUTH_EVENT_SOCKETS: usize = 32;
 /// Cap on simultaneous unauthenticated `/v1/ws` sockets waiting for first signed RPC.
@@ -125,6 +127,8 @@ impl EventSocketAttachment {
 pub struct RpcSocketAttachment {
     pub authenticated: bool,
     pub connected_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor: Option<String>,
 }
 
 impl RpcSocketAttachment {
@@ -133,14 +137,16 @@ impl RpcSocketAttachment {
         Self {
             authenticated: false,
             connected_at,
+            actor: None,
         }
     }
 
     #[must_use]
-    pub fn authenticated(connected_at: i64) -> Self {
+    pub fn authenticated(actor: String, connected_at: i64) -> Self {
         Self {
             authenticated: true,
             connected_at,
+            actor: Some(actor),
         }
     }
 
@@ -148,6 +154,50 @@ impl RpcSocketAttachment {
     pub fn is_stale_unauthenticated(&self, now_secs: i64) -> bool {
         !self.authenticated && now_secs.saturating_sub(self.connected_at) > UNAUTH_SOCKET_TTL_SECS
     }
+}
+
+/// Returns indices of oldest authenticated `/v1/events` sockets belonging to `actor` that must be
+/// evicted so adding one new socket stays within `max_per_actor`.
+pub fn select_excess_actor_sockets(
+    actor: &str,
+    attachments: &[Option<EventSocketAttachment>],
+    max_per_actor: usize,
+) -> Vec<usize> {
+    if max_per_actor == 0 {
+        return Vec::new();
+    }
+    let mut matching: Vec<(usize, i64)> = attachments
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, att)| {
+            let a = att.as_ref()?;
+            (a.authenticated && a.actor.as_deref() == Some(actor)).then_some((idx, a.connected_at))
+        })
+        .collect();
+    if matching.len() < max_per_actor {
+        return Vec::new();
+    }
+    matching.sort_by_key(|(_, ts)| *ts);
+    let drop_n = matching.len() + 1 - max_per_actor;
+    matching.into_iter().take(drop_n).map(|(i, _)| i).collect()
+}
+
+/// Returns indices of `/v1/ws` RPC sockets that must be closed with `4003` upon actor key change.
+pub fn plan_rpc_revocation_closes(
+    hint: &RpcPushHint,
+    attachments: &[Option<RpcSocketAttachment>],
+) -> Vec<usize> {
+    let RpcPushHint::ActorKeyChanged { actor } = hint else {
+        return Vec::new();
+    };
+    attachments
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, att)| {
+            let a = att.as_ref()?;
+            (a.authenticated && a.actor.as_deref() == Some(actor.as_str())).then_some(idx)
+        })
+        .collect()
 }
 
 /// Targeted push metadata extracted from an accepted RPC without modifying `store.rs`.
@@ -444,13 +494,33 @@ pub fn plan_event_directives<D: SqlDb>(
         return Ok(Vec::new());
     }
 
-    let actor_rows = db.exec("SELECT id, fingerprint FROM actors", &[])?.rows;
-    let mut current_fps = HashMap::with_capacity(actor_rows.len());
-    for row in actor_rows {
-        current_fps.insert(
-            row.col(0)?.as_str()?.to_owned(),
-            row.col(1)?.as_str()?.to_owned(),
-        );
+    let mut unique_actors: Vec<String> = Vec::new();
+    for att in sockets.iter().flatten() {
+        if att.authenticated
+            && let Some(actor) = att.actor.as_deref()
+            && !unique_actors.iter().any(|a| a == actor)
+        {
+            unique_actors.push(actor.to_owned());
+        }
+    }
+    let mut current_fps = HashMap::with_capacity(unique_actors.len());
+    if !unique_actors.is_empty() {
+        let placeholders = (1..=unique_actors.len())
+            .map(|i| format!("?{i}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!("SELECT id, fingerprint FROM actors WHERE id IN ({placeholders})");
+        let params: Vec<SqlVal> = unique_actors
+            .iter()
+            .map(|a| SqlVal::Text(a.clone()))
+            .collect();
+        let actor_rows = db.exec(&sql, &params)?.rows;
+        for row in actor_rows {
+            current_fps.insert(
+                row.col(0)?.as_str()?.to_owned(),
+                row.col(1)?.as_str()?.to_owned(),
+            );
+        }
     }
 
     let rekeyed_or_revoked = match hint {
@@ -943,5 +1013,42 @@ mod tests {
         let pk_dirs = plan_event_directives(&db, &pk_hint, &sockets, now).unwrap();
         assert_eq!(pk_dirs.len(), 1);
         assert_eq!(pk_dirs[0].0, 0);
+
+        // 6. R4B-3: Per-actor /v1/events socket cap evicts oldest excess sockets for that actor
+        // only, and /v1/ws RPC revocation closes only the target actor's sockets with 4003.
+        let mut att_list = Vec::new();
+        for i in 0..10 {
+            att_list.push(Some(EventSocketAttachment::authenticated(
+                now + i,
+                "bot".into(),
+                bot.public().fingerprint(),
+                &bot_key,
+            )));
+        }
+        att_list.push(Some(EventSocketAttachment::authenticated(
+            now,
+            "bystander".into(),
+            bystander.public().fingerprint(),
+            &bot_key,
+        )));
+        let evicted = select_excess_actor_sockets("bot", &att_list, MAX_EVENT_SOCKETS_PER_ACTOR);
+        assert_eq!(evicted, vec![0, 1, 2]);
+        assert!(
+            select_excess_actor_sockets("bot", &att_list[..7], MAX_EVENT_SOCKETS_PER_ACTOR)
+                .is_empty()
+        );
+
+        let rpc_sockets = vec![
+            Some(RpcSocketAttachment::authenticated("bot".into(), now)),
+            Some(RpcSocketAttachment::authenticated("bystander".into(), now)),
+            Some(RpcSocketAttachment::unauthenticated(now)),
+        ];
+        let rpc_closes = plan_rpc_revocation_closes(
+            &RpcPushHint::ActorKeyChanged {
+                actor: "bot".into(),
+            },
+            &rpc_sockets,
+        );
+        assert_eq!(rpc_closes, vec![0]);
     }
 }

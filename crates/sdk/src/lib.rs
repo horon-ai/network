@@ -190,13 +190,18 @@ impl Client {
         net_env: Option<(net::CaEnv, net::ProxyEnv)>,
     ) -> Result<Self> {
         horon_network_core::valid_id(&actor)?;
-        let raw_url = endpoint.url.trim_end_matches('/');
+        let raw_url = endpoint.url.trim().trim_end_matches('/');
         let transport = if let Some(socket) = raw_url.strip_prefix("unix:") {
             #[cfg(unix)]
             {
+                use std::path::Component;
                 ensure!(
-                    socket.starts_with('/') && !socket.chars().any(char::is_control),
-                    "use an absolute socket path"
+                    socket.starts_with('/')
+                        && !socket.chars().any(char::is_control)
+                        && !std::path::Path::new(socket)
+                            .components()
+                            .any(|c| matches!(c, Component::ParentDir)),
+                    "use an absolute socket path without `..`"
                 );
                 let http = net::local_http_client_builder()
                     .redirect(reqwest::redirect::Policy::none())
@@ -219,13 +224,14 @@ impl Client {
                 !endpoint.url.chars().any(char::is_control),
                 "relay URL must not contain control characters"
             );
-            if let Some((_, rest)) = raw_url.split_once("://") {
-                let authority = rest.split('/').next().unwrap_or(rest);
-                ensure!(
-                    !authority.contains('@'),
-                    "use a relay URL without credentials or userinfo"
-                );
-            }
+            let Some((_, rest)) = raw_url.split_once("://") else {
+                bail!("relay URL must include scheme://host");
+            };
+            let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
+            ensure!(
+                !authority.contains('@'),
+                "use a relay URL without credentials or userinfo"
+            );
             let url = reqwest::Url::parse(raw_url)?;
             ensure!(
                 matches!(url.scheme(), "http" | "https" | "ws" | "wss")
@@ -783,8 +789,17 @@ impl Client {
                         })();
                         match decrypted {
                             Some(plain_json) => {
-                                row["untrusted"] = plain_json;
-                                row["decrypted"] = Value::Bool(true);
+                                let invalid_text = plain_json["text"]
+                                    .as_str()
+                                    .is_some_and(|t| t.len() > 8192 || t.contains('\0'));
+                                if invalid_text {
+                                    row["decrypted"] = Value::Bool(false);
+                                    row["decrypt_error"] =
+                                        Value::String("malformed_ciphertext".to_owned());
+                                } else {
+                                    row["untrusted"] = plain_json;
+                                    row["decrypted"] = Value::Bool(true);
+                                }
                             }
                             None => {
                                 row["decrypted"] = Value::Bool(false);
