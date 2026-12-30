@@ -389,7 +389,7 @@ impl Client {
         }))
     }
 
-    pub async fn call(&self, mut action: Action) -> Result<Value> {
+    pub async fn call(&self, action: Action) -> Result<Value> {
         match action {
             Action::Create { ref room, e2ee } => {
                 let room_name = room.clone();
@@ -448,69 +448,148 @@ impl Client {
                 Ok(out)
             }
             Action::Send {
-                ref room,
-                ref mut text,
+                room,
+                text,
                 parent,
-                ref mut id,
-                permit: _,
-                ref mut link,
-                ref mut attachment,
-                ref mut ciphertext,
+                mut id,
+                permit,
+                link,
+                attachment,
+                ciphertext,
+                epoch,
             } => {
                 let client_id = id.get_or_insert_with(random_id).clone();
-                if ciphertext.is_none() {
-                    let known = self.e2ee.lock().await.room_mode.get(room).copied();
-                    let (is_e2ee, fresh_sync) = match known {
-                        Some(flag) => (flag, None),
-                        None => {
-                            let synced = self.sync_room_keys(room).await?;
-                            let flag = synced["e2ee"].as_bool().unwrap_or(false);
-                            (flag, Some(synced))
-                        }
+                if ciphertext.is_some() {
+                    return self
+                        .raw_call(Action::Send {
+                            room,
+                            text,
+                            parent,
+                            id,
+                            permit,
+                            link,
+                            attachment,
+                            ciphertext,
+                            epoch,
+                        })
+                        .await;
+                }
+                let (known_mode, cached_key) = {
+                    let cache = self.e2ee.lock().await;
+                    let mode = cache.room_mode.get(&room).copied();
+                    let pair = if mode == Some(true) {
+                        cache.room_epoch.get(&room).copied().and_then(|ep| {
+                            cache
+                                .keys
+                                .get(&room)
+                                .and_then(|epochs| epochs.get(&ep))
+                                .map(|k| (ep, Zeroizing::new(**k)))
+                        })
+                    } else {
+                        None
                     };
-                    if is_e2ee {
-                        validate_plaintext_fields(text, link.as_deref(), attachment.as_deref())?;
-                        // Reuse the initial sync on cold clients; otherwise refresh so newly joined
-                        // members receive wrapped epoch keys before sending.
-                        let synced = match fresh_sync {
-                            Some(already) => already,
-                            None => self.sync_room_keys(room).await?,
-                        };
-                        let epoch = synced["epoch"].as_i64().unwrap_or(1);
-                        let key = {
+                    (mode, pair)
+                };
+                let (is_e2ee, mut active_key) = match (known_mode, cached_key) {
+                    (Some(false), _) => (false, None),
+                    (Some(true), Some(pair)) => (true, Some(pair)),
+                    _ => {
+                        let synced = self.sync_room_keys(&room).await?;
+                        let flag = synced["e2ee"].as_bool().unwrap_or(false);
+                        let pair = if flag {
+                            let ep = synced["epoch"].as_i64().unwrap_or(1);
                             let cache = self.e2ee.lock().await;
                             cache
                                 .keys
-                                .get(room)
-                                .and_then(|epochs| epochs.get(&epoch))
-                                .map(|k| Zeroizing::new(**k))
-                        }
-                        .ok_or_else(|| {
-                            anyhow::Error::new(Rejected(format!(
-                                "missing E2EE key for room '{room}' epoch {epoch}; ask the room owner to run sync-keys"
-                            )))
-                        })?;
-                        let plain = Zeroizing::new(serde_json::to_vec(&json!({
-                            "text": text,
-                            "link": link,
-                            "attachment": attachment
-                        }))?);
-                        let ct = seal_e2ee_message(
-                            &key,
+                                .get(&room)
+                                .and_then(|epochs| epochs.get(&ep))
+                                .map(|k| (ep, Zeroizing::new(**k)))
+                        } else {
+                            None
+                        };
+                        (flag, pair)
+                    }
+                };
+                if !is_e2ee {
+                    return self
+                        .raw_call(Action::Send {
                             room,
-                            epoch,
-                            &self.actor,
-                            &client_id,
+                            text,
                             parent,
-                            &plain,
-                        )?;
-                        text.clear();
-                        *link = None;
-                        *attachment = None;
-                        *ciphertext = Some(ct);
+                            id,
+                            permit,
+                            link,
+                            attachment,
+                            ciphertext: None,
+                            epoch: None,
+                        })
+                        .await;
+                }
+                validate_plaintext_fields(&text, link.as_deref(), attachment.as_deref())?;
+                let plain = Zeroizing::new(serde_json::to_vec(&json!({
+                    "text": text,
+                    "link": link,
+                    "attachment": attachment
+                }))?);
+                let mut retried = false;
+                loop {
+                    let (send_epoch, key) = match active_key.take() {
+                        Some(pair) => pair,
+                        None => {
+                            let synced = self.sync_room_keys(&room).await?;
+                            let ep = synced["epoch"].as_i64().unwrap_or(1);
+                            let k = {
+                                let cache = self.e2ee.lock().await;
+                                cache
+                                    .keys
+                                    .get(&room)
+                                    .and_then(|epochs| epochs.get(&ep))
+                                    .map(|k| Zeroizing::new(**k))
+                            }
+                            .ok_or_else(|| {
+                                anyhow::Error::new(Rejected(format!(
+                                    "missing E2EE key for room '{room}' epoch {ep}; ask the room owner to run sync-keys"
+                                )))
+                            })?;
+                            (ep, k)
+                        }
+                    };
+                    let ct = seal_e2ee_message(
+                        &key,
+                        &room,
+                        send_epoch,
+                        &self.actor,
+                        &client_id,
+                        parent,
+                        &plain,
+                    )?;
+                    let attempt = self
+                        .raw_call(Action::Send {
+                            room: room.clone(),
+                            text: String::new(),
+                            parent,
+                            id: Some(client_id.clone()),
+                            permit: permit.clone(),
+                            link: None,
+                            attachment: None,
+                            ciphertext: Some(ct),
+                            epoch: Some(send_epoch),
+                        })
+                        .await;
+                    match attempt {
+                        Ok(out) => return Ok(out),
+                        Err(err)
+                            if !retried
+                                && err
+                                    .downcast_ref::<Rejected>()
+                                    .is_some_and(|r| r.0.contains("E2EE key sync required")) =>
+                        {
+                            retried = true;
+                            continue;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
-                self.raw_call(action).await
             }
             Action::History { ref room, .. } => {
                 let room_name = room.clone();

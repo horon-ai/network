@@ -99,6 +99,7 @@ async fn dispatch(
                     link: None,
                     attachment: None,
                     ciphertext: None,
+                    epoch: None,
                 },
                 Operation::SyncKeys { .. } => unreachable!(),
             };

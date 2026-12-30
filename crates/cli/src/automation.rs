@@ -27,6 +27,7 @@ fn response(room: String, parent: i64, text: String, permit: String) -> Action {
         link: None,
         attachment: None,
         ciphertext: None,
+        epoch: None,
     }
 }
 pub async fn adapter(
@@ -243,6 +244,7 @@ pub async fn demo(home: &Home, first: &str, second: &str) -> Result<Value> {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await?["seq"]
         .as_i64()

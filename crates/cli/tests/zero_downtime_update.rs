@@ -405,6 +405,7 @@ async fn live_zero_downtime_update_and_manual_rollback_preserve_traffic() {
                     link: None,
                     attachment: None,
                     ciphertext: None,
+                    epoch: None,
                 })
                 .await
                 .unwrap_or_else(|e| panic!("HTTP send {i} failed during handover: {e:#}"));

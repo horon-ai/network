@@ -371,6 +371,7 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
             link: Some("https://secret.horon.example/spec".into()),
             attachment: Some("blueprint.pdf".into()),
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -404,6 +405,7 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -438,6 +440,7 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -586,6 +589,7 @@ async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -624,6 +628,7 @@ async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -777,6 +782,7 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -802,6 +808,7 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -816,7 +823,8 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
     assert_eq!(admin_hist[1]["decrypted"], true);
     assert_eq!(admin_hist[1]["untrusted"]["text"], dm_secret_2);
 
-    // Cold E2EE client sends with a single Keys sync (Metrics + Keys + Send = +3 requests, not +4).
+    // Cold E2EE client sends with a single Keys sync (Metrics + Keys + Send = +3 requests),
+    // and warm subsequent E2EE sends complete in 1 RPC (Metrics + Send = +2 requests).
     let cold_alice = Client::new(
         endpoint,
         "alice".into(),
@@ -828,7 +836,7 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
         .unwrap();
     cold_alice
         .call(Action::Send {
-            room,
+            room: room.clone(),
             text: "cold-client-single-sync".into(),
             parent: Some(1),
             id: Some("dm-e2ee-3".into()),
@@ -836,16 +844,39 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
-    let reqs_after = admin.call(Action::Metrics).await.unwrap()["requests"]
+    let reqs_after_cold = admin.call(Action::Metrics).await.unwrap()["requests"]
         .as_i64()
         .unwrap();
     assert_eq!(
-        reqs_after - reqs_before,
+        reqs_after_cold - reqs_before,
         3,
         "cold E2EE send must not duplicate sync_room_keys"
+    );
+    cold_alice
+        .call(Action::Send {
+            room,
+            text: "warm-client-one-rpc".into(),
+            parent: Some(1),
+            id: Some("dm-e2ee-4".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    let reqs_after_warm = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        reqs_after_warm - reqs_after_cold,
+        2,
+        "warm E2EE send should complete in 1 RPC without redundant Keys sync"
     );
 
     // Opening a plaintext DM with Bob and later asking for `--e2ee` fails closed.
@@ -877,6 +908,7 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
                 link: Some("https://horon.ai/path\\escape".into()),
                 attachment: None,
                 ciphertext: None,
+                epoch: None,
             })
             .await
             .is_err()
@@ -897,6 +929,7 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap_err();
@@ -977,6 +1010,7 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
         link: None,
         attachment: None,
         ciphertext: None,
+        epoch: None,
     })
     .await
     .unwrap();
@@ -1011,6 +1045,7 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -1052,6 +1087,7 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         })
         .await
         .unwrap();
@@ -1069,6 +1105,36 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
     assert_eq!(
         alice_after_owner_rekey[2]["untrusted"]["text"],
         "zoe-msg-3-rekeyed"
+    );
+
+    // Warm Aaron (still caching stale epoch 1) automatically syncs epoch 2 on send and succeeds.
+    aaron
+        .call(Action::Send {
+            room: "zoe-vault".into(),
+            text: "aaron-auto-resync-epoch-2".into(),
+            parent: None,
+            id: Some("aaron-e2".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap();
+    let zoe_after_aaron = zoe_v2
+        .call(Action::History {
+            room: "zoe-vault".into(),
+            after: 3,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(zoe_after_aaron[0]["epoch"], 2);
+    assert_eq!(zoe_after_aaron[0]["decrypted"], true);
+    assert_eq!(
+        zoe_after_aaron[0]["untrusted"]["text"],
+        "aaron-auto-resync-epoch-2"
     );
 
     admin.call(Action::Shutdown).await.unwrap();

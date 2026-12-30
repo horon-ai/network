@@ -290,6 +290,7 @@ fn bench_core() -> Result<Vec<Metric>> {
             link: None,
             attachment: None,
             ciphertext: None,
+            epoch: None,
         },
     )?["seq"]
         .as_i64()
@@ -310,6 +311,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 link: None,
                 attachment: None,
                 ciphertext: None,
+                epoch: None,
             },
         )?;
         black_box(res);
@@ -336,6 +338,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 link: None,
                 attachment: None,
                 ciphertext: None,
+                epoch: None,
             },
         )?;
     }
@@ -396,6 +399,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 link: None,
                 attachment: None,
                 ciphertext: None,
+                epoch: None,
             },
         )?["seq"]
             .as_i64()
@@ -416,6 +420,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                     link: None,
                     attachment: None,
                     ciphertext: None,
+                    epoch: None,
                 },
             )?;
         }
@@ -466,6 +471,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                     link: None,
                     attachment: None,
                     ciphertext: None,
+                    epoch: None,
                 },
             )?;
             echo_samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);
@@ -627,6 +633,7 @@ async fn bench_sdk() -> Result<Vec<Metric>> {
                     link: None,
                     attachment: None,
                     ciphertext: None,
+                    epoch: None,
                 })
                 .await?,
         );
@@ -646,6 +653,7 @@ async fn bench_sdk() -> Result<Vec<Metric>> {
                     link: None,
                     attachment: None,
                     ciphertext: None,
+                    epoch: None,
                 })
                 .await?,
         );
