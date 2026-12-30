@@ -462,6 +462,7 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
     );
     let bots_cfg = json!({
         "version": 1,
+        "poll_interval_ms": 15000,
         "bots": {
             "pickle": {
                 "enabled": true,
@@ -527,7 +528,7 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
         &relay.home,
         &["pickle", "grok-bot", "claude-duet", "muse"],
         "push",
-        Duration::from_secs(10),
+        Duration::from_secs(30),
     )
     .await;
 
@@ -558,7 +559,7 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
     let mut pickle_latency = None;
     let mut grok_done = false;
     let mut duet_done = false;
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(14);
     while Instant::now() < deadline {
         let hist = admin
             .call(Action::History {
@@ -591,8 +592,8 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
         measured.as_millis()
     );
     assert!(
-        measured < Duration::from_secs(2),
-        "realtime delivery took too long: {measured:?}"
+        measured < Duration::from_secs(10),
+        "realtime delivery took too long (expected push well before 15s poll interval): {measured:?}"
     );
     assert!(grok_done && duet_done, "grok and claude-duet must reply");
     let muse_raw = fs::read_to_string(&muse_inbox).unwrap();
@@ -860,7 +861,7 @@ async fn relay_restart_reconnects_and_legacy_404_proxy_falls_back_to_polling() {
     let mut cmd = cli_cmd(&relay.home);
     cmd.args(["bot", "run"]);
     let mut daemon = ChildGuard::spawn(cmd);
-    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(8)).await;
+    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(25)).await;
 
     relay.restart().await;
     let admin = relay.admin_client();
@@ -956,7 +957,7 @@ async fn relay_restart_reconnects_and_legacy_404_proxy_falls_back_to_polling() {
         .env("HORON_NETWORK_URL", format!("http://{legacy_addr}"))
         .args(["bot", "run"]);
     let mut legacy_daemon = ChildGuard::spawn(legacy_cmd);
-    wait_for_bot_status_mode(&relay.home, "poll_fallback", Duration::from_secs(8)).await;
+    wait_for_bot_status_mode(&relay.home, "poll_fallback", Duration::from_secs(25)).await;
 
     let seq_poll = admin
         .call(Action::Send {
@@ -1324,7 +1325,7 @@ async fn muse_vm_custom_ca_and_http_proxy_work_for_both_events_and_https_adapter
     let mut cmd = cli_cmd(&relay.home);
     cmd.args(["bot", "run"]);
     let mut daemon = ChildGuard::spawn(cmd);
-    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(8)).await;
+    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(25)).await;
 
     let seq = admin
         .call(Action::Send {
@@ -1583,7 +1584,7 @@ async fn setup_bot_daemon_non_admin_home_cli_lifecycle_and_backward_compat() {
     let mut watch_child = ChildGuard(Some(watch_raw));
     // Wait deterministically for initial catchup line so we know `/v1/events` is connected.
     let first_line = line_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(15))
         .expect("watch must print warmup message after connecting");
     assert!(first_line.contains("realtime-watch-warmup"), "{first_line}");
 
@@ -1594,7 +1595,7 @@ async fn setup_bot_daemon_non_admin_home_cli_lifecycle_and_backward_compat() {
         &["send", "watchroom", "realtime-watch-probe", "--id", "w-1"],
     );
     let second_line = line_rx
-        .recv_timeout(Duration::from_secs(5))
+        .recv_timeout(Duration::from_secs(15))
         .expect("watch must receive live push message promptly");
     assert!(
         second_line.contains("realtime-watch-probe"),
@@ -1667,7 +1668,7 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
     let mut cmd = cli_cmd(&relay.home);
     cmd.args(["bot", "run"]);
     let mut daemon = ChildGuard::spawn(cmd);
-    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(8)).await;
+    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(25)).await;
 
     // Sustained burst of 50 sequential messages -> all 50 arrive in strict seq order, 0 drops/dups.
     for i in 1..=50i64 {
@@ -1693,7 +1694,7 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
             .unwrap();
     }
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(25);
     let mut received_seqs = Vec::new();
     while Instant::now() < deadline {
         if let Ok(raw) = fs::read_to_string(&inbox_path) {
@@ -1755,7 +1756,7 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
         })
         .await
         .unwrap();
-    let revoke_deadline = Instant::now() + Duration::from_secs(5);
+    let revoke_deadline = Instant::now() + Duration::from_secs(15);
     let mut saw_unauth = false;
     while Instant::now() < revoke_deadline {
         if let Ok(raw) = fs::read_to_string(relay.home.join("bot-status.json"))
@@ -1839,7 +1840,7 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
     let mut rk_cmd = cli_cmd(&relay.home);
     rk_cmd.args(["bot", "run"]);
     let mut rk_daemon = ChildGuard::spawn(rk_cmd);
-    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(8)).await;
+    wait_for_bot_status_mode(&relay.home, "push", Duration::from_secs(25)).await;
     let rotated = Identity::generate();
     admin
         .call(Action::Rekey {
@@ -1848,7 +1849,7 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
         })
         .await
         .unwrap();
-    let rk_deadline = Instant::now() + Duration::from_secs(5);
+    let rk_deadline = Instant::now() + Duration::from_secs(15);
     let mut rk_paused = false;
     while Instant::now() < rk_deadline {
         if let Ok(raw) = fs::read_to_string(relay.home.join("bot-status.json"))

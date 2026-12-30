@@ -1483,8 +1483,9 @@ mod tests {
         };
         let out = install_service(&home_with_bin, &auto_opts).unwrap();
         let rendered = fs::read_to_string(out["manifest"].as_str().unwrap()).unwrap();
+        let expected_bin = installed_bin.to_string_lossy().replace('\\', "\\\\");
         assert!(
-            rendered.contains(&installed_bin.to_string_lossy().into_owned()),
+            rendered.contains(&expected_bin),
             "service manifest should prefer <home>/bin/horon-network: {rendered}"
         );
 
