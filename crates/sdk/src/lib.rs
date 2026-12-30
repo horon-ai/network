@@ -1,4 +1,5 @@
 //! A pinned relay and a signing identity are sufficient for all transports.
+pub mod net;
 mod relay;
 use anyhow::{Context, Result, bail, ensure};
 use futures_util::{SinkExt, StreamExt};
@@ -13,17 +14,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
-    net::TcpStream,
     sync::Mutex,
     time::{Instant, timeout},
 };
-use tokio_tungstenite::{
-    MaybeTlsStream, WebSocketStream, connect_async_with_config,
-    tungstenite::{Message, protocol::WebSocketConfig},
-};
+use tokio_tungstenite::tungstenite::{Message, protocol::WebSocketConfig};
 
 pub const MAX_PACKET: usize = 256 * 1024;
 const MAX_REPLY: usize = 2 * 1024 * 1024;
@@ -52,7 +50,7 @@ impl std::fmt::Display for Rejected {
 }
 impl std::error::Error for Rejected {}
 
-type WsStream = WebSocketStream<MaybeTlsStream<TcpStream>>;
+type WsStream = net::WsStream;
 
 struct WsConn {
     stream: WsStream,
@@ -66,6 +64,8 @@ enum Transport {
     },
     Ws {
         ws_url: String,
+        tls: Option<Arc<rustls::ClientConfig>>,
+        proxy: Option<reqwest::Url>,
         conn: Mutex<Option<Box<WsConn>>>,
     },
 }
@@ -139,7 +139,41 @@ pub struct Client {
     e2ee: Mutex<E2eeCache>,
 }
 impl Client {
+    /// Creates a relay client using standard process CA overrides, OS native roots, and proxy rules.
     pub fn new(endpoint: Endpoint, actor: String, identity: Identity) -> Result<Self> {
+        Self::new_with_env(
+            endpoint,
+            actor,
+            identity,
+            net::CaEnv::from_process(),
+            net::ProxyEnv::from_process(),
+        )
+    }
+
+    /// Creates a relay client with explicit CA and proxy environments instead of reading process env.
+    pub fn new_with_env(
+        endpoint: Endpoint,
+        actor: String,
+        identity: Identity,
+        ca_env: net::CaEnv,
+        proxy_env: net::ProxyEnv,
+    ) -> Result<Self> {
+        Self::build(endpoint, actor, identity, Some((ca_env, proxy_env)))
+    }
+
+    /// Creates a direct relay client bypassing all proxy environment variables.
+    ///
+    /// Intended for local loopback daemon control IPC and Unix sockets.
+    pub fn new_direct(endpoint: Endpoint, actor: String, identity: Identity) -> Result<Self> {
+        Self::build(endpoint, actor, identity, None)
+    }
+
+    fn build(
+        endpoint: Endpoint,
+        actor: String,
+        identity: Identity,
+        net_env: Option<(net::CaEnv, net::ProxyEnv)>,
+    ) -> Result<Self> {
         horon_network_core::valid_id(&actor)?;
         let raw_url = endpoint.url.trim_end_matches('/');
         let transport = if let Some(socket) = raw_url.strip_prefix("unix:") {
@@ -149,8 +183,7 @@ impl Client {
                     socket.starts_with('/') && !socket.chars().any(char::is_control),
                     "use an absolute socket path"
                 );
-                let http = reqwest::Client::builder()
-                    .no_proxy()
+                let http = net::local_http_client_builder()
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(CONNECT_TIMEOUT)
                     .pool_idle_timeout(POOL_IDLE_TIMEOUT)
@@ -179,13 +212,36 @@ impl Client {
                 "use a relay URL with a host and without credentials, backslashes, query or fragment"
             );
             if matches!(url.scheme(), "ws" | "wss") {
+                let (tls, proxy) = match net_env {
+                    Some((ca_env, proxy_env)) => {
+                        let proxy = net::resolve_proxy(&url, &proxy_env)?;
+                        let tls = Arc::new(net::build_tls_config(&ca_env)?);
+                        (Some(tls), proxy)
+                    }
+                    None => {
+                        let tls = if url.scheme() == "wss" {
+                            Some(Arc::new(net::build_tls_config(&net::CaEnv::default())?))
+                        } else {
+                            None
+                        };
+                        (tls, None)
+                    }
+                };
                 Transport::Ws {
                     ws_url: format!("{raw_url}/v1/ws"),
+                    tls,
+                    proxy,
                     conn: Mutex::new(None),
                 }
             } else {
-                let http = reqwest::Client::builder()
-                    .no_proxy()
+                let builder = match net_env {
+                    Some((ca_env, proxy_env)) => {
+                        let proxy = net::resolve_proxy(&url, &proxy_env)?;
+                        net::http_client_builder_for_proxy(&ca_env, proxy)?
+                    }
+                    None => net::local_http_client_builder(),
+                };
+                let http = builder
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(CONNECT_TIMEOUT)
                     .pool_idle_timeout(POOL_IDLE_TIMEOUT)
@@ -731,7 +787,12 @@ impl Client {
     }
     async fn exchange(&self, payload: Vec<u8>) -> Result<Vec<u8>> {
         match &self.transport {
-            Transport::Ws { ws_url, conn } => {
+            Transport::Ws {
+                ws_url,
+                tls,
+                proxy,
+                conn,
+            } => {
                 let mut guard = conn.lock().await;
                 let mut ws = match guard.take() {
                     Some(cached) if cached.last_used.elapsed() < WS_IDLE_REUSE => cached.stream,
@@ -739,8 +800,14 @@ impl Client {
                         let config = WebSocketConfig::default()
                             .max_frame_size(Some(MAX_REPLY))
                             .max_message_size(Some(MAX_REPLY));
-                        let (ws, _) = connect_async_with_config(ws_url, Some(config), true).await?;
-                        ws
+                        net::connect_websocket_with_parts(
+                            ws_url,
+                            config,
+                            tls.clone(),
+                            proxy.as_ref(),
+                            CONNECT_TIMEOUT,
+                        )
+                        .await?
                     }
                 };
                 ws.send(Message::Binary(payload.into())).await?;
