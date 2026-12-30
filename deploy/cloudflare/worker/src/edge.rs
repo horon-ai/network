@@ -121,12 +121,9 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
         (Method::Post, "/v1/rpc") | (Method::Get, "/v1/ws") => {
             let namespace = env.durable_object("HORON_RELAY")?;
             let stub = namespace.get_by_name(&relay_object_name(&env))?;
-            let resp = stub.fetch_with_request(req).await?;
-            if resp.status_code() == 101 {
-                Ok(resp)
-            } else {
-                with_security_headers(resp)
-            }
+            // Responses from Durable Object stubs have immutable headers; RelayObject
+            // attaches security headers before returning non-101 responses.
+            stub.fetch_with_request(req).await
         }
         _ => with_security_headers(Response::error("not found", 404)?),
     }
@@ -229,14 +226,14 @@ impl DurableObject for RelayObject {
             (Method::Post, "/v1/rpc") => {
                 let bytes = req.bytes().await?;
                 if bytes.len() > MAX_PACKET {
-                    return Response::error("payload too large", 413);
+                    return with_security_headers(Response::error("payload too large", 413)?);
                 }
                 match self.process_packet(&bytes) {
                     Ok((reply, event)) => {
                         emit_audit_event(&self.env, event).await;
-                        Response::from_bytes(reply)
+                        with_security_headers(Response::from_bytes(reply)?)
                     }
-                    Err(_) => Response::error("bad request", 400),
+                    Err(_) => with_security_headers(Response::error("bad request", 400)?),
                 }
             }
             (Method::Get, "/v1/ws") => {
@@ -246,7 +243,10 @@ impl DurableObject for RelayObject {
                     .unwrap_or_default()
                     .to_ascii_lowercase();
                 if upgrade != "websocket" {
-                    return Response::error("expected websocket upgrade", 426);
+                    return with_security_headers(Response::error(
+                        "expected websocket upgrade",
+                        426,
+                    )?);
                 }
                 let pair = WebSocketPair::new()?;
                 self.state.accept_web_socket(&pair.server);
@@ -256,7 +256,12 @@ impl DurableObject for RelayObject {
                 let now = now_secs();
                 let secrets = match self.ensure_ready() {
                     Ok(s) => s,
-                    Err(_) => return Response::error("relay secrets not configured", 503),
+                    Err(_) => {
+                        return with_security_headers(Response::error(
+                            "relay secrets not configured",
+                            503,
+                        )?);
+                    }
                 };
                 let db = DoSqlDb::new(&self.state);
                 let store = CloudflareStore::initialized(&db, *secrets.store_key);
@@ -270,13 +275,13 @@ impl DurableObject for RelayObject {
                         backup_key = Some(key);
                     }
                 }
-                Response::from_json(&json!({
+                with_security_headers(Response::from_json(&json!({
                     "ok": true,
                     "pruned_replays": pruned,
                     "backup_key": backup_key,
-                }))
+                }))?)
             }
-            _ => Response::error("not found", 404),
+            _ => with_security_headers(Response::error("not found", 404)?),
         }
     }
 
