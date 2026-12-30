@@ -3,6 +3,11 @@ set -eu
 
 HOME_DIR="${HORON_NETWORK_HOME:-${RAILWAY_VOLUME_MOUNT_PATH:-/data}}"
 
+if [ -L "$HOME_DIR" ]; then
+    echo "[horon-network] Error: data directory '${HOME_DIR}' must not be a symlink." >&2
+    exit 1
+fi
+
 # Platforms such as Railway mount volumes owned by root unless RAILWAY_RUN_UID=0 is set.
 # When explicitly started as root, fix mount ownership and immediately drop to UID 10001
 # so horon-network itself never runs as root.

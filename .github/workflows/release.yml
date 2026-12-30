@@ -155,11 +155,6 @@ jobs:
           pattern: binary-*
           path: dist
           merge-multiple: true
-      - name: Write SHA256SUMS
-        working-directory: dist
-        run: |
-          sha256sum horon-network-* > SHA256SUMS
-          sha256sum --check --strict SHA256SUMS
       - name: Generate and optionally sign release manifest
         working-directory: dist
         env:
@@ -210,6 +205,19 @@ jobs:
               --public-out release-signing-key.pub.json
             rm -f "$key_file"
           fi
+      - name: Write SHA256SUMS
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          files=(horon-network-* release-manifest.unsigned.json)
+          if [[ -f release-manifest.json ]]; then
+            files+=(release-manifest.json)
+          fi
+          if [[ -f release-signing-key.pub.json ]]; then
+            files+=(release-signing-key.pub.json)
+          fi
+          sha256sum "${files[@]}" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
       - name: Attest build provenance
         id: provenance
         uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
