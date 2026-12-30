@@ -2699,9 +2699,33 @@ mod tests {
             now + 10,
         );
         assert_eq!(after_role_remove["result"]["epoch"], 1);
-        assert_eq!(after_role_remove["result"]["e2ee"], false);
+        assert_eq!(after_role_remove["result"]["e2ee"], true);
+        // Non-E2EE rooms short-circuit `Keys` without fetching member public keys or room_keys.
+        sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Create {
+                room: "plain-keys".into(),
+                e2ee: false,
+            },
+            now + 10,
+        );
+        let (plain_keys, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Keys {
+                room: "plain-keys".into(),
+            },
+            now + 10,
+        );
+        assert_eq!(plain_keys["result"]["e2ee"], false);
+        assert_eq!(plain_keys["result"]["members"].as_array().unwrap().len(), 0);
         assert_eq!(
-            after_role_remove["result"]["members"]
+            plain_keys["result"]["wrapped_keys"]
                 .as_array()
                 .unwrap()
                 .len(),
