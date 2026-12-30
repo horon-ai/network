@@ -669,7 +669,25 @@ async fn unauthenticated_websocket_ping_flood_is_disconnected_without_exhausting
     )
     .unwrap();
     assert!(ws_client.call(Action::Rooms).await.unwrap().is_array());
+
+    // Open an active WebSocket before Shutdown and verify it receives RFC 6455 Close 1012.
+    let (mut ws_restart, _) = connect_async(format!("ws://{addr}/v1/ws")).await.unwrap();
     ws_client.call(Action::Shutdown).await.unwrap();
+    let close_code = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(item) = ws_restart.next().await {
+            if let Ok(Message::Close(Some(frame))) = item {
+                return Some(u16::from(frame.code));
+            }
+        }
+        None
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        close_code,
+        Some(1012),
+        "relay shutdown should send WebSocket close code 1012 (service restart)"
+    );
     task.await.unwrap().unwrap();
 }
 

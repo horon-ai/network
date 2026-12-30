@@ -642,6 +642,47 @@ fn plugin_adapter_and_mcp_skill_and_tool_calls_enforce_policy() {
 
     drop(stdin);
     assert!(child.wait().unwrap().success());
+
+    // Non-object CLI tool arguments and non-positive skill parent fail before spending a turn permit.
+    let remaining_for = |root: i64| -> i64 {
+        n.ok(&["status", "work"])
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["root"] == root)
+            .unwrap()["remaining"]
+            .as_i64()
+            .unwrap()
+    };
+    let before = remaining_for(r4);
+    let bad_tool_args = n
+        .cmd()
+        .args([
+            "--as",
+            "omp",
+            "tool",
+            "work",
+            &r4.to_string(),
+            "peer",
+            "rooms",
+            "123",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_tool_args.status.success());
+    assert_eq!(
+        remaining_for(r4),
+        before,
+        "non-object tool arguments must fail before reserving a non-refundable turn"
+    );
+    let bad_skill_parent = n
+        .cmd()
+        .args([
+            "--as", "omp", "skill", "run", "work", "0", "tidy", &version, "hi",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_skill_parent.status.success());
 }
 
 #[test]

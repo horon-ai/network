@@ -142,11 +142,36 @@ fn replay_restart_and_restore_fail_closed() {
     let mut db = Store::load(&back, [17; 32]).unwrap();
     db.quarantine(&key("admin")).unwrap();
     assert!(db.apply(&key("admin"), req(), 106).is_err());
+    let shared = call(
+        &mut db,
+        "admin",
+        106,
+        json!({"op":"share","room":"design","manifest":horon_network_adapters::Skill::template("tidy").unwrap()}),
+    )
+    .unwrap();
+    let digest = shared["digest"].as_str().unwrap().to_owned();
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            106,
+            json!({"op":"install_skill","agent":"bot0","digest":digest}),
+        )
+        .is_err(),
+        "quarantined agent must not be granted skills before rekey"
+    );
     call(
         &mut db,
         "admin",
         106,
         json!({"op":"rekey","id":"bot0","fingerprint":key("bot0")}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        106,
+        json!({"op":"install_skill","agent":"bot0","digest":digest}),
     )
     .unwrap();
     assert!(call(&mut db, "bot0", 107, claim(1)).is_err());
