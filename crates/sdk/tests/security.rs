@@ -983,7 +983,7 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
 
     // Simulate a fresh CLI process for Zoe (empty in-memory key cache) adding Aaron later.
     let zoe_restarted = Client::new(
-        endpoint,
+        endpoint.clone(),
         "zoe".into(),
         serde_json::from_slice(&zoe_bytes).unwrap(),
     )
@@ -1030,6 +1030,46 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
         assert_eq!(hist[1]["decrypted"], true);
         assert_eq!(hist[1]["untrusted"]["text"], "zoe-msg-2");
     }
+
+    // Rekeying the room owner invalidates warm member caches for old owner keys and cleanly
+    // transitions warm clients to epoch-2 keys signed by the owner's new identity.
+    let zoe_v2_id = Identity::generate();
+    admin
+        .call(Action::Rekey {
+            id: "zoe".into(),
+            fingerprint: zoe_v2_id.public().fingerprint(),
+        })
+        .await
+        .unwrap();
+    let zoe_v2 = Client::new(endpoint, "zoe".into(), zoe_v2_id).unwrap();
+    zoe_v2
+        .call(Action::Send {
+            room: "zoe-vault".into(),
+            text: "zoe-msg-3-rekeyed".into(),
+            parent: None,
+            id: Some("z3".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    let alice_after_owner_rekey = alice
+        .call(Action::History {
+            room: "zoe-vault".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_after_owner_rekey[0]["decrypted"], false);
+    assert_eq!(alice_after_owner_rekey[2]["epoch"], 2);
+    assert_eq!(alice_after_owner_rekey[2]["decrypted"], true);
+    assert_eq!(
+        alice_after_owner_rekey[2]["untrusted"]["text"],
+        "zoe-msg-3-rekeyed"
+    );
 
     admin.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();

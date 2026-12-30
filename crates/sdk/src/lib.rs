@@ -74,9 +74,10 @@ enum Transport {
 struct E2eeCache {
     room_mode: HashMap<String, bool>,
     room_epoch: HashMap<String, i64>,
-    keys: HashMap<(String, i64), Zeroizing<[u8; 32]>>,
+    room_owner_fp: HashMap<String, String>,
+    keys: HashMap<String, HashMap<i64, Zeroizing<[u8; 32]>>>,
     /// Past epochs (`epoch < current_epoch`) verified unavailable after a key sync.
-    unavailable_past_epochs: HashSet<(String, i64)>,
+    unavailable_past_epochs: HashMap<String, HashSet<i64>>,
 }
 
 /// Actions safe to retry once on a transient handover reset without causing duplicates.
@@ -239,22 +240,43 @@ impl Client {
             .context("missing room owner fingerprint")?;
 
         let mut loaded = 0usize;
-        if let Some(entries) = info["wrapped_keys"].as_array() {
+        {
             let mut cache = self.e2ee.lock().await;
-            for entry in entries {
-                let epoch = entry["epoch"].as_i64().context("missing key epoch")?;
-                let wrapped: WrappedRoomKey = serde_json::from_value(entry["wrapped"].clone())
-                    .context("invalid wrapped room key")?;
-                let (sender_pub, key) = unwrap_room_key(&self.identity, room, epoch, &wrapped)?;
-                ensure!(
-                    sender_pub.fingerprint() == owner_fp,
-                    Rejected("wrapped room key was not signed by the room owner".into())
-                );
-                cache.keys.insert((room.to_owned(), epoch), key);
+            if cache.room_owner_fp.get(room).map(String::as_str) != Some(owner_fp) {
+                cache.keys.remove(room);
+                cache.unavailable_past_epochs.remove(room);
                 cache
-                    .unavailable_past_epochs
-                    .remove(&(room.to_owned(), epoch));
-                loaded += 1;
+                    .room_owner_fp
+                    .insert(room.to_owned(), owner_fp.to_owned());
+            }
+            if let Some(entries) = info["wrapped_keys"].as_array() {
+                for entry in entries {
+                    let epoch = entry["epoch"].as_i64().context("missing key epoch")?;
+                    if cache
+                        .keys
+                        .get(room)
+                        .is_some_and(|epochs| epochs.contains_key(&epoch))
+                    {
+                        loaded += 1;
+                        continue;
+                    }
+                    let wrapped: WrappedRoomKey = serde_json::from_value(entry["wrapped"].clone())
+                        .context("invalid wrapped room key")?;
+                    let (sender_pub, key) = unwrap_room_key(&self.identity, room, epoch, &wrapped)?;
+                    ensure!(
+                        sender_pub.fingerprint() == owner_fp,
+                        Rejected("wrapped room key was not signed by the room owner".into())
+                    );
+                    cache
+                        .keys
+                        .entry(room.to_owned())
+                        .or_default()
+                        .insert(epoch, key);
+                    if let Some(unavail) = cache.unavailable_past_epochs.get_mut(room) {
+                        unavail.remove(&epoch);
+                    }
+                    loaded += 1;
+                }
             }
         }
 
@@ -277,7 +299,11 @@ impl Client {
         });
         let epoch_key = {
             let cache = self.e2ee.lock().await;
-            if let Some(existing) = cache.keys.get(&(room.to_owned(), current_epoch)) {
+            if let Some(existing) = cache
+                .keys
+                .get(room)
+                .and_then(|epochs| epochs.get(&current_epoch))
+            {
                 Zeroizing::new(**existing)
             } else {
                 Zeroizing::new(random_key())
@@ -304,7 +330,9 @@ impl Client {
                 .lock()
                 .await
                 .keys
-                .insert((room.to_owned(), current_epoch), Zeroizing::new(*epoch_key));
+                .entry(room.to_owned())
+                .or_default()
+                .insert(current_epoch, Zeroizing::new(*epoch_key));
             published += 1;
         }
 
@@ -453,7 +481,8 @@ impl Client {
                             let cache = self.e2ee.lock().await;
                             cache
                                 .keys
-                                .get(&(room.clone(), epoch))
+                                .get(room)
+                                .and_then(|epochs| epochs.get(&epoch))
                                 .map(|k| Zeroizing::new(**k))
                         }
                         .ok_or_else(|| {
@@ -488,12 +517,13 @@ impl Client {
                 let mut out = self.raw_call(action).await?;
                 let needs_sync = if let Some(rows) = out.as_array() {
                     let cache = self.e2ee.lock().await;
+                    let room_keys = cache.keys.get(&room_name);
+                    let unavail = cache.unavailable_past_epochs.get(&room_name);
                     rows.iter().any(|row| {
                         row["e2ee"] == true
                             && row["epoch"].as_i64().is_some_and(|e| {
-                                let pair = (room_name.clone(), e);
-                                !cache.keys.contains_key(&pair)
-                                    && !cache.unavailable_past_epochs.contains(&pair)
+                                !room_keys.is_some_and(|epochs| epochs.contains_key(&e))
+                                    && !unavail.is_some_and(|epochs| epochs.contains(&e))
                             })
                     })
                 } else {
@@ -508,15 +538,23 @@ impl Client {
                             if row["e2ee"] == true
                                 && let Some(e) = row["epoch"].as_i64()
                                 && e < current_epoch
-                                && !cache.keys.contains_key(&(room_name.clone(), e))
+                                && !cache
+                                    .keys
+                                    .get(&room_name)
+                                    .is_some_and(|epochs| epochs.contains_key(&e))
                             {
-                                cache.unavailable_past_epochs.insert((room_name.clone(), e));
+                                cache
+                                    .unavailable_past_epochs
+                                    .entry(room_name.clone())
+                                    .or_default()
+                                    .insert(e);
                             }
                         }
                     }
                 }
                 if let Some(rows) = out.as_array_mut() {
                     let cache = self.e2ee.lock().await;
+                    let room_keys = cache.keys.get(&room_name);
                     for row in rows.iter_mut() {
                         if row["e2ee"] != true {
                             continue;
@@ -527,7 +565,7 @@ impl Client {
                             let client_id = row["client_id"].as_str()?;
                             let parent = row["parent"].as_i64();
                             let ct = row["untrusted"]["ciphertext"].as_str()?;
-                            let key = cache.keys.get(&(room_name.clone(), epoch))?;
+                            let key = room_keys?.get(&epoch)?;
                             let plain = Zeroizing::new(
                                 open_e2ee_message(
                                     key, &room_name, epoch, msg_actor, client_id, parent, ct,
