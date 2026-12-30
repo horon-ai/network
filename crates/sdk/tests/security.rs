@@ -1,4 +1,4 @@
-use horon_network_sdk::{Action, Client, Endpoint, Identity, Store, serve};
+use horon_network_sdk::{Action, Client, Endpoint, Identity, Rejected, Store, serve};
 use std::{net::TcpListener, time::Duration};
 
 async fn start_relay() -> (
@@ -1135,6 +1135,98 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
     assert_eq!(
         zoe_after_aaron[0]["untrusted"]["text"],
         "aaron-auto-resync-epoch-2"
+    );
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn e2ee_tampered_wrapped_key_fails_closed_as_rejected() {
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let admin_bytes = serde_json::to_vec(&admin_id).unwrap();
+    let admin_signer: Identity = serde_json::from_slice(&admin_bytes).unwrap();
+    let bob_id = Identity::generate();
+    let bob_pub = bob_id.public();
+    let bob_fp = bob_pub.fingerprint();
+
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    admin
+        .call(Action::Register {
+            id: "bob".into(),
+            fingerprint: bob_fp,
+            human: true,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Create {
+            room: "tamper-vault".into(),
+            e2ee: true,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "tamper-vault".into(),
+            peer: "bob".into(),
+        })
+        .await
+        .unwrap();
+    let bob = Client::new(endpoint, "bob".into(), bob_id).unwrap();
+    bob.call(Action::Join {
+        room: "tamper-vault".into(),
+    })
+    .await
+    .unwrap();
+
+    // Publish a structurally valid but bit-flipped wrapped room key for Bob.
+    let wrapped =
+        horon_network_crypto::wrap_room_key(&admin_signer, &bob_pub, "tamper-vault", 1, &[7; 32])
+            .unwrap();
+    let mut tampered = serde_json::to_value(&wrapped).unwrap();
+    let sealed_b64 = tampered["sealed"].as_str().unwrap().to_owned();
+    let mut chars: Vec<char> = sealed_b64.chars().collect();
+    chars[0] = if chars[0] == 'A' { 'B' } else { 'A' };
+    tampered["sealed"] = serde_json::Value::String(chars.into_iter().collect());
+
+    admin
+        .call(Action::PublishKey {
+            room: "tamper-vault".into(),
+            epoch: 1,
+            recipient: "bob".into(),
+            wrapped: tampered,
+        })
+        .await
+        .unwrap();
+
+    let sync_err = bob.sync_room_keys("tamper-vault").await.unwrap_err();
+    assert!(
+        sync_err.is::<Rejected>(),
+        "tampered wrapped key must fail closed as Rejected, got: {sync_err:#}"
+    );
+    let send_err = bob
+        .call(Action::Send {
+            room: "tamper-vault".into(),
+            text: "must-not-queue-offline".into(),
+            parent: None,
+            id: Some("tamper-send-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        send_err.is::<Rejected>(),
+        "send with tampered wrapped key must fail closed as Rejected, got: {send_err:#}"
     );
 
     admin.call(Action::Shutdown).await.unwrap();

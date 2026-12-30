@@ -261,8 +261,15 @@ impl Client {
                         continue;
                     }
                     let wrapped: WrappedRoomKey = serde_json::from_value(entry["wrapped"].clone())
-                        .context("invalid wrapped room key")?;
-                    let (sender_pub, key) = unwrap_room_key(&self.identity, room, epoch, &wrapped)?;
+                        .map_err(|_| {
+                            anyhow::Error::new(Rejected("invalid wrapped room key".into()))
+                        })?;
+                    let (sender_pub, key) = unwrap_room_key(&self.identity, room, epoch, &wrapped)
+                        .map_err(|_| {
+                            anyhow::Error::new(Rejected(
+                                "wrapped room key failed cryptographic verification".into(),
+                            ))
+                        })?;
                     ensure!(
                         sender_pub.fingerprint() == owner_fp,
                         Rejected("wrapped room key was not signed by the room owner".into())
@@ -355,7 +362,11 @@ impl Client {
                     continue;
                 }
                 let recipient_pub: Public = serde_json::from_value(member["public"].clone())
-                    .context("invalid member public key")?;
+                    .map_err(|_| {
+                        anyhow::Error::new(Rejected(format!(
+                            "member '{member_id}' has an invalid public key"
+                        )))
+                    })?;
                 ensure!(
                     recipient_pub.fingerprint() == expected_fp,
                     Rejected(format!(
