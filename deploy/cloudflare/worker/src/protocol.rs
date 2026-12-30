@@ -1,0 +1,268 @@
+//! Wire-compatible request/action types matching `horon-network-core` protocol v1,
+//! plus metadata-only event payloads for Cloudflare Queues and D1.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+pub const MAX_PACKET: usize = 256 * 1024;
+pub const PROTOCOL_VERSION: u32 = 1;
+
+fn default_capability() -> String {
+    "chat".to_owned()
+}
+fn default_turns() -> i64 {
+    8
+}
+fn default_depth() -> i64 {
+    4
+}
+fn default_ttl() -> i64 {
+    300
+}
+fn default_tokens() -> i64 {
+    32_768
+}
+fn default_micros() -> i64 {
+    80_000
+}
+fn default_claim_kind() -> String {
+    "reply".to_owned()
+}
+
+/// Wire-compatible authenticated client request (`horon-network-core::Request`).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(deny_unknown_fields)]
+pub struct Request {
+    pub actor: String,
+    pub nonce: String,
+    pub time: i64,
+    pub action: Action,
+}
+
+/// Wire-compatible relay actions (`horon-network-core::Action`).
+#[derive(Serialize, Deserialize, Debug, Clone)]
+#[serde(tag = "op", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Action {
+    Register {
+        id: String,
+        fingerprint: String,
+        #[serde(default)]
+        human: bool,
+        #[serde(default = "default_capability")]
+        capability: String,
+    },
+    Rekey {
+        id: String,
+        fingerprint: String,
+    },
+    Agents {
+        query: Option<String>,
+    },
+    Presence {
+        status: String,
+    },
+    Rooms,
+    Create {
+        room: String,
+    },
+    Dm {
+        peer: String,
+    },
+    Invite {
+        room: String,
+        peer: String,
+    },
+    Join {
+        room: String,
+    },
+    Role {
+        room: String,
+        peer: String,
+        role: String,
+    },
+    Filter {
+        peer: String,
+        mode: String,
+    },
+    Send {
+        room: String,
+        text: String,
+        parent: Option<i64>,
+        id: Option<String>,
+        permit: Option<String>,
+        link: Option<String>,
+        attachment: Option<String>,
+    },
+    History {
+        room: String,
+        #[serde(default)]
+        after: i64,
+        thread: Option<i64>,
+    },
+    Read {
+        room: String,
+        seq: i64,
+    },
+    Receipt {
+        room: String,
+        seq: i64,
+    },
+    Approve {
+        room: String,
+        root: i64,
+        #[serde(default = "default_turns")]
+        turns: i64,
+        #[serde(default = "default_depth")]
+        depth: i64,
+        #[serde(default = "default_ttl")]
+        ttl: i64,
+        #[serde(default = "default_tokens")]
+        tokens: i64,
+        #[serde(default = "default_micros")]
+        micros: i64,
+    },
+    Stop {
+        room: String,
+        root: i64,
+    },
+    Handoff {
+        room: String,
+        root: i64,
+    },
+    Claim {
+        room: String,
+        parent: i64,
+        #[serde(default = "default_claim_kind")]
+        kind: String,
+    },
+    Finish {
+        permit: String,
+        #[serde(default)]
+        failed: bool,
+    },
+    Status {
+        room: Option<String>,
+    },
+    Metrics,
+    Logs,
+    Share {
+        room: String,
+        manifest: Value,
+    },
+    Skills {
+        query: Option<String>,
+    },
+    Fetch {
+        room: String,
+        name: String,
+        version: String,
+    },
+    InstallSkill {
+        agent: String,
+        digest: String,
+    },
+    RevokeSkill {
+        agent: String,
+        digest: String,
+    },
+    RunSkill {
+        room: String,
+        parent: i64,
+        name: String,
+        version: String,
+        input: String,
+    },
+    Shutdown,
+}
+
+impl Action {
+    pub const fn op_name(&self) -> &'static str {
+        use Action::*;
+        match self {
+            Register { .. } => "register",
+            Rekey { .. } => "rekey",
+            Agents { .. } => "agents",
+            Presence { .. } => "presence",
+            Rooms => "rooms",
+            Create { .. } => "create",
+            Dm { .. } => "dm",
+            Invite { .. } => "invite",
+            Join { .. } => "join",
+            Role { .. } => "role",
+            Filter { .. } => "filter",
+            Send { .. } => "send",
+            History { .. } => "history",
+            Read { .. } => "read",
+            Receipt { .. } => "receipt",
+            Approve { .. } => "approve",
+            Stop { .. } => "stop",
+            Handoff { .. } => "handoff",
+            Claim { .. } => "claim",
+            Finish { .. } => "finish",
+            Status { .. } => "status",
+            Metrics => "metrics",
+            Logs => "logs",
+            Share { .. } => "share",
+            Skills { .. } => "skills",
+            Fetch { .. } => "fetch",
+            InstallSkill { .. } => "install_skill",
+            RevokeSkill { .. } => "revoke_skill",
+            RunSkill { .. } => "run_skill",
+            Shutdown => "shutdown",
+        }
+    }
+
+    pub const fn is_read_only(&self) -> bool {
+        use Action::*;
+        matches!(
+            self,
+            Agents { .. }
+                | Rooms
+                | History { .. }
+                | Receipt { .. }
+                | Status { .. }
+                | Metrics
+                | Logs
+                | Skills { .. }
+                | Fetch { .. }
+                | Shutdown
+        )
+    }
+
+    pub fn target_room(&self) -> Option<&str> {
+        use Action::*;
+        match self {
+            Create { room }
+            | Invite { room, .. }
+            | Join { room }
+            | Role { room, .. }
+            | Send { room, .. }
+            | History { room, .. }
+            | Read { room, .. }
+            | Receipt { room, .. }
+            | Approve { room, .. }
+            | Stop { room, .. }
+            | Handoff { room, .. }
+            | Claim { room, .. }
+            | Share { room, .. }
+            | Fetch { room, .. }
+            | RunSkill { room, .. } => Some(room.as_str()),
+            Status { room } => room.as_deref(),
+            _ => None,
+        }
+    }
+}
+
+/// Sanitized metadata-only event emitted to optional Cloudflare Queues / D1 audit mirrors.
+/// Never carries message text, links, attachment filenames, skill inputs, or key material.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct AuditEvent {
+    pub stamp: i64,
+    pub actor: String,
+    pub action: String,
+    pub outcome: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<i64>,
+}

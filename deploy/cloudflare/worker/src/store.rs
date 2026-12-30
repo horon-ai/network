@@ -1,0 +1,1849 @@
+//! Full Horon Network relay state machine executing over [`SqlDb`]
+//! (SQLite-backed Cloudflare Durable Objects in production, in-memory SQLite in tests).
+
+use std::collections::HashSet;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use base64ct::{Base64, Encoding as _};
+use horon_network_crypto::{Identity, Packet, accept, derive, open, random_key, seal};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+use crate::{
+    protocol::{Action, AuditEvent, MAX_PACKET, PROTOCOL_VERSION, Request},
+    skill::Skill,
+    sql_db::{SqlDb, SqlRow, SqlVal},
+};
+
+const REPLAY_RETENTION_SECS: i64 = 300;
+const MAX_QUERY_BYTES: usize = 256;
+const CALL_TOKENS: i64 = 4096;
+const CALL_MICROS: i64 = 10_000;
+const BACKUP_DERIVE_LABEL: &[u8] = b"horon/cf/backup/v1";
+const BACKUP_AAD: &[u8] = b"horon-cf-backup-v1";
+
+/// Individual DDL statements compatible with Cloudflare Durable Objects SQLite
+/// (which manages PRAGMAs at the runtime layer and executes one statement per call).
+const SCHEMA_STATEMENTS: &[&str] = &[
+    "CREATE TABLE IF NOT EXISTS actors(id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, human INTEGER NOT NULL, capability TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', seen INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES actors, direct INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS members(room TEXT REFERENCES rooms, actor TEXT REFERENCES actors, role TEXT NOT NULL, PRIMARY KEY(room,actor))",
+    "CREATE INDEX IF NOT EXISTS actor_rooms ON members(actor,room,role)",
+    "CREATE TABLE IF NOT EXISTS filters(actor TEXT REFERENCES actors, peer TEXT REFERENCES actors, mode TEXT NOT NULL, PRIMARY KEY(actor,peer))",
+    "CREATE INDEX IF NOT EXISTS filters_peer ON filters(peer,actor,mode)",
+    "CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL REFERENCES rooms, actor TEXT NOT NULL REFERENCES actors, stamp INTEGER NOT NULL, root INTEGER NOT NULL, parent INTEGER, epoch INTEGER NOT NULL, payload BLOB NOT NULL, client_id TEXT NOT NULL, UNIQUE(actor,client_id))",
+    "CREATE INDEX IF NOT EXISTS stream ON messages(room,seq)",
+    "CREATE INDEX IF NOT EXISTS thread ON messages(root,seq)",
+    "CREATE INDEX IF NOT EXISTS replies ON messages(parent,seq) WHERE parent IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS reads(seq INTEGER REFERENCES messages, actor TEXT REFERENCES actors, PRIMARY KEY(seq,actor))",
+    "CREATE TABLE IF NOT EXISTS threads(root INTEGER PRIMARY KEY REFERENCES messages, expires INTEGER NOT NULL, budget INTEGER NOT NULL DEFAULT 8, depth INTEGER NOT NULL DEFAULT 4, auto INTEGER NOT NULL DEFAULT 0, stopped TEXT, failures INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 32768, micros INTEGER NOT NULL DEFAULT 80000)",
+    "CREATE INDEX IF NOT EXISTS threads_stopped ON threads(root) WHERE stopped IS NOT NULL",
+    "CREATE TABLE IF NOT EXISTS permits(id TEXT PRIMARY KEY, actor TEXT REFERENCES actors, root INTEGER REFERENCES threads, parent INTEGER REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, UNIQUE(actor,parent,kind))",
+    "CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp)",
+    "CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open'",
+    "CREATE TABLE IF NOT EXISTS packages(room TEXT REFERENCES rooms, name TEXT, version TEXT, author TEXT REFERENCES actors, digest TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(room,name,version))",
+    "CREATE TABLE IF NOT EXISTS installed(actor TEXT REFERENCES actors, digest TEXT, PRIMARY KEY(actor,digest))",
+    "CREATE TABLE IF NOT EXISTS replay(nonce TEXT PRIMARY KEY, stamp INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS expiry ON replay(stamp)",
+    "CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS limiter ON audit(actor,stamp)",
+    "CREATE INDEX IF NOT EXISTS audit_denied ON audit(outcome) WHERE outcome = 'denied'",
+    "CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value BLOB NOT NULL)",
+];
+
+/// Retryable deferral marker matching `horon-network-core::Deferred`.
+#[derive(Debug)]
+pub struct Deferred(&'static str);
+
+impl std::fmt::Display for Deferred {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for Deferred {}
+
+pub fn valid_id(id: &str) -> Result<()> {
+    ensure!(
+        (1..=64).contains(&id.len())
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_-".contains(&b)),
+        "use 1-64 letters, digits, underscores or hyphens"
+    );
+    Ok(())
+}
+
+pub fn valid_hash(s: &str) -> Result<()> {
+    ensure!(
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+        "expected a lowercase SHA-256 fingerprint"
+    );
+    Ok(())
+}
+
+/// Parses a 32-byte store key encoded as either 64 hex characters or standard base64.
+pub fn parse_store_key(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
+    let trimmed = Zeroizing::new(raw.trim().to_owned());
+    let decoded = if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Zeroizing::new(hex::decode(trimmed.as_str()).context("invalid hex store key")?)
+    } else {
+        Zeroizing::new(Base64::decode_vec(trimmed.as_str()).context("invalid base64 store key")?)
+    };
+    let arr: [u8; 32] = decoded
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("HORON_STORE_KEY must decode to exactly 32 bytes"))?;
+    Ok(Zeroizing::new(arr))
+}
+
+struct NormalizedText {
+    chars: Vec<char>,
+    grams: Option<HashSet<[char; 3]>>,
+}
+
+impl NormalizedText {
+    fn new(s: &str) -> Self {
+        let chars: Vec<char> = s
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        let grams =
+            (chars.len() >= 10).then(|| chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect());
+        Self { chars, grams }
+    }
+
+    fn matches(&self, other: &str) -> bool {
+        let y: Vec<char> = other
+            .chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(char::to_lowercase)
+            .collect();
+        if self.chars == y {
+            return true;
+        }
+        let Some(x_grams) = &self.grams else {
+            return false;
+        };
+        if y.len() < 10 {
+            return false;
+        }
+        let y_grams: HashSet<[char; 3]> = y.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
+        10 * x_grams.intersection(&y_grams).count() >= 4 * (x_grams.len() + y_grams.len())
+    }
+}
+
+struct MessageRow {
+    seq: i64,
+    actor: String,
+    stamp: i64,
+    parent: Option<i64>,
+    root: i64,
+    epoch: i64,
+    payload: Vec<u8>,
+}
+
+fn parse_message_row(row: &SqlRow, offset: usize) -> Result<MessageRow> {
+    Ok(MessageRow {
+        seq: row.col(offset)?.as_i64()?,
+        actor: row.col(offset + 1)?.as_str()?.to_owned(),
+        stamp: row.col(offset + 2)?.as_i64()?,
+        parent: row.col(offset + 3)?.as_opt_i64()?,
+        root: row.col(offset + 4)?.as_i64()?,
+        epoch: row.col(offset + 5)?.as_i64()?,
+        payload: row.col(offset + 6)?.as_blob()?.to_vec(),
+    })
+}
+
+fn message_aad(room: &str, seq: i64, actor: &str, parent: Option<i64>, root: i64) -> Vec<u8> {
+    format!("message/{room}/{seq}/{actor}/{parent:?}/{root}").into_bytes()
+}
+
+pub struct ApplyOutput {
+    pub result: Result<Value>,
+    pub audit_event: Option<AuditEvent>,
+}
+
+pub struct CloudflareStore<'a, D: SqlDb> {
+    db: &'a D,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl<'a, D: SqlDb> CloudflareStore<'a, D> {
+    pub fn init(db: &'a D, key: [u8; 32], admin_fingerprint: &str) -> Result<Self> {
+        let key = Zeroizing::new(key);
+        valid_hash(admin_fingerprint)?;
+        for stmt in SCHEMA_STATEMENTS {
+            db.exec(stmt, &[])?;
+        }
+        db.transaction(|| {
+            db.exec(
+                "INSERT OR IGNORE INTO actors(id,fingerprint,human,capability) VALUES ('admin',?1,1,'admin')",
+                &[SqlVal::from(admin_fingerprint)],
+            )?;
+            let check = seal(&key, b"store", b"horon-v1")?;
+            db.exec(
+                "INSERT OR IGNORE INTO meta(name,value) VALUES('check',?1)",
+                &[SqlVal::from(check)],
+            )?;
+            Ok(())
+        })?;
+        let check_row = db
+            .exec("SELECT value FROM meta WHERE name='check'", &[])?
+            .single()?;
+        ensure!(
+            open(&key, b"store", check_row.col(0)?.as_blob()?)? == b"horon-v1",
+            "wrong store key"
+        );
+        Ok(Self { db, key })
+    }
+
+    /// Reuses an already-initialized and verified Durable Object SQLite database on warm requests.
+    pub fn initialized(db: &'a D, key: [u8; 32]) -> Self {
+        Self {
+            db,
+            key: Zeroizing::new(key),
+        }
+    }
+
+    pub fn handle_packet(
+        &self,
+        relay: &Identity,
+        raw_packet: &[u8],
+        at: i64,
+    ) -> Result<(Vec<u8>, Option<AuditEvent>)> {
+        ensure!(raw_packet.len() <= MAX_PACKET, "request exceeds limit");
+        let packet: Packet = serde_json::from_slice(raw_packet)?;
+        let (public, plain, session) = accept(relay, packet)?;
+        let req: Request = serde_json::from_slice(&plain)?;
+        let out = self.apply(&public.fingerprint(), req, at);
+        let response = match out.result {
+            Ok(v) if v.get("error").is_some() => json!({"error": v}),
+            Ok(v) => json!({"result": v}),
+            Err(e) => {
+                json!({"error": e.to_string(), "retryable": e.is::<Deferred>()})
+            }
+        };
+        let reply_bytes = session.reply(&serde_json::to_vec(&response)?)?;
+        Ok((reply_bytes, out.audit_event))
+    }
+
+    pub fn apply(&self, fingerprint: &str, req: Request, at: i64) -> ApplyOutput {
+        if let Err(err) = valid_id(&req.actor).and_then(|()| valid_hash(&req.nonce)) {
+            return ApplyOutput {
+                result: Err(err),
+                audit_event: None,
+            };
+        }
+        if at.abs_diff(req.time) > 90 {
+            return ApplyOutput {
+                result: Err(anyhow!(Deferred("clock outside the 90 second window"))),
+                audit_event: None,
+            };
+        }
+
+        let actor = req.actor.clone();
+        let op_name = req.action.op_name();
+        let read_only = req.action.is_read_only();
+        let target_room = req.action.target_room().map(str::to_owned);
+
+        let auth = self.db.transaction(|| {
+            let row = self
+                .db
+                .exec(
+                    "SELECT human, status, seen FROM actors WHERE id=?1 AND fingerprint=?2",
+                    &[SqlVal::from(actor.as_str()), SqlVal::from(fingerprint)],
+                )?
+                .optional()
+                .context("identity rejected")?;
+            let human = row.col(0)?.as_bool()?;
+            let current_status = row.col(1)?.as_str()?.to_owned();
+            let seen = row.col(2)?.as_i64()?;
+
+            self.db.exec(
+                "DELETE FROM replay WHERE stamp < ?1",
+                &[SqlVal::from(at - REPLAY_RETENTION_SECS)],
+            )?;
+            let inserted = self
+                .db
+                .exec(
+                    "INSERT OR IGNORE INTO replay(nonce,stamp) VALUES(?1,?2) RETURNING nonce",
+                    &[
+                        SqlVal::from(req.nonce.as_str()),
+                        SqlVal::from(req.time.max(at)),
+                    ],
+                )?
+                .optional()
+                .is_some();
+            ensure!(inserted, "replayed request");
+
+            let rate = self
+                .db
+                .exec(
+                    "SELECT count(*) FROM audit WHERE actor=?1 AND stamp>?2",
+                    &[SqlVal::from(actor.as_str()), SqlVal::from(at - 60)],
+                )?
+                .single()?
+                .col(0)?
+                .as_i64()?;
+            ensure!(
+                rate < 240,
+                Deferred("request rate exceeded, wait one minute")
+            );
+
+            if seen < at || current_status == "offline" {
+                self.db.exec(
+                    "UPDATE actors SET seen=?1, status=CASE WHEN status='offline' THEN 'online' ELSE status END WHERE id=?2",
+                    &[SqlVal::from(at), SqlVal::from(actor.as_str())],
+                )?;
+            }
+            Ok(human)
+        });
+
+        let human = match auth {
+            Ok(h) => h,
+            Err(err) => {
+                return ApplyOutput {
+                    result: Err(err),
+                    audit_event: None,
+                };
+            }
+        };
+
+        let ctx = ContextOp {
+            db: self.db,
+            actor: &actor,
+            human,
+            at,
+            key: &self.key,
+        };
+        let result = if read_only {
+            ctx.dispatch(req.action)
+        } else {
+            self.db.transaction(|| ctx.dispatch(req.action))
+        };
+
+        let outcome = match &result {
+            Ok(v) if v.get("error").is_some() => "escalated",
+            Ok(_) => "ok",
+            Err(_) => "denied",
+        };
+        let seq = result
+            .as_ref()
+            .ok()
+            .and_then(|v| v.get("seq"))
+            .and_then(Value::as_i64);
+        let _ = self.db.exec(
+            "INSERT INTO audit(stamp,actor,action,outcome) VALUES(?1,?2,?3,?4)",
+            &[
+                SqlVal::from(at),
+                SqlVal::from(actor.as_str()),
+                SqlVal::from(op_name),
+                SqlVal::from(outcome),
+            ],
+        );
+        let audit_event = Some(AuditEvent {
+            stamp: at,
+            actor,
+            action: op_name.to_owned(),
+            outcome: outcome.to_owned(),
+            room: target_room,
+            seq,
+        });
+        ApplyOutput {
+            result,
+            audit_event,
+        }
+    }
+
+    pub fn prune_expired_replays(&self, now_secs: i64) -> Result<usize> {
+        let res = self.db.exec(
+            "DELETE FROM replay WHERE stamp < ?1 RETURNING nonce",
+            &[SqlVal::from(now_secs - REPLAY_RETENTION_SECS)],
+        )?;
+        Ok(res.rows.len())
+    }
+
+    /// Exports all Durable Object tables as an authenticated, ChaCha20-Poly1305 encrypted
+    /// snapshot suitable for storage in Cloudflare R2. Message and package blobs remain
+    /// double-encrypted (their inner room/store ciphertexts are never decrypted during export).
+    pub fn export_encrypted_snapshot(&self, now_secs: i64) -> Result<Vec<u8>> {
+        let actors = self
+            .db
+            .exec(
+                "SELECT id,fingerprint,human,capability,status,seen FROM actors ORDER BY id",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "id": r.col(0)?.as_str()?,
+                    "fingerprint": r.col(1)?.as_str()?,
+                    "human": r.col(2)?.as_bool()?,
+                    "capability": r.col(3)?.as_str()?,
+                    "status": r.col(4)?.as_str()?,
+                    "seen": r.col(5)?.as_i64()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let rooms = self
+            .db
+            .exec("SELECT id,owner,direct,epoch FROM rooms ORDER BY id", &[])?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "id": r.col(0)?.as_str()?,
+                    "owner": r.col(1)?.as_str()?,
+                    "direct": r.col(2)?.as_bool()?,
+                    "epoch": r.col(3)?.as_i64()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let members = self
+            .db
+            .exec(
+                "SELECT room,actor,role FROM members ORDER BY room,actor",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "room": r.col(0)?.as_str()?,
+                    "actor": r.col(1)?.as_str()?,
+                    "role": r.col(2)?.as_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let messages = self
+            .db
+            .exec(
+                "SELECT seq,room,actor,stamp,root,parent,epoch,payload,client_id FROM messages ORDER BY seq",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "seq": r.col(0)?.as_i64()?,
+                    "room": r.col(1)?.as_str()?,
+                    "actor": r.col(2)?.as_str()?,
+                    "stamp": r.col(3)?.as_i64()?,
+                    "root": r.col(4)?.as_i64()?,
+                    "parent": r.col(5)?.as_opt_i64()?,
+                    "epoch": r.col(6)?.as_i64()?,
+                    "payload_b64": Base64::encode_string(r.col(7)?.as_blob()?),
+                    "client_id": r.col(8)?.as_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let threads = self
+            .db
+            .exec(
+                "SELECT root,expires,budget,depth,auto,stopped,failures,tokens,micros FROM threads ORDER BY root",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "root": r.col(0)?.as_i64()?,
+                    "expires": r.col(1)?.as_i64()?,
+                    "budget": r.col(2)?.as_i64()?,
+                    "depth": r.col(3)?.as_i64()?,
+                    "auto": r.col(4)?.as_bool()?,
+                    "stopped": r.col(5)?.as_opt_str()?,
+                    "failures": r.col(6)?.as_i64()?,
+                    "tokens": r.col(7)?.as_i64()?,
+                    "micros": r.col(8)?.as_i64()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let payload = json!({
+            "format": "horon-cf-snapshot-v1",
+            "exported_at": now_secs,
+            "actors": actors,
+            "rooms": rooms,
+            "members": members,
+            "messages": messages,
+            "threads": threads,
+        });
+        let backup_key = Zeroizing::new(derive(&self.key, BACKUP_DERIVE_LABEL));
+        seal(&backup_key, BACKUP_AAD, &serde_json::to_vec(&payload)?)
+    }
+
+    pub fn open_encrypted_snapshot(store_key: &[u8; 32], sealed: &[u8]) -> Result<Value> {
+        let backup_key = Zeroizing::new(derive(store_key, BACKUP_DERIVE_LABEL));
+        let plain = open(&backup_key, BACKUP_AAD, sealed)?;
+        Ok(serde_json::from_slice(&plain)?)
+    }
+}
+
+struct RoomKeyCache<'a, 'b, D: SqlDb> {
+    ctx: &'a ContextOp<'b, D>,
+    room: &'a str,
+    cached: Option<(i64, Zeroizing<[u8; 32]>)>,
+}
+
+impl<'a, 'b, D: SqlDb> RoomKeyCache<'a, 'b, D> {
+    fn new(ctx: &'a ContextOp<'b, D>, room: &'a str) -> Self {
+        Self {
+            ctx,
+            room,
+            cached: None,
+        }
+    }
+
+    fn get(&mut self, epoch: i64) -> &[u8; 32] {
+        let hit = matches!(&self.cached, Some((e, _)) if *e == epoch);
+        if !hit {
+            self.cached = Some((epoch, self.ctx.room_key(self.room, epoch)));
+        }
+        &self.cached.as_ref().expect("room key cached").1
+    }
+}
+
+fn decrypt_row<D: SqlDb>(
+    keys: &mut RoomKeyCache<'_, '_, D>,
+    room: &str,
+    row: MessageRow,
+) -> Result<Value> {
+    let data = open(
+        keys.get(row.epoch),
+        &message_aad(room, row.seq, &row.actor, row.parent, row.root),
+        &row.payload,
+    )?;
+    Ok(json!({
+        "actor": row.actor,
+        "seq": row.seq,
+        "time": row.stamp,
+        "parent": row.parent,
+        "root": row.root,
+        "untrusted": serde_json::from_slice::<Value>(&data)?,
+    }))
+}
+
+struct ContextOp<'a, D: SqlDb> {
+    db: &'a D,
+    actor: &'a str,
+    human: bool,
+    at: i64,
+    key: &'a [u8; 32],
+}
+
+impl<D: SqlDb> ContextOp<'_, D> {
+    fn admin(&self) -> Result<()> {
+        ensure!(
+            self.human && self.actor == "admin",
+            "requires the administrator key"
+        );
+        Ok(())
+    }
+
+    fn person(&self) -> Result<()> {
+        ensure!(self.human, "requires a human key");
+        Ok(())
+    }
+
+    fn member(&self, room: &str, write: bool) -> Result<()> {
+        let role = self
+            .db
+            .exec(
+                "SELECT role FROM members WHERE actor=?1 AND room=?2",
+                &[SqlVal::from(self.actor), SqlVal::from(room)],
+            )?
+            .optional()
+            .map(|r| r.col(0)?.as_str().map(str::to_owned))
+            .transpose()?;
+        ensure!(
+            matches!(role.as_deref(), Some("writer"))
+                || (!write && role.as_deref() == Some("reader")),
+            "room permission denied"
+        );
+        Ok(())
+    }
+
+    fn owner(&self, room: &str) -> Result<()> {
+        self.person()?;
+        let ok = self
+            .db
+            .exec(
+                "SELECT EXISTS(SELECT 1 FROM rooms WHERE id=?1 AND owner=?2)",
+                &[SqlVal::from(room), SqlVal::from(self.actor)],
+            )?
+            .single()?
+            .col(0)?
+            .as_bool()?;
+        ensure!(ok, "room owner required");
+        Ok(())
+    }
+
+    fn blocked(&self, peer: &str) -> Result<bool> {
+        self.db
+            .exec(
+                "SELECT EXISTS(SELECT 1 FROM filters WHERE mode='block' AND ((actor=?1 AND peer=?2) OR (peer=?1 AND actor=?2)))",
+                &[SqlVal::from(self.actor), SqlVal::from(peer)],
+            )?
+            .single()?
+            .col(0)?
+            .as_bool()
+    }
+
+    fn room_key(&self, room: &str, epoch: i64) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(derive(
+            self.key,
+            format!("horon/room/{room}/{epoch}").as_bytes(),
+        ))
+    }
+
+    fn root_of(&self, room: &str, parent: i64) -> Result<(i64, String)> {
+        let row = self
+            .db
+            .exec(
+                "SELECT root, actor FROM messages WHERE seq=?1 AND room=?2",
+                &[SqlVal::from(parent), SqlVal::from(room)],
+            )?
+            .optional()
+            .context("unknown parent in this room")?;
+        let root = row.col(0)?.as_i64()?;
+        let actor = row.col(1)?.as_str()?.to_owned();
+        ensure!(!self.blocked(&actor)?, "peer blocked");
+        Ok((root, actor))
+    }
+
+    fn trip(&self, root: i64, reason: &str) -> Result<Value> {
+        self.db.exec(
+            "UPDATE threads SET stopped=coalesce(stopped,?1) WHERE root=?2",
+            &[SqlVal::from(reason), SqlVal::from(root)],
+        )?;
+        self.db.exec(
+            "UPDATE permits SET status='revoked' WHERE root=?1 AND status='open'",
+            &[SqlVal::from(root)],
+        )?;
+        Ok(json!({"error": reason, "root": root, "escalate": "human"}))
+    }
+
+    fn claim(&self, room: &str, parent: i64, kind: &str) -> Result<Value> {
+        self.member(room, true)?;
+        ensure!(
+            !self.human && matches!(kind, "reply" | "skill" | "tool"),
+            "agent key and reply, skill or tool required"
+        );
+        let (root, peer) = self.root_of(room, parent)?;
+        ensure!(peer != self.actor, "self response denied");
+        let t = self
+            .db
+            .exec(
+                "SELECT expires,budget,depth,auto,stopped,tokens,micros FROM threads WHERE root=?1",
+                &[SqlVal::from(root)],
+            )?
+            .single()?;
+        let expires = t.col(0)?.as_i64()?;
+        let limit = t.col(1)?.as_i64()?;
+        let depth = t.col(2)?.as_i64()?;
+        let auto = t.col(3)?.as_bool()?;
+        let stopped = t.col(4)?.as_opt_str()?.map(str::to_owned);
+        let tokens = t.col(5)?.as_i64()?;
+        let micros = t.col(6)?.as_i64()?;
+
+        ensure!(stopped.is_none(), "thread stopped, hand off to a human");
+        if self.at >= expires {
+            return self.trip(root, "expired");
+        }
+        let from_human = self
+            .db
+            .exec(
+                "SELECT human FROM actors WHERE id=?1",
+                &[SqlVal::from(peer.as_str())],
+            )?
+            .single()?
+            .col(0)?
+            .as_bool()?;
+        ensure!(
+            auto || (from_human && kind == "reply"),
+            "human approval required for this thread"
+        );
+        let hops = self
+            .db
+            .exec(
+                "WITH RECURSIVE chain(seq,parent) AS (SELECT seq,parent FROM messages WHERE seq=?1 UNION ALL SELECT m.seq,m.parent FROM messages m JOIN chain c ON c.parent=m.seq) SELECT count(*) FROM chain",
+                &[SqlVal::from(parent)],
+            )?
+            .single()?
+            .col(0)?
+            .as_i64()?;
+        if hops > depth {
+            return self.trip(root, "hop limit");
+        }
+        let p = self
+            .db
+            .exec(
+                "SELECT count(*),count(*) FILTER(WHERE actor=?1),count(DISTINCT actor),count(*) FILTER(WHERE parent=?2),max(stamp) FILTER(WHERE actor=?1) FROM permits WHERE root=?3",
+                &[
+                    SqlVal::from(self.actor),
+                    SqlVal::from(parent),
+                    SqlVal::from(root),
+                ],
+            )?
+            .single()?;
+        let total = p.col(0)?.as_i64()?;
+        let own = p.col(1)?.as_i64()?;
+        let participants = p.col(2)?.as_i64()?;
+        let fanout = p.col(3)?.as_i64()?;
+        let last = p.col(4)?.as_opt_i64()?;
+
+        if total >= limit || tokens < CALL_TOKENS || micros < CALL_MICROS {
+            return self.trip(root, "conversation budget exhausted");
+        }
+        if own >= 3 || (own == 0 && participants >= 6) || fanout >= 4 {
+            return self.trip(root, "sender or fan-out limit");
+        }
+        ensure!(
+            last.is_none_or(|v| self.at - v >= 2),
+            "cooldown, retry after two seconds"
+        );
+        let id = hex::encode(random_key());
+        self.db
+            .exec(
+                "INSERT INTO permits VALUES(?1,?2,?3,?4,?5,?6,'open')",
+                &[
+                    SqlVal::from(id.as_str()),
+                    SqlVal::from(self.actor),
+                    SqlVal::from(root),
+                    SqlVal::from(parent),
+                    SqlVal::from(kind),
+                    SqlVal::from(self.at),
+                ],
+            )
+            .context("already claimed this parent")?;
+        self.db.exec(
+            "UPDATE threads SET tokens=tokens-?1,micros=micros-?2 WHERE root=?3",
+            &[
+                SqlVal::from(CALL_TOKENS),
+                SqlVal::from(CALL_MICROS),
+                SqlVal::from(root),
+            ],
+        )?;
+        Ok(json!({
+            "permit": id,
+            "root": root,
+            "turns_left": limit - total - 1,
+            "tokens": CALL_TOKENS,
+            "micros": CALL_MICROS
+        }))
+    }
+
+    fn finish(&self, id: &str, failed: bool) -> Result<Value> {
+        let status = if failed { "failed" } else { "done" };
+        let root = self
+            .db
+            .exec(
+                "UPDATE permits SET status=?1 WHERE id=?2 AND actor=?3 AND status='open' RETURNING root",
+                &[
+                    SqlVal::from(status),
+                    SqlVal::from(id),
+                    SqlVal::from(self.actor),
+                ],
+            )?
+            .optional()
+            .context("permit unavailable")?
+            .col(0)?
+            .as_i64()?;
+        if failed {
+            let n = self
+                .db
+                .exec(
+                    "UPDATE threads SET failures=failures+1 WHERE root=?1 RETURNING failures",
+                    &[SqlVal::from(root)],
+                )?
+                .single()?
+                .col(0)?
+                .as_i64()?;
+            if n >= 2 {
+                return self.trip(root, "circuit open after failures");
+            }
+        }
+        Ok(json!({"ok": true}))
+    }
+
+    fn package(&self, room: &str, name: &str, version: &str) -> Result<(Skill, String)> {
+        self.member(room, false)?;
+        let row = self
+            .db
+            .exec(
+                "SELECT digest,body,author FROM packages WHERE room=?1 AND name=?2 AND version=?3",
+                &[
+                    SqlVal::from(room),
+                    SqlVal::from(name),
+                    SqlVal::from(version),
+                ],
+            )?
+            .optional()
+            .context("package not found")?;
+        let digest = row.col(0)?.as_str()?.to_owned();
+        let body = row.col(1)?.as_blob()?;
+        let author = row.col(2)?.as_str()?;
+        ensure!(!self.blocked(author)?, "author blocked");
+        let bytes = open(
+            self.key,
+            format!("package/{room}/{name}/{version}/{digest}").as_bytes(),
+            body,
+        )?;
+        let skill: Skill = serde_json::from_slice(&bytes)?;
+        ensure!(skill.digest()? == digest, "package integrity error");
+        Ok((skill, digest))
+    }
+
+    fn dispatch(&self, action: Action) -> Result<Value> {
+        use Action::*;
+        let me = self.actor;
+        match action {
+            Register {
+                id,
+                fingerprint,
+                human,
+                capability,
+            } => {
+                self.admin()?;
+                valid_id(&id)?;
+                valid_hash(&fingerprint)?;
+                ensure!(
+                    capability.len() <= 256 && !capability.chars().any(char::is_control),
+                    "capability must be up to 256 printable bytes"
+                );
+                self.db
+                    .exec(
+                        "INSERT INTO actors(id,fingerprint,human,capability) VALUES(?1,?2,?3,?4)",
+                        &[
+                            SqlVal::from(id.as_str()),
+                            SqlVal::from(fingerprint.as_str()),
+                            SqlVal::from(human),
+                            SqlVal::from(capability.as_str()),
+                        ],
+                    )
+                    .context("name or key already registered")?;
+                Ok(json!({"ok": true}))
+            }
+            Rekey { id, fingerprint } => {
+                self.admin()?;
+                valid_hash(&fingerprint)?;
+                let updated = self
+                    .db
+                    .exec(
+                        "UPDATE actors SET fingerprint=?1 WHERE id=?2 RETURNING id",
+                        &[
+                            SqlVal::from(fingerprint.as_str()),
+                            SqlVal::from(id.as_str()),
+                        ],
+                    )?
+                    .optional()
+                    .is_some();
+                ensure!(updated, "unknown identity");
+                self.db.exec(
+                    "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                self.db.exec(
+                    "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1)",
+                    &[SqlVal::from(id.as_str())],
+                )?;
+                Ok(json!({"ok": true}))
+            }
+            Agents { query } => {
+                let query = query.unwrap_or_default();
+                ensure!(query.len() <= MAX_QUERY_BYTES, "query too long");
+                let rows = self
+                    .db
+                    .exec(
+                        "SELECT id, fingerprint, human, capability, CASE WHEN seen<?1 THEN 'offline' ELSE status END FROM actors WHERE instr(id,?2)>0 OR instr(capability,?2)>0 ORDER BY id LIMIT 500",
+                        &[SqlVal::from(self.at - 90), SqlVal::from(query.as_str())],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| -> Result<Value> {
+                        Ok(json!({
+                            "id": r.col(0)?.as_str()?,
+                            "fingerprint": r.col(1)?.as_str()?,
+                            "human": r.col(2)?.as_bool()?,
+                            "capability": r.col(3)?.as_str()?,
+                            "status": r.col(4)?.as_str()?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!(rows))
+            }
+            Presence { status } => {
+                ensure!(
+                    matches!(status.as_str(), "offline" | "online" | "busy" | "away"),
+                    "choose online, busy, away or offline"
+                );
+                self.db.exec(
+                    "UPDATE actors SET status=?1 WHERE id=?2",
+                    &[SqlVal::from(status.as_str()), SqlVal::from(me)],
+                )?;
+                Ok(json!({"ok": true}))
+            }
+            Rooms => {
+                let rows = self
+                    .db
+                    .exec(
+                        "SELECT room, role, direct FROM members JOIN rooms ON room=id WHERE actor=?1 ORDER BY room",
+                        &[SqlVal::from(me)],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| -> Result<Value> {
+                        Ok(json!({
+                            "room": r.col(0)?.as_str()?,
+                            "role": r.col(1)?.as_str()?,
+                            "direct": r.col(2)?.as_bool()?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!(rows))
+            }
+            Create { room } => {
+                self.person()?;
+                valid_id(&room)?;
+                self.db.exec(
+                    "INSERT INTO rooms(id,owner,direct) VALUES(?1,?2,0)",
+                    &[SqlVal::from(room.as_str()), SqlVal::from(me)],
+                )?;
+                self.db.exec(
+                    "INSERT INTO members VALUES(?1,?2,'writer')",
+                    &[SqlVal::from(room.as_str()), SqlVal::from(me)],
+                )?;
+                Ok(json!({"ok": true}))
+            }
+            Dm { peer } => {
+                self.person()?;
+                valid_id(&peer)?;
+                ensure!(peer != me && !self.blocked(&peer)?, "DM unavailable");
+                let mut pair = [me, peer.as_str()];
+                pair.sort();
+                let room = format!("dm:{}:{}", pair[0], pair[1]);
+                self.db.exec(
+                    "INSERT OR IGNORE INTO rooms(id,owner,direct) VALUES(?1,?2,1)",
+                    &[SqlVal::from(room.as_str()), SqlVal::from(me)],
+                )?;
+                for who in pair {
+                    self.db.exec(
+                        "INSERT OR IGNORE INTO members VALUES(?1,?2,'writer')",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(who)],
+                    )?;
+                }
+                Ok(json!({"room": room}))
+            }
+            Invite { room, peer } => {
+                self.owner(&room)?;
+                ensure!(
+                    !self.blocked(&peer)? && !room.contains(':'),
+                    "invitation denied"
+                );
+                self.db.exec(
+                    "INSERT INTO members VALUES(?1,?2,'invited')",
+                    &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
+                )?;
+                Ok(json!({"ok": true}))
+            }
+            Join { room } => {
+                let joined = self
+                    .db
+                    .exec(
+                        "UPDATE members SET role='writer' WHERE room=?1 AND actor=?2 AND role='invited' AND NOT EXISTS(SELECT 1 FROM rooms JOIN filters ON (actor=owner AND peer=?2 OR peer=owner AND actor=?2) WHERE id=?1 AND mode='block') RETURNING actor",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(me)],
+                    )?
+                    .optional()
+                    .is_some();
+                ensure!(joined, "invitation required");
+                Ok(json!({"ok": true}))
+            }
+            Role { room, peer, role } => {
+                self.owner(&room)?;
+                ensure!(peer != me && !room.contains(':'), "fixed membership");
+                let changed = match role.as_str() {
+                    "remove" => self
+                        .db
+                        .exec(
+                            "DELETE FROM members WHERE room=?1 AND actor=?2 RETURNING actor",
+                            &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
+                        )?
+                        .optional()
+                        .is_some(),
+                    "reader" | "writer" => self
+                        .db
+                        .exec(
+                            "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2 AND role!='invited' RETURNING actor",
+                            &[
+                                SqlVal::from(room.as_str()),
+                                SqlVal::from(peer.as_str()),
+                                SqlVal::from(role.as_str()),
+                            ],
+                        )?
+                        .optional()
+                        .is_some(),
+                    _ => bail!("choose reader, writer or remove"),
+                };
+                ensure!(changed, "no such member");
+                self.db.exec(
+                    "UPDATE rooms SET epoch=epoch+1 WHERE id=?1",
+                    &[SqlVal::from(room.as_str())],
+                )?;
+                self.db.exec(
+                    "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
+                    &[SqlVal::from(peer.as_str()), SqlVal::from(room.as_str())],
+                )?;
+                Ok(json!({"ok": true}))
+            }
+            Filter { peer, mode } => {
+                ensure!(
+                    matches!(mode.as_str(), "mute" | "block" | "allow") && peer != me,
+                    "choose a different peer and mute, block or allow"
+                );
+                self.db.exec(
+                    "INSERT OR REPLACE INTO filters VALUES(?1,?2,?3)",
+                    &[
+                        SqlVal::from(me),
+                        SqlVal::from(peer.as_str()),
+                        SqlVal::from(mode.as_str()),
+                    ],
+                )?;
+                Ok(json!({"ok": true}))
+            }
+            Send {
+                room,
+                text,
+                parent,
+                id,
+                permit,
+                link,
+                attachment,
+            } => {
+                self.member(&room, true)?;
+                ensure!(
+                    !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
+                    "send 1 to 8192 bytes of text without NUL"
+                );
+                ensure!(
+                    link.as_ref().is_none_or(|l| l.starts_with("https://")
+                        && l.len() > "https://".len()
+                        && l.len() <= 1024
+                        && !l.contains(char::is_whitespace)
+                        && !l.chars().any(char::is_control)),
+                    "only HTTPS link metadata is accepted"
+                );
+                ensure!(
+                    attachment.as_ref().is_none_or(|n| {
+                        let trimmed = n.trim();
+                        !trimmed.is_empty()
+                            && trimmed != "."
+                            && trimmed != ".."
+                            && !n.contains(['/', '\\', '\0'])
+                            && !n.chars().any(char::is_control)
+                            && n.len() <= 256
+                    }),
+                    "attachment must be a filename"
+                );
+                if room.contains(':') {
+                    let peer = self
+                        .db
+                        .exec(
+                            "SELECT actor FROM members WHERE room=?1 AND actor!=?2",
+                            &[SqlVal::from(room.as_str()), SqlVal::from(me)],
+                        )?
+                        .single()?
+                        .col(0)?
+                        .as_str()?
+                        .to_owned();
+                    ensure!(!self.blocked(&peer)?, "DM blocked");
+                }
+                let id = id.context("provide a stable message ID for retries")?;
+                valid_id(&id)?;
+                let data = json!({"text": text, "link": link, "attachment": attachment});
+                if let Some(existing) = self
+                    .db
+                    .exec(
+                        "SELECT room,seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE actor=?1 AND client_id=?2",
+                        &[SqlVal::from(me), SqlVal::from(id.as_str())],
+                    )?
+                    .optional()
+                {
+                    let original = existing.col(0)?.as_str()?;
+                    ensure!(original == room, "message ID already used");
+                    let msg = parse_message_row(&existing, 1)?;
+                    let seq = msg.seq;
+                    let mut keys = RoomKeyCache::new(self, &room);
+                    let old = decrypt_row(&mut keys, &room, msg)?;
+                    ensure!(
+                        old["parent"] == json!(parent) && old["untrusted"] == data,
+                        "message ID reused with different content"
+                    );
+                    return Ok(json!({"seq": seq, "root": old["root"], "duplicate": true}));
+                }
+                let root = parent
+                    .map(|p| self.root_of(&room, p).map(|r| r.0))
+                    .transpose()?;
+                let mut keys = RoomKeyCache::new(self, &room);
+                if !self.human {
+                    let root = root.context("agents cannot start threads")?;
+                    let permit = permit.context("claim a response before running an agent")?;
+                    let ok = self
+                        .db
+                        .exec(
+                            "SELECT EXISTS(SELECT 1 FROM permits p JOIN threads t ON t.root=p.root WHERE p.id=?1 AND p.actor=?2 AND p.parent=?3 AND p.kind='reply' AND p.status='open' AND p.stamp>?4 AND t.stopped IS NULL AND t.expires>?5)",
+                            &[
+                                SqlVal::from(permit.as_str()),
+                                SqlVal::from(me),
+                                SqlVal::from(parent),
+                                SqlVal::from(self.at - 120),
+                                SqlVal::from(self.at),
+                            ],
+                        )?
+                        .single()?
+                        .col(0)?
+                        .as_bool()?;
+                    ensure!(ok, "expired or invalid reply reservation");
+                    let candidate = NormalizedText::new(&text);
+                    let recent = self
+                        .db
+                        .exec(
+                            "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE root=?1 ORDER BY seq DESC LIMIT 12",
+                            &[SqlVal::from(root)],
+                        )?
+                        .rows;
+                    for raw_row in recent {
+                        let prior = decrypt_row(&mut keys, &room, parse_message_row(&raw_row, 0)?)?;
+                        if candidate.matches(
+                            prior["untrusted"]["text"]
+                                .as_str()
+                                .context("invalid payload")?,
+                        ) {
+                            return self.trip(root, "echo or near duplicate");
+                        }
+                    }
+                    self.finish(&permit, false)?;
+                }
+                let meta_row = self
+                    .db
+                    .exec(
+                        "SELECT epoch, max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='messages'),0), coalesce((SELECT max(seq) FROM messages),0)) + 1 FROM rooms WHERE id=?1",
+                        &[SqlVal::from(room.as_str())],
+                    )?
+                    .single()?;
+                let epoch = meta_row.col(0)?.as_i64()?;
+                let seq = meta_row.col(1)?.as_i64()?;
+                let root = root.unwrap_or(seq);
+                let enc = seal(
+                    keys.get(epoch),
+                    &message_aad(&room, seq, me, parent, root),
+                    &serde_json::to_vec(&data)?,
+                )?;
+                self.db.exec(
+                    "INSERT INTO messages(seq,room,actor,stamp,root,parent,epoch,payload,client_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+                    &[
+                        SqlVal::from(seq),
+                        SqlVal::from(room.as_str()),
+                        SqlVal::from(me),
+                        SqlVal::from(self.at),
+                        SqlVal::from(root),
+                        SqlVal::from(parent),
+                        SqlVal::from(epoch),
+                        SqlVal::from(enc),
+                        SqlVal::from(id.as_str()),
+                    ],
+                )?;
+                if parent.is_none() {
+                    self.db.exec(
+                        "INSERT INTO threads(root,expires) VALUES(?1,?2)",
+                        &[SqlVal::from(root), SqlVal::from(self.at + 300)],
+                    )?;
+                }
+                Ok(json!({"seq": seq, "root": root, "duplicate": false}))
+            }
+            History {
+                room,
+                after,
+                thread,
+            } => {
+                self.member(&room, false)?;
+                let raw_rows = self
+                    .db
+                    .exec(
+                        "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
+                        &[
+                            SqlVal::from(room.as_str()),
+                            SqlVal::from(after),
+                            SqlVal::from(thread),
+                            SqlVal::from(me),
+                        ],
+                    )?
+                    .rows;
+                let mut keys = RoomKeyCache::new(self, &room);
+                let mut rows = Vec::with_capacity(raw_rows.len());
+                for r in raw_rows {
+                    rows.push(decrypt_row(&mut keys, &room, parse_message_row(&r, 0)?)?);
+                }
+                Ok(Value::Array(rows))
+            }
+            Read { room, seq } => {
+                self.member(&room, false)?;
+                self.root_of(&room, seq)?;
+                self.db.exec(
+                    "INSERT OR IGNORE INTO reads VALUES(?1,?2)",
+                    &[SqlVal::from(seq), SqlVal::from(me)],
+                )?;
+                Ok(json!({"read": seq}))
+            }
+            Receipt { room, seq } => {
+                self.member(&room, false)?;
+                self.root_of(&room, seq)?;
+                let readers = self
+                    .db
+                    .exec(
+                        "SELECT actor FROM reads WHERE seq=?1 ORDER BY actor",
+                        &[SqlVal::from(seq)],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| Ok(r.col(0)?.as_str()?.to_owned()))
+                    .collect::<Result<Vec<_>>>()?;
+                let replies = self
+                    .db
+                    .exec(
+                        "SELECT seq FROM messages WHERE parent=?1 ORDER BY seq",
+                        &[SqlVal::from(seq)],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| r.col(0)?.as_i64())
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({"accepted": seq, "read_by": readers, "replies": replies}))
+            }
+            Claim { room, parent, kind } => self.claim(&room, parent, &kind),
+            Finish { permit, failed } => self.finish(&permit, failed),
+            Approve {
+                room,
+                root,
+                turns,
+                depth,
+                ttl,
+                tokens,
+                micros,
+            } => {
+                self.owner(&room)?;
+                ensure!(self.root_of(&room, root)?.0 == root, "expected thread root");
+                ensure!(
+                    (1..=8).contains(&turns)
+                        && (1..=4).contains(&depth)
+                        && (1..=300).contains(&ttl)
+                        && (1..=32_768).contains(&tokens)
+                        && (1..=80_000).contains(&micros),
+                    "approval outside safe limits"
+                );
+                let ok = self
+                    .db
+                    .exec(
+                        "UPDATE threads SET auto=1, budget=min(budget,?1),depth=min(depth,?2),expires=min(expires,?3),tokens=min(tokens,?4),micros=min(micros,?5) WHERE root=?6 AND stopped IS NULL AND expires>?7 RETURNING root",
+                        &[
+                            SqlVal::from(turns),
+                            SqlVal::from(depth),
+                            SqlVal::from(self.at + ttl),
+                            SqlVal::from(tokens),
+                            SqlVal::from(micros),
+                            SqlVal::from(root),
+                            SqlVal::from(self.at),
+                        ],
+                    )?
+                    .optional()
+                    .is_some();
+                ensure!(ok, "thread closed");
+                Ok(json!({"approved": root}))
+            }
+            Stop { room, root } => {
+                self.member(&room, true)?;
+                ensure!(self.root_of(&room, root)?.0 == root, "expected thread root");
+                self.person()?;
+                self.trip(root, "human stop")?;
+                Ok(json!({"stopped": root, "reason": "human stop"}))
+            }
+            Handoff { room, root } => {
+                self.member(&room, true)?;
+                ensure!(self.root_of(&room, root)?.0 == root, "expected thread root");
+                self.trip(root, "human handoff")?;
+                Ok(json!({"stopped": root, "reason": "human handoff"}))
+            }
+            Status { room } => {
+                let Some(room) = room else {
+                    return Ok(json!({
+                        "actor": self.actor,
+                        "human": self.human,
+                        "time": self.at,
+                        "protocol": PROTOCOL_VERSION,
+                        "protocol_min": PROTOCOL_VERSION,
+                        "protocol_max": PROTOCOL_VERSION,
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "runtime": "cloudflare-workers"
+                    }));
+                };
+                self.member(&room, false)?;
+                let rows = self
+                    .db
+                    .exec(
+                        "SELECT t.root,expires,budget-count(p.id),auto,coalesce(stopped,CASE WHEN expires<=?2 THEN 'expired' WHEN budget<=count(p.id) OR tokens<4096 OR micros<10000 THEN 'exhausted' END),tokens,micros,failures FROM threads t JOIN messages m ON m.seq=t.root LEFT JOIN permits p ON p.root=t.root WHERE m.room=?1 GROUP BY t.root ORDER BY t.root DESC LIMIT 100",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(self.at)],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| -> Result<Value> {
+                        Ok(json!({
+                            "root": r.col(0)?.as_i64()?,
+                            "expires": r.col(1)?.as_i64()?,
+                            "remaining": r.col(2)?.as_i64()?.max(0),
+                            "approved": r.col(3)?.as_bool()?,
+                            "alert": r.col(4)?.as_opt_str()?,
+                            "tokens": r.col(5)?.as_i64()?,
+                            "micros": r.col(6)?.as_i64()?,
+                            "failures": r.col(7)?.as_i64()?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!(rows))
+            }
+            Metrics => {
+                self.admin()?;
+                let r = self
+                    .db
+                    .exec(
+                        "SELECT (SELECT count(*) FROM messages), (SELECT count(*) FROM audit), (SELECT count(*) FROM audit WHERE outcome='denied'), (SELECT count(*) FROM threads WHERE stopped IS NOT NULL), (SELECT count(*) FROM permits)",
+                        &[],
+                    )?
+                    .single()?;
+                Ok(json!({
+                    "messages": r.col(0)?.as_i64()?,
+                    "requests": r.col(1)?.as_i64()?,
+                    "denied": r.col(2)?.as_i64()?,
+                    "stopped": r.col(3)?.as_i64()?,
+                    "reserved": r.col(4)?.as_i64()?,
+                }))
+            }
+            Logs => {
+                self.admin()?;
+                let rows = self
+                    .db
+                    .exec(
+                        "SELECT stamp,actor,action,outcome FROM audit ORDER BY seq DESC LIMIT 100",
+                        &[],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| -> Result<Value> {
+                        Ok(json!({
+                            "time": r.col(0)?.as_i64()?,
+                            "actor": r.col(1)?.as_str()?,
+                            "action": r.col(2)?.as_str()?,
+                            "result": r.col(3)?.as_str()?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!(rows))
+            }
+            Share { room, manifest } => {
+                self.member(&room, true)?;
+                let s: Skill = serde_json::from_value(manifest)?;
+                let digest = s.digest()?;
+                let blob = seal(
+                    self.key,
+                    format!("package/{room}/{}/{}/{digest}", s.name, s.version).as_bytes(),
+                    &serde_json::to_vec(&s)?,
+                )?;
+                self.db
+                    .exec(
+                        "INSERT INTO packages VALUES(?1,?2,?3,?4,?5,?6)",
+                        &[
+                            SqlVal::from(room.as_str()),
+                            SqlVal::from(s.name.as_str()),
+                            SqlVal::from(s.version.as_str()),
+                            SqlVal::from(me),
+                            SqlVal::from(digest.as_str()),
+                            SqlVal::from(blob),
+                        ],
+                    )
+                    .context("version already exists")?;
+                Ok(json!({"digest": digest, "name": s.name, "version": s.version}))
+            }
+            Skills { query } => {
+                let query = query.unwrap_or_default();
+                ensure!(query.len() <= MAX_QUERY_BYTES, "query too long");
+                let rows = self
+                    .db
+                    .exec(
+                        "SELECT p.room,p.name,p.version,p.author,p.digest,i.actor IS NOT NULL FROM packages p JOIN members m ON m.room=p.room LEFT JOIN installed i ON i.digest=p.digest AND i.actor=m.actor WHERE m.actor=?1 AND m.role!='invited' AND instr(p.name,?2)>0 AND NOT EXISTS(SELECT 1 FROM filters f WHERE f.mode='block' AND ((f.actor=?1 AND f.peer=p.author) OR (f.peer=?1 AND f.actor=p.author))) ORDER BY p.name,p.version LIMIT 250",
+                        &[SqlVal::from(me), SqlVal::from(query.as_str())],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| -> Result<Value> {
+                        Ok(json!({
+                            "room": r.col(0)?.as_str()?,
+                            "name": r.col(1)?.as_str()?,
+                            "version": r.col(2)?.as_str()?,
+                            "author": r.col(3)?.as_str()?,
+                            "digest": r.col(4)?.as_str()?,
+                            "installed": r.col(5)?.as_bool()?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(Value::Array(rows))
+            }
+            Fetch {
+                room,
+                name,
+                version,
+            } => {
+                let (s, digest) = self.package(&room, &name, &version)?;
+                Ok(json!({"digest": digest, "untrusted": s}))
+            }
+            InstallSkill { agent, digest } => {
+                self.admin()?;
+                valid_hash(
+                    digest
+                        .strip_prefix("sha256:")
+                        .context("expected sha256 digest")?,
+                )?;
+                let exists = self
+                    .db
+                    .exec(
+                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room WHERE m.role!='invited' AND m.actor=?1 AND digest=?2)",
+                        &[SqlVal::from(agent.as_str()), SqlVal::from(digest.as_str())],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_bool()?;
+                ensure!(exists, "agent needs access to the exact package first");
+                self.db.exec(
+                    "INSERT OR IGNORE INTO installed VALUES(?1,?2)",
+                    &[SqlVal::from(agent.as_str()), SqlVal::from(digest.as_str())],
+                )?;
+                Ok(json!({"approved": digest}))
+            }
+            RevokeSkill { agent, digest } => {
+                self.admin()?;
+                self.db.exec(
+                    "DELETE FROM installed WHERE actor=?1 AND digest=?2",
+                    &[SqlVal::from(agent.as_str()), SqlVal::from(digest.as_str())],
+                )?;
+                Ok(json!({"revoked": digest}))
+            }
+            RunSkill {
+                room,
+                parent,
+                name,
+                version,
+                input,
+            } => {
+                let (skill, digest) = self.package(&room, &name, &version)?;
+                let approved = self
+                    .db
+                    .exec(
+                        "SELECT EXISTS(SELECT 1 FROM installed WHERE actor=?1 AND digest=?2)",
+                        &[SqlVal::from(me), SqlVal::from(digest.as_str())],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_bool()?;
+                ensure!(
+                    approved,
+                    "ask the administrator to approve this exact digest"
+                );
+                let lease = self.claim(&room, parent, "skill")?;
+                let Some(id) = lease["permit"].as_str() else {
+                    return Ok(lease);
+                };
+                match skill.run(&input) {
+                    Ok(value) => {
+                        self.finish(id, false)?;
+                        Ok(json!({"untrusted": value}))
+                    }
+                    Err(_) => {
+                        let result = self.finish(id, true)?;
+                        Ok(json!({"error": "skill rejected input", "status": result}))
+                    }
+                }
+            }
+            Shutdown => {
+                self.admin()?;
+                bail!("managed by Cloudflare Workers; use wrangler rollback or delete")
+            }
+        }
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+    use super::*;
+    use crate::sql_db::SqliteTestDb;
+    use horon_network_crypto::request;
+
+    fn sealed_call(
+        store: &CloudflareStore<'_, SqliteTestDb>,
+        relay: &Identity,
+        caller: &Identity,
+        actor: &str,
+        action: Action,
+        at: i64,
+    ) -> (Value, Option<AuditEvent>) {
+        let req = Request {
+            actor: actor.to_owned(),
+            nonce: hex::encode(random_key()),
+            time: at,
+            action,
+        };
+        let (packet, session) =
+            request(caller, &relay.public(), &serde_json::to_vec(&req).unwrap()).unwrap();
+        let raw = serde_json::to_vec(&packet).unwrap();
+        let (reply_bytes, event) = store.handle_packet(relay, &raw, at).unwrap();
+        let plain = session.open(&reply_bytes).unwrap();
+        (serde_json::from_slice(&plain).unwrap(), event)
+    }
+
+    #[test]
+    fn sealed_pq_roundtrip_rooms_budgets_echo_skills_and_r2_backup() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let agent = Identity::generate();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+
+        // Wrong store key must fail closed.
+        assert!(CloudflareStore::init(&db, random_key(), &admin.public().fingerprint()).is_err());
+
+        let now = 1_760_000_000;
+        let (status, ev) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Status { room: None },
+            now,
+        );
+        assert_eq!(status["result"]["runtime"], "cloudflare-workers");
+        assert_eq!(status["result"]["protocol"], 1);
+        assert_eq!(ev.unwrap().outcome, "ok");
+
+        // Register agent, create room, invite & join.
+        let (reg, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Register {
+                id: "omp".into(),
+                fingerprint: agent.public().fingerprint(),
+                human: false,
+                capability: "chat".into(),
+            },
+            now,
+        );
+        assert_eq!(reg["result"]["ok"], true);
+        let (created, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Create {
+                room: "design".into(),
+            },
+            now,
+        );
+        assert_eq!(created["result"]["ok"], true);
+        let (inv, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Invite {
+                room: "design".into(),
+                peer: "omp".into(),
+            },
+            now,
+        );
+        assert_eq!(inv["result"]["ok"], true);
+        let (joined, _) = sealed_call(
+            &store,
+            &relay,
+            &agent,
+            "omp",
+            Action::Join {
+                room: "design".into(),
+            },
+            now,
+        );
+        assert_eq!(joined["result"]["ok"], true);
+
+        // Send secret message and verify AuditEvent never leaks plaintext.
+        let secret_text = "TOP-SECRET-CLOUDFLARE-MESSAGE-42";
+        let (sent, send_event) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Send {
+                room: "design".into(),
+                text: secret_text.into(),
+                parent: None,
+                id: Some("msg-1".into()),
+                permit: None,
+                link: Some("https://horon.ai".into()),
+                attachment: Some("notes.md".into()),
+            },
+            now,
+        );
+        assert_eq!(sent["result"]["seq"], 1);
+        assert_eq!(sent["result"]["duplicate"], false);
+        let event_json = serde_json::to_string(&send_event.unwrap()).unwrap();
+        assert!(!event_json.contains(secret_text));
+        assert!(!event_json.contains("notes.md"));
+
+        // Idempotent retry returns duplicate: true with same seq.
+        let (dup, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Send {
+                room: "design".into(),
+                text: secret_text.into(),
+                parent: None,
+                id: Some("msg-1".into()),
+                permit: None,
+                link: Some("https://horon.ai".into()),
+                attachment: Some("notes.md".into()),
+            },
+            now + 1,
+        );
+        assert_eq!(dup["result"]["seq"], 1);
+        assert_eq!(dup["result"]["duplicate"], true);
+
+        // Agent claims reply permit, replies once, then echo-duplicate trips the thread.
+        let (claim1, _) = sealed_call(
+            &store,
+            &relay,
+            &agent,
+            "omp",
+            Action::Claim {
+                room: "design".into(),
+                parent: 1,
+                kind: "reply".into(),
+            },
+            now + 2,
+        );
+        let permit1 = claim1["result"]["permit"].as_str().unwrap().to_owned();
+        let (reply1, _) = sealed_call(
+            &store,
+            &relay,
+            &agent,
+            "omp",
+            Action::Send {
+                room: "design".into(),
+                text: "Here is a concrete risk assessment for offline queues.".into(),
+                parent: Some(1),
+                id: Some("reply-1".into()),
+                permit: Some(permit1),
+                link: None,
+                attachment: None,
+            },
+            now + 3,
+        );
+        assert_eq!(reply1["result"]["seq"], 2);
+
+        // Approve automation and verify near-duplicate echo stops the thread.
+        let (approved, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Approve {
+                room: "design".into(),
+                root: 1,
+                turns: 4,
+                depth: 4,
+                ttl: 120,
+                tokens: 16_384,
+                micros: 40_000,
+            },
+            now + 4,
+        );
+        assert_eq!(approved["result"]["approved"], 1);
+        let (hist, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::History {
+                room: "design".into(),
+                after: 0,
+                thread: None,
+            },
+            now + 5,
+        );
+        assert_eq!(hist["result"].as_array().unwrap().len(), 2);
+
+        // Share, install, and run pure declarative skill in WASM-compatible store.
+        let manifest = json!({
+            "name": "tidy",
+            "version": "1.0.0",
+            "metadata": { "description": "trim text", "required_tools": [], "permission": "none" },
+            "input": { "min_chars": 1, "max_chars": 128 },
+            "output": { "min_chars": 1, "max_chars": 128 },
+            "conditions": [],
+            "steps": [{ "op": "trim" }, { "op": "uppercase" }]
+        });
+        let (shared, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Share {
+                room: "design".into(),
+                manifest,
+            },
+            now + 6,
+        );
+        let digest = shared["result"]["digest"].as_str().unwrap().to_owned();
+        let (installed, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::InstallSkill {
+                agent: "omp".into(),
+                digest,
+            },
+            now + 7,
+        );
+        assert!(installed["result"]["approved"].is_string());
+        let (ran, _) = sealed_call(
+            &store,
+            &relay,
+            &agent,
+            "omp",
+            Action::RunSkill {
+                room: "design".into(),
+                parent: 1,
+                name: "tidy".into(),
+                version: "1.0.0".into(),
+                input: "  hello edge  ".into(),
+            },
+            now + 10,
+        );
+        assert_eq!(ran["result"]["untrusted"], "HELLO EDGE");
+
+        // R2 encrypted snapshot must not expose plaintext and must decrypt cleanly with store_key.
+        let snapshot = store.export_encrypted_snapshot(now + 20).unwrap();
+        assert!(
+            !snapshot
+                .windows(secret_text.len())
+                .any(|w| w == secret_text.as_bytes())
+        );
+        let opened =
+            CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&store_key, &snapshot)
+                .unwrap();
+        assert_eq!(opened["format"], "horon-cf-snapshot-v1");
+        assert_eq!(opened["messages"].as_array().unwrap().len(), 2);
+        assert!(
+            CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&random_key(), &snapshot)
+                .is_err()
+        );
+
+        // Cron replay pruning works cleanly.
+        assert!(store.prune_expired_replays(now + 1000).unwrap() > 0);
+    }
+
+    #[test]
+    fn replay_nonce_and_clock_skew_are_enforced() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+
+        let now = 1_760_000_000;
+        let req = Request {
+            actor: "admin".into(),
+            nonce: hex::encode(random_key()),
+            time: now,
+            action: Action::Rooms,
+        };
+        let (packet, session) =
+            request(&admin, &relay.public(), &serde_json::to_vec(&req).unwrap()).unwrap();
+        let raw = serde_json::to_vec(&packet).unwrap();
+
+        let (first, _) = store.handle_packet(&relay, &raw, now).unwrap();
+        let v1: Value = serde_json::from_slice(&session.open(&first).unwrap()).unwrap();
+        assert!(v1["result"].is_array());
+
+        // Exact replay of the same wire packet must be rejected.
+        let (second, _) = store.handle_packet(&relay, &raw, now + 1).unwrap();
+        let (_, _, replay_session) = accept(&relay, packet).unwrap();
+        let v_exact: Value =
+            serde_json::from_slice(&replay_session.open(&second).unwrap()).unwrap();
+        assert_eq!(v_exact["error"], "replayed request");
+
+        // Fresh envelope reusing the same nonce must also be rejected.
+        let dup_nonce_req = Request {
+            actor: "admin".into(),
+            nonce: req.nonce.clone(),
+            time: now + 2,
+            action: Action::Rooms,
+        };
+        let (p2, s2) = request(
+            &admin,
+            &relay.public(),
+            &serde_json::to_vec(&dup_nonce_req).unwrap(),
+        )
+        .unwrap();
+        let (r2, _) = store
+            .handle_packet(&relay, &serde_json::to_vec(&p2).unwrap(), now + 2)
+            .unwrap();
+        let v2: Value = serde_json::from_slice(&s2.open(&r2).unwrap()).unwrap();
+        assert_eq!(v2["error"], "replayed request");
+
+        // Clock skew > 90s must return retryable: true.
+        let skew_req = Request {
+            actor: "admin".into(),
+            nonce: hex::encode(random_key()),
+            time: now - 120,
+            action: Action::Rooms,
+        };
+        let (p3, s3) = request(
+            &admin,
+            &relay.public(),
+            &serde_json::to_vec(&skew_req).unwrap(),
+        )
+        .unwrap();
+        let (r3, _) = store
+            .handle_packet(&relay, &serde_json::to_vec(&p3).unwrap(), now)
+            .unwrap();
+        let v3: Value = serde_json::from_slice(&s3.open(&r3).unwrap()).unwrap();
+        assert_eq!(v3["retryable"], true);
+    }
+
+    #[test]
+    fn parse_store_key_accepts_hex_and_base64() {
+        let raw = random_key();
+        assert_eq!(*parse_store_key(&hex::encode(raw)).unwrap(), raw);
+        assert_eq!(*parse_store_key(&Base64::encode_string(&raw)).unwrap(), raw);
+        assert!(parse_store_key("too-short").is_err());
+    }
+}

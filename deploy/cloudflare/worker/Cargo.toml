@@ -1,0 +1,38 @@
+[workspace]
+resolver = "3"
+
+[package]
+name = "horon-network-cloudflare-worker"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Cloudflare-native Horon Network relay using Rust WASM, SQLite Durable Objects, WebSocket Hibernation, R2 encrypted backups, Queues, D1, and Cron Triggers"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+anyhow = "1"
+base64ct = { version = "1.8", features = ["alloc"] }
+hex = "0.4"
+horon-network-crypto = { path = "../../../crates/crypto" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+zeroize = "1.8"
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+getrandom = { version = "0.4", features = ["wasm_js"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+worker = { version = "0.10.0", features = ["queue", "d1"] }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+rusqlite = { version = "0.44", features = ["bundled"] }
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+codegen-units = 1
+strip = true
+panic = "abort"

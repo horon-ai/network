@@ -1,0 +1,51 @@
+{
+  "$schema": "https://developers.cloudflare.com/workers/wrangler/config-schema.json",
+  "name": "horon-network-relay",
+  "main": "build/index.js",
+  "compatibility_date": "2026-03-01",
+  "workers_dev": true,
+  "build": {
+    "command": "worker-build --release"
+  },
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "HORON_RELAY",
+        "class_name": "RelayObject"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["RelayObject"]
+    }
+  ],
+  "triggers": {
+    "crons": ["0 */6 * * *"]
+  },
+  "vars": {
+    "HORON_RELAY_OBJECT_NAME": "primary"
+  }
+  // Optional Cloudflare bindings (uncomment after provisioning resources in your account):
+  //
+  // 1) R2 bucket for Cron-triggered ChaCha20-Poly1305 encrypted backups (Free tier: 10 GB/mo):
+  // "r2_buckets": [
+  //   { "binding": "HORON_BACKUPS", "bucket_name": "horon-network-backups" }
+  // ],
+  //
+  // 2) Queues for metadata-only async audit/notification events (Workers Paid plan):
+  // "queues": {
+  //   "producers": [
+  //     { "binding": "HORON_EVENTS", "queue": "horon-network-events" }
+  //   ],
+  //   "consumers": [
+  //     { "queue": "horon-network-events", "max_batch_size": 25, "max_batch_timeout": 5 }
+  //   ]
+  // },
+  //
+  // 3) D1 database for read-optimized metadata-only audit mirroring (never stores message plaintext):
+  // "d1_databases": [
+  //   { "binding": "HORON_D1", "database_name": "horon-network-audit", "database_id": "<YOUR_D1_ID>" }
+  // ]
+}

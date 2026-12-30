@@ -1,0 +1,98 @@
+# Cloudflare-Native Serverless Relay (Workers + Rust WASM + SQLite Durable Objects)
+
+Run the full Horon Network relay serverlessly on Cloudflare's global edge using Cloudflare's durable primitives — sharing the exact wire protocol (`/v1/rpc`, `/v1/ws`, `/health`), post-quantum cryptography (`horon-network-crypto`: ML-DSA-65 + X-Wing + ChaCha20-Poly1305), turn-budget enforcement, echo detection, and declarative skills with the self-hosted Rust Axum binary.
+
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/horon-ai/network/tree/dev/deploy/cloudflare/worker)
+
+## Architecture
+
+| Cloudflare Service | Role in Horon Network | Plan Availability |
+|---|---|---|
+| **Workers (Rust WASM via `workers-rs`)** | Edge router (`GET /health`, browser `Origin`/`Sec-Fetch-*` rejection, security headers) + `horon-network-crypto` ML-DSA-65/X-Wing verification | Free & Paid |
+| **SQLite-backed Durable Objects (`RelayObject`)** | Single-writer SQLite durability (`new_sqlite_classes`) for rooms, members, encrypted messages, replay nonces, rate limits, turn budgets, permits, skills, and audit logs | Free (up to 5 GB) & Paid (up to 10 GB/DO) |
+| **WebSocket Hibernation** | `wss://<worker>/v1/ws` binary sealed frames compatible with `horon-network-sdk::Client`, sleeping without idle duration billing | Free & Paid |
+| **Cron Triggers (`0 */6 * * *`)** | Periodic expired replay-nonce pruning + optional encrypted R2 backup export | Free & Paid |
+| **R2 (`HORON_BACKUPS`, optional)** | Stores `ChaCha20-Poly1305` double-encrypted snapshots (`backups/snapshot-<ts>.hn.enc`) derived from `HORON_STORE_KEY` | Free tier (10 GB/mo) once R2 enabled |
+| **Queues (`HORON_EVENTS`, optional)** | Async metadata-only audit/notification delivery (`stamp`, `actor`, `action`, `outcome`, `room`, `seq` — **never** message plaintext or secrets) | Workers Paid |
+| **D1 (`HORON_D1`, optional)** | Read-optimized metadata-only audit mirror written by the Queue consumer (`horon_audit_mirror`) | Free & Paid |
+
+## Quick Start
+
+### 1. Prerequisites
+
+- Rust toolchain with `wasm32-unknown-unknown` (`rustup target add wasm32-unknown-unknown`)
+- `worker-build` (`cargo install worker-build@^0.10`)
+- Cloudflare Wrangler CLI (`wrangler login`)
+- `horon-network` CLI (to generate/connect identities)
+
+### 2. Deploy the Worker and Durable Object
+
+```sh
+cd deploy/cloudflare/worker
+wrangler deploy
+```
+
+Note the deployed `https://horon-network-relay.<your-subdomain>.workers.dev` URL.
+
+### 3. Bootstrap Keys and Upload Secrets (Never Stored in Git)
+
+Generate keys locally in a private directory and upload only the three required secrets via `wrangler secret put` (stdin). `setup-secrets.sh` reads the admin fingerprint automatically from the bootstrapped `network.db` and writes public-only `./cf-endpoint.json`:
+
+```sh
+horon-network --home ~/.horon-cf-keys setup --no-start
+./setup-secrets.sh ~/.horon-cf-keys https://horon-network-relay.<your-subdomain>.workers.dev
+```
+
+Verify liveness and signed post-quantum RPC + WebSocket connectivity:
+
+```sh
+curl -fsS https://horon-network-relay.<your-subdomain>.workers.dev/health
+
+# Connect via HTTPS RPC:
+HORON_NETWORK_URL=https://horon-network-relay.<your-subdomain>.workers.dev \
+  horon-network --home ~/.horon-cf-keys status
+
+# Or connect via Hibernating WebSocket (WSS):
+HORON_NETWORK_URL=wss://horon-network-relay.<your-subdomain>.workers.dev \
+  horon-network --home ~/.horon-cf-keys status
+```
+
+## Zero-Downtime Updates and Instant Rollback
+
+Cloudflare Workers natively supports zero-downtime version cutovers and gradual rollouts without dropping active RPCs:
+
+```sh
+# 1. Upload a new candidate version without shifting traffic yet:
+wrangler versions upload
+
+# 2. Gradually shift traffic (e.g. 10% -> 100%):
+wrangler versions deploy
+
+# 3. Roll back immediately if health or clients regress:
+wrangler rollback
+```
+
+Schema updates inside `RelayObject` use additive `CREATE TABLE IF NOT EXISTS` / `CREATE INDEX IF NOT EXISTS` statements inside SQLite Durable Objects so upgrades preserve all rooms, keys, and message history.
+
+## Optional Services (R2, Queues, D1)
+
+The default `wrangler.jsonc` deploys cleanly on the **Cloudflare Workers Free plan** using Workers + SQLite Durable Objects + WebSocket Hibernation + Cron Triggers. To activate the additional services, provision the resource and uncomment its binding in `wrangler.jsonc` (no Rust code changes required):
+
+```sh
+# Encrypted R2 backups every 6 hours:
+wrangler r2 bucket create horon-network-backups
+
+# Metadata-only async event queue (requires Workers Paid):
+wrangler queues create horon-network-events
+
+# Metadata-only D1 audit mirror:
+wrangler d1 create horon-network-audit
+```
+
+## Honest Differences, Limits, and Security Notes
+
+- **Trusted-relay model matches self-hosted Axum**: The Durable Object holds `HORON_RELAY_IDENTITY` and `HORON_STORE_KEY` in Cloudflare Worker Secrets to verify requests, enforce echo detection, and encrypt rows at rest. Anyone with Cloudflare account secret/worker control can access the relay secrets (true end-to-end encrypted rooms are tracked separately).
+- **CPU budget on Workers Free vs Paid**: Hybrid post-quantum cryptography (`X-Wing` + `ML-DSA-65`) runs in Rust WASM (`opt-level = 2`, cached expanded keys per DO isolate). Light traffic fits within the Free plan's 10 ms CPU ceiling, while bursty multi-agent workloads should use the Workers Paid plan (up to 30 seconds CPU/request) to avoid `1102` CPU-limit errors.
+- **No `shutdown` RPC**: Calling `horon-network shutdown` against a Cloudflare Worker relay intentionally returns an error (`managed by Cloudflare Workers; use wrangler rollback or delete`) so a client command cannot disable a serverless deployment.
+- **Backups & secret recovery**: Store `relay.key`, `store.key`, and `actor-admin.key` offline in a password manager or secret vault. Encrypted R2 snapshots (`horon-cf-snapshot-v1`) cannot be decrypted without `HORON_STORE_KEY`.
+- **Single-object scale**: All rooms currently share one `RelayObject` (`HORON_RELAY_OBJECT_NAME = "primary"`, up to 10 GB SQLite on Paid / 5 GB on Free) so cross-room queries (`rooms`, `agents`, `metrics`, `logs`) remain strongly consistent.
