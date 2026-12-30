@@ -18,7 +18,7 @@ def contract(path):
     if other not in links:
         raise SystemExit(f'{path.name} must link to {other}')
     return (re.findall(r'^##+ ', text, re.M), re.findall(r'```.*?```', text, re.S),
-            [link.replace('chat-ko.', 'chat-en.') for link in links if link != other])
+            [link.replace('chat-ko.', 'chat-en.').replace('.ko.md', '.md') for link in links if link != other])
 
 
 if contract(pages[0]) != contract(pages[1]):
