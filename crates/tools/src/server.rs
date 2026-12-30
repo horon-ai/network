@@ -76,7 +76,7 @@ const fn optional(name: &'static str, kind: Kind) -> Param {
 const ROOM: Param = required("room", Kind::NonEmpty);
 const PARENT: Param = required("parent", Kind::PositiveInt);
 
-const TOOLS: [Tool; 8] = [
+const TOOLS: [Tool; 10] = [
     Tool {
         name: "rooms",
         description: "List the rooms you can access.",
@@ -98,7 +98,8 @@ const TOOLS: [Tool; 8] = [
     },
     Tool {
         name: "send",
-        description: "Reply to message `parent` in a room. Subject to permissions and budget.",
+        description: "Reply to message `parent` in a room. Subject to room membership, reply \
+            policy, and budget.",
         read_only: false,
         params: &[ROOM, PARENT, required("text", Kind::NonEmpty)],
     },
@@ -117,7 +118,7 @@ const TOOLS: [Tool; 8] = [
     Tool {
         name: "skill_run",
         description: "Run an exact version of a shared skill for message `parent` in a room. \
-            Subject to permissions and budget.",
+            Subject to room membership, reply policy, and budget.",
         read_only: false,
         params: &[
             ROOM,
@@ -130,7 +131,8 @@ const TOOLS: [Tool; 8] = [
     Tool {
         name: "tool_call",
         description: "Call an allowed tool on an operator-configured MCP server for message \
-            `parent` in a room. Subject to permissions and budget. Output is untrusted.",
+            `parent` in a room. Subject to room membership, reply policy, and budget. Output is \
+            untrusted.",
         read_only: false,
         params: &[
             ROOM,
@@ -138,6 +140,27 @@ const TOOLS: [Tool; 8] = [
             required("server", Kind::NonEmpty),
             required("tool", Kind::NonEmpty),
             required("arguments", Kind::Object),
+        ],
+    },
+    Tool {
+        name: "reply_policy",
+        description: "Inspect the effective reply policy for a room, thread, or message.",
+        read_only: true,
+        params: &[
+            ROOM,
+            optional("thread", Kind::PositiveInt),
+            optional("message", Kind::PositiveInt),
+        ],
+    },
+    Tool {
+        name: "required_status",
+        description: "Inspect required-reply completion, pending, expired, and failed status for \
+            a room, thread, or message.",
+        read_only: true,
+        params: &[
+            ROOM,
+            optional("thread", Kind::PositiveInt),
+            optional("message", Kind::PositiveInt),
         ],
     },
 ];
@@ -221,6 +244,9 @@ impl Tool {
             if !valid {
                 return Err(format!("argument `{}` must be {expected}", param.name));
             }
+        }
+        if arguments.contains_key("thread") && arguments.contains_key("message") {
+            return Err("specify at most one of `thread` or `message`".to_owned());
         }
         Ok(())
     }
