@@ -139,6 +139,10 @@ async fn relay_rejects_browser_origin_and_fetch_metadata_and_sets_security_heade
         .call(Action::Create {
             room: "bounds".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -343,6 +347,10 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
         .call(Action::Create {
             room: "vault".into(),
             e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -384,6 +392,12 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
             attachment: Some("blueprint.pdf".into()),
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -418,6 +432,12 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -453,6 +473,12 @@ async fn e2ee_room_hides_plaintext_from_relay_operator_and_rotates_on_removal() 
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -560,6 +586,10 @@ async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
             .call(Action::Create {
                 room: room.into(),
                 e2ee: true,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -602,6 +632,12 @@ async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -641,6 +677,12 @@ async fn revoke_invalidates_lost_device_across_e2ee_rooms_and_rotates_keys() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -795,6 +837,12 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -821,6 +869,12 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -857,6 +911,12 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -879,6 +939,12 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -921,6 +987,12 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .is_err()
@@ -942,6 +1014,12 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap_err();
@@ -998,6 +1076,10 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
     zoe.call(Action::Create {
         room: "zoe-vault".into(),
         e2ee: true,
+        responders: None,
+        require_all: false,
+        deadline: None,
+        max_retries: None,
     })
     .await
     .unwrap();
@@ -1023,6 +1105,12 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
         attachment: None,
         ciphertext: None,
         epoch: None,
+        responders: None,
+        require_all: false,
+        require: None,
+        no_require: false,
+        deadline: None,
+        max_retries: None,
     })
     .await
     .unwrap();
@@ -1058,6 +1146,12 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1100,6 +1194,12 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1131,6 +1231,12 @@ async fn e2ee_owner_sorting_after_members_persists_owner_key_first_and_survives_
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1180,6 +1286,10 @@ async fn e2ee_tampered_wrapped_key_fails_closed_as_rejected() {
         .call(Action::Create {
             room: "tamper-vault".into(),
             e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1233,6 +1343,12 @@ async fn e2ee_tampered_wrapped_key_fails_closed_as_rejected() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap_err();
@@ -1241,6 +1357,977 @@ async fn e2ee_tampered_wrapped_key_fails_closed_as_rejected() {
         "send with tampered wrapped key must fail closed as Rejected, got: {send_err:#}"
     );
 
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn e2ee_reply_policy_and_require_all() {
+    let (dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let alice_id = Identity::generate();
+    let bot_a_id = Identity::generate();
+    let bot_b_id = Identity::generate();
+    let bot_c_id = Identity::generate();
+
+    let http_endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub.clone(),
+    };
+    let ws_endpoint = Endpoint {
+        url: format!("ws://{addr}"),
+        relay: relay_pub,
+    };
+
+    let admin = Client::new(http_endpoint.clone(), "admin".into(), admin_id).unwrap();
+    for (id, fp, human) in [
+        ("alice", alice_id.public().fingerprint(), true),
+        ("bot-a", bot_a_id.public().fingerprint(), false),
+        ("bot-b", bot_b_id.public().fingerprint(), false),
+        ("bot-c", bot_c_id.public().fingerprint(), false),
+    ] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: fp,
+                human,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let alice = Client::new(http_endpoint.clone(), "alice".into(), alice_id).unwrap();
+    let bot_a = Client::new(ws_endpoint, "bot-a".into(), bot_a_id).unwrap();
+    let bot_b = Client::new(http_endpoint.clone(), "bot-b".into(), bot_b_id).unwrap();
+    let bot_c = Client::new(http_endpoint, "bot-c".into(), bot_c_id).unwrap();
+
+    // Create an E2EE room with room-level responders and require_all defaults.
+    admin
+        .call(Action::Create {
+            room: "e2ee-policy".into(),
+            e2ee: true,
+            responders: Some(vec!["bot-a".into(), "bot-b".into()]),
+            require_all: true,
+            deadline: Some(180),
+            max_retries: Some(2),
+        })
+        .await
+        .unwrap();
+
+    for peer in ["alice", "bot-a", "bot-b", "bot-c"] {
+        admin
+            .call(Action::Invite {
+                room: "e2ee-policy".into(),
+                peer: peer.into(),
+            })
+            .await
+            .unwrap();
+    }
+    for client in [&alice, &bot_a, &bot_b, &bot_c] {
+        client
+            .call(Action::Join {
+                room: "e2ee-policy".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    // Verify room policy visibility over HTTP and WebSocket transports.
+    let room_pol = admin
+        .call(Action::Policy {
+            room: "e2ee-policy".into(),
+            thread: None,
+            message: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(room_pol["effective"]["source"], "room");
+    assert_eq!(room_pol["effective"]["mode"], "allowlist");
+    assert_eq!(
+        room_pol["effective"]["responders"],
+        serde_json::json!(["bot-a", "bot-b"])
+    );
+    assert_eq!(room_pol["effective"]["require_mode"], "all");
+    assert_eq!(room_pol["effective"]["deadline_secs"], 180);
+    assert_eq!(room_pol["effective"]["max_retries"], 2);
+
+    let bot_a_pol = bot_a
+        .call(Action::Policy {
+            room: "e2ee-policy".into(),
+            thread: None,
+            message: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bot_a_pol["effective"]["allowed_for_caller"], true);
+    let bot_c_pol = bot_c
+        .call(Action::Policy {
+            room: "e2ee-policy".into(),
+            thread: None,
+            message: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(bot_c_pol["effective"]["allowed_for_caller"], false);
+
+    // Owner sends E2EE message with --require-all before explicit key wrap sync;
+    // SDK resyncs keys for newly joined members and preserves policy metadata on retry.
+    let secret_1 = "E2EE-REQUIRE-ALL-SECRET-ALPHA-4411";
+    let sent_1 = admin
+        .call(Action::Send {
+            room: "e2ee-policy".into(),
+            text: secret_1.into(),
+            parent: None,
+            id: Some("pol-e2ee-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: true,
+            require: None,
+            no_require: false,
+            deadline: Some(120),
+            max_retries: Some(2),
+        })
+        .await
+        .unwrap();
+    let seq_1 = sent_1["seq"].as_i64().unwrap();
+    assert_eq!(sent_1["required"]["mode"], "all");
+    assert_eq!(
+        sent_1["required"]["actors"],
+        serde_json::json!(["bot-a", "bot-b"])
+    );
+    assert_eq!(sent_1["required"]["max_retries"], 2);
+
+    // Warm Alice on epoch 1 before member removal rotates the room epoch.
+    let alice_e1 = alice
+        .call(Action::History {
+            room: "e2ee-policy".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_e1[0]["epoch"], 1);
+    assert_eq!(alice_e1[0]["decrypted"], true);
+    assert_eq!(alice_e1[0]["untrusted"]["text"], secret_1);
+
+    // Allowed agents decrypt the E2EE root message, claim permits, and complete required turns.
+    let reply_a = "BOT-A-E2EE-REQUIRED-REPLY-1199";
+    let reply_b = "BOT-B-E2EE-REQUIRED-REPLY-2288";
+    for (agent, reply_text, msg_id) in [
+        (&bot_a, reply_a, "pol-e2ee-reply-a"),
+        (&bot_b, reply_b, "pol-e2ee-reply-b"),
+    ] {
+        let hist = agent
+            .call(Action::History {
+                room: "e2ee-policy".into(),
+                after: 0,
+                thread: Some(seq_1),
+            })
+            .await
+            .unwrap();
+        assert_eq!(hist[0]["decrypted"], true);
+        assert_eq!(hist[0]["untrusted"]["text"], secret_1);
+        let claim = agent
+            .call(Action::Claim {
+                room: "e2ee-policy".into(),
+                parent: seq_1,
+                kind: "reply".into(),
+            })
+            .await
+            .unwrap();
+        let permit = claim["permit"].as_str().unwrap().to_owned();
+        agent
+            .call(Action::Send {
+                room: "e2ee-policy".into(),
+                text: reply_text.into(),
+                parent: Some(seq_1),
+                id: Some(msg_id.into()),
+                permit: Some(permit),
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+    }
+
+    let req_1 = bot_a
+        .call(Action::RequiredStatus {
+            room: "e2ee-policy".into(),
+            thread: None,
+            message: Some(seq_1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(req_1["status"], "completed");
+    assert_eq!(req_1["complete"], true);
+    assert_eq!(req_1["answered"], serde_json::json!(["bot-a", "bot-b"]));
+    assert_eq!(req_1["missing"], serde_json::json!([]));
+
+    let admin_hist_1 = admin
+        .call(Action::History {
+            room: "e2ee-policy".into(),
+            after: seq_1,
+            thread: Some(seq_1),
+        })
+        .await
+        .unwrap();
+    assert_eq!(admin_hist_1[0]["decrypted"], true);
+    assert_eq!(admin_hist_1[0]["untrusted"]["text"], reply_a);
+    assert_eq!(admin_hist_1[1]["decrypted"], true);
+    assert_eq!(admin_hist_1[1]["untrusted"]["text"], reply_b);
+
+    // Removing bot-c rotates the E2EE room to epoch 2 while warm Alice still caches epoch 1.
+    admin
+        .call(Action::Role {
+            room: "e2ee-policy".into(),
+            peer: "bot-c".into(),
+            role: "remove".into(),
+        })
+        .await
+        .unwrap();
+
+    // Warm Alice sends with narrowed --responders and explicit --require; SDK hits epoch resync
+    // (epoch 1 -> 2) and must preserve all 6 policy fields across the retry.
+    let denied_before_resync = admin.call(Action::Metrics).await.unwrap()["denied"]
+        .as_i64()
+        .unwrap();
+    let secret_2 = "ALICE-EPOCH2-RESYNC-SECRET-7733";
+    let sent_2 = alice
+        .call(Action::Send {
+            room: "e2ee-policy".into(),
+            text: secret_2.into(),
+            parent: None,
+            id: Some("pol-e2ee-2".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: Some(vec!["bot-a".into()]),
+            require_all: false,
+            require: Some(vec!["bot-a".into()]),
+            no_require: false,
+            deadline: Some(90),
+            max_retries: Some(3),
+        })
+        .await
+        .unwrap();
+    let denied_after_resync = admin.call(Action::Metrics).await.unwrap()["denied"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        denied_after_resync - denied_before_resync,
+        1,
+        "warm Alice must hit stale-epoch rejection once before resyncing and retrying"
+    );
+    let seq_2 = sent_2["seq"].as_i64().unwrap();
+    assert_eq!(sent_2["required"]["mode"], "explicit");
+    assert_eq!(sent_2["required"]["actors"], serde_json::json!(["bot-a"]));
+    assert_eq!(sent_2["required"]["max_retries"], 3);
+
+    let msg_2_pol = admin
+        .call(Action::Policy {
+            room: "e2ee-policy".into(),
+            thread: None,
+            message: Some(seq_2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(msg_2_pol["effective"]["source"], "message");
+    assert_eq!(msg_2_pol["effective"]["mode"], "allowlist");
+    assert_eq!(
+        msg_2_pol["effective"]["responders"],
+        serde_json::json!(["bot-a"])
+    );
+    assert_eq!(msg_2_pol["effective"]["require_mode"], "explicit");
+    assert_eq!(
+        msg_2_pol["effective"]["required"],
+        serde_json::json!(["bot-a"])
+    );
+    assert_eq!(msg_2_pol["effective"]["deadline_secs"], 90);
+    assert_eq!(msg_2_pol["effective"]["max_retries"], 3);
+
+    let bot_a_hist_2 = bot_a
+        .call(Action::History {
+            room: "e2ee-policy".into(),
+            after: seq_2 - 1,
+            thread: Some(seq_2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(bot_a_hist_2[0]["epoch"], 2);
+    assert_eq!(bot_a_hist_2[0]["decrypted"], true);
+    assert_eq!(bot_a_hist_2[0]["untrusted"]["text"], secret_2);
+
+    let claim_2 = bot_a
+        .call(Action::Claim {
+            room: "e2ee-policy".into(),
+            parent: seq_2,
+            kind: "reply".into(),
+        })
+        .await
+        .unwrap();
+    let reply_a_e2 = "BOT-A-EPOCH2-REPLY-5544";
+    bot_a
+        .call(Action::Send {
+            room: "e2ee-policy".into(),
+            text: reply_a_e2.into(),
+            parent: Some(seq_2),
+            id: Some("pol-e2ee-reply-a2".into()),
+            permit: Some(claim_2["permit"].as_str().unwrap().to_owned()),
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+
+    let req_2 = admin
+        .call(Action::RequiredStatus {
+            room: "e2ee-policy".into(),
+            thread: None,
+            message: Some(seq_2),
+        })
+        .await
+        .unwrap();
+    assert_eq!(req_2["status"], "completed");
+    assert_eq!(req_2["complete"], true);
+    assert_eq!(req_2["answered"], serde_json::json!(["bot-a"]));
+
+    // --no-require on an E2EE send suppresses the room's default require_all policy.
+    let sent_no_req = admin
+        .call(Action::Send {
+            room: "e2ee-policy".into(),
+            text: "E2EE-NO-REQUIRE-MSG-8821".into(),
+            parent: None,
+            id: Some("pol-e2ee-no-req".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: true,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    assert!(sent_no_req.get("required").is_none());
+
+    // Pre-encrypted ciphertext path forwards policy fields verbatim.
+    let pre_ct = horon_network_crypto::seal_e2ee_message(
+        &[9; 32],
+        "e2ee-policy",
+        2,
+        "admin",
+        "pol-e2ee-pre-ct",
+        None,
+        br#"{"text":"pre-encrypted"}"#,
+    )
+    .unwrap();
+    let sent_pre = admin
+        .call(Action::Send {
+            room: "e2ee-policy".into(),
+            text: String::new(),
+            parent: None,
+            id: Some("pol-e2ee-pre-ct".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: Some(pre_ct),
+            epoch: Some(2),
+            responders: Some(vec!["bot-b".into()]),
+            require_all: false,
+            require: Some(vec!["bot-b".into()]),
+            no_require: false,
+            deadline: Some(75),
+            max_retries: Some(1),
+        })
+        .await
+        .unwrap();
+    let pre_seq = sent_pre["seq"].as_i64().unwrap();
+    assert_eq!(sent_pre["required"]["mode"], "explicit");
+    assert_eq!(sent_pre["required"]["actors"], serde_json::json!(["bot-b"]));
+    assert_eq!(sent_pre["required"]["max_retries"], 1);
+    let pre_pol = admin
+        .call(Action::Policy {
+            room: "e2ee-policy".into(),
+            thread: None,
+            message: Some(pre_seq),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        pre_pol["effective"]["responders"],
+        serde_json::json!(["bot-b"])
+    );
+    assert_eq!(pre_pol["effective"]["deadline_secs"], 75);
+
+    // PolicyAudit records room creation policy, message overrides, and required tasks.
+    let audit = admin
+        .call(Action::PolicyAudit {
+            room: "e2ee-policy".into(),
+            limit: 50,
+        })
+        .await
+        .unwrap();
+    let audit_rows = audit.as_array().unwrap();
+    assert!(
+        audit_rows
+            .iter()
+            .any(|row| row["scope"] == "room" && row["change"] == "set"),
+        "expected room policy audit row: {audit}"
+    );
+    assert!(
+        audit_rows.iter().any(|row| row["scope"] == "message"
+            && row["target_seq"] == seq_2
+            && row["actor"] == "alice"
+            && row["change"] == "require"),
+        "expected alice epoch-2 require audit row: {audit}"
+    );
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    // Relay SQLite never saw any E2EE message plaintext.
+    let raw_db = std::fs::read(dir.path().join("relay.db")).unwrap();
+    for secret in [
+        secret_1,
+        reply_a,
+        reply_b,
+        secret_2,
+        reply_a_e2,
+        "E2EE-NO-REQUIRE-MSG-8821",
+    ] {
+        assert!(
+            !raw_db.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "raw relay.db leaked E2EE secret {secret}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn reply_policy_rejected_surfaces_without_masking() {
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let alice_id = Identity::generate();
+    let bot_ok_id = Identity::generate();
+    let bot_no_id = Identity::generate();
+    let bot_no_bytes = serde_json::to_vec(&bot_no_id).unwrap();
+
+    let http_endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub.clone(),
+    };
+    let ws_endpoint = Endpoint {
+        url: format!("ws://{addr}"),
+        relay: relay_pub,
+    };
+
+    let admin = Client::new(http_endpoint.clone(), "admin".into(), admin_id).unwrap();
+    for (id, fp, human) in [
+        ("alice", alice_id.public().fingerprint(), true),
+        ("bot-ok", bot_ok_id.public().fingerprint(), false),
+        ("bot-no", bot_no_id.public().fingerprint(), false),
+    ] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: fp,
+                human,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let alice = Client::new(http_endpoint.clone(), "alice".into(), alice_id).unwrap();
+    let bot_ok = Client::new(http_endpoint.clone(), "bot-ok".into(), bot_ok_id).unwrap();
+    let bot_no = Client::new(http_endpoint, "bot-no".into(), bot_no_id).unwrap();
+    let bot_no_ws = Client::new(
+        ws_endpoint,
+        "bot-no".into(),
+        serde_json::from_slice(&bot_no_bytes).unwrap(),
+    )
+    .unwrap();
+
+    for (room, e2ee) in [("deny-e2ee", true), ("deny-plain", false)] {
+        admin
+            .call(Action::Create {
+                room: room.into(),
+                e2ee,
+                responders: Some(vec!["bot-ok".into()]),
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        for peer in ["alice", "bot-ok", "bot-no"] {
+            admin
+                .call(Action::Invite {
+                    room: room.into(),
+                    peer: peer.into(),
+                })
+                .await
+                .unwrap();
+        }
+        for client in [&alice, &bot_ok, &bot_no] {
+            client
+                .call(Action::Join { room: room.into() })
+                .await
+                .unwrap();
+        }
+    }
+
+    let e2ee_msg = admin
+        .call(Action::Send {
+            room: "deny-e2ee".into(),
+            text: "root-e2ee".into(),
+            parent: None,
+            id: Some("deny-e2ee-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let plain_msg = admin
+        .call(Action::Send {
+            room: "deny-plain".into(),
+            text: "root-plain".into(),
+            parent: None,
+            id: Some("deny-plain-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Warm bot-no's E2EE key cache so Send hits the relay directly in a single RPC.
+    bot_no.sync_room_keys("deny-e2ee").await.unwrap();
+    bot_no.sync_room_keys("deny-plain").await.unwrap();
+
+    let assert_single_rejected = |before: i64, after: i64, err: anyhow::Error, needle: &str| {
+        assert!(
+            err.is::<Rejected>(),
+            "expected Rejected error containing '{needle}', got: {err:#}"
+        );
+        assert!(
+            err.to_string().contains(needle),
+            "expected error containing '{needle}', got: {err}"
+        );
+        assert_eq!(
+            after - before,
+            2,
+            "policy denial must not be retried (expected +1 rejected RPC and +1 metrics RPC)"
+        );
+    };
+
+    // 1. Excluded agent Claim denied on E2EE room (HTTP) and plaintext room (WS).
+    let before = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    let err = bot_no
+        .call(Action::Claim {
+            room: "deny-e2ee".into(),
+            parent: e2ee_msg,
+            kind: "reply".into(),
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "reply policy denied");
+
+    let before = after;
+    let err = bot_no_ws
+        .call(Action::Claim {
+            room: "deny-plain".into(),
+            parent: plain_msg,
+            kind: "reply".into(),
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "reply policy denied");
+
+    // 2. Excluded agent Send denied on both E2EE loop and plaintext path.
+    let before = after;
+    let err = bot_no
+        .call(Action::Send {
+            room: "deny-e2ee".into(),
+            text: "unallowed-e2ee".into(),
+            parent: Some(e2ee_msg),
+            id: Some("deny-send-e2ee".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "reply policy denied");
+
+    let before = after;
+    let err = bot_no
+        .call(Action::Send {
+            room: "deny-plain".into(),
+            text: "unallowed-plain".into(),
+            parent: Some(plain_msg),
+            id: Some("deny-send-plain".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "reply policy denied");
+
+    // 3. Non-owner human SetPolicy on room and widening Send denied as Rejected.
+    let before = after;
+    let err = alice
+        .call(Action::SetPolicy {
+            room: "deny-e2ee".into(),
+            thread: None,
+            message: None,
+            responders: Some(vec!["all".into()]),
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "room owner required");
+
+    let before = after;
+    let err = alice
+        .call(Action::Send {
+            room: "deny-plain".into(),
+            text: "widen-attempt".into(),
+            parent: None,
+            id: Some("deny-widen".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: Some(vec!["bot-ok".into(), "bot-no".into()]),
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "non-owner cannot widen");
+
+    // 4. Non-owner PolicyAudit (an idempotent-classified action) still surfaces Rejected in 1 RPC.
+    let before = after;
+    let err = alice
+        .call(Action::PolicyAudit {
+            room: "deny-e2ee".into(),
+            limit: 10,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "room owner or administrator required");
+
+    // 5. Agent SetPolicy denied over both HTTP and WS.
+    let before = after;
+    let err = bot_ok
+        .call(Action::SetPolicy {
+            room: "deny-e2ee".into(),
+            thread: None,
+            message: None,
+            responders: Some(vec!["all".into()]),
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "requires a human key");
+
+    let before = after;
+    let err = bot_no_ws
+        .call(Action::SetPolicy {
+            room: "deny-plain".into(),
+            thread: None,
+            message: Some(plain_msg),
+            responders: Some(vec!["bot-no".into()]),
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap_err();
+    let after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_single_rejected(before, after, err, "requires a human key");
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn policy_actions_idempotent_retry_classification() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let admin_bytes = serde_json::to_vec(&admin_id).unwrap();
+    let bot_id = Identity::generate();
+
+    let direct_endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub.clone(),
+    };
+    let admin = Client::new(direct_endpoint.clone(), "admin".into(), admin_id).unwrap();
+    admin
+        .call(Action::Register {
+            id: "bot-a".into(),
+            fingerprint: bot_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Create {
+            room: "retry-pol".into(),
+            e2ee: false,
+            responders: Some(vec!["bot-a".into()]),
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "retry-pol".into(),
+            peer: "bot-a".into(),
+        })
+        .await
+        .unwrap();
+    let bot = Client::new(direct_endpoint, "bot-a".into(), bot_id).unwrap();
+    bot.call(Action::Join {
+        room: "retry-pol".into(),
+    })
+    .await
+    .unwrap();
+    let msg_seq = admin
+        .call(Action::Send {
+            room: "retry-pol".into(),
+            text: "need reply".into(),
+            parent: None,
+            id: Some("retry-pol-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: true,
+            require: None,
+            no_require: false,
+            deadline: Some(120),
+            max_retries: Some(2),
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Local TCP proxy that drops the first connection whenever drop_next is set.
+    let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let drop_next = Arc::new(AtomicBool::new(false));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let drop_flag = drop_next.clone();
+    let attempt_counter = attempts.clone();
+    let proxy_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut inbound, _)) = proxy_listener.accept().await else {
+                break;
+            };
+            attempt_counter.fetch_add(1, Ordering::SeqCst);
+            if drop_flag.swap(false, Ordering::SeqCst) {
+                drop(inbound);
+                continue;
+            }
+            tokio::spawn(async move {
+                if let Ok(mut outbound) = tokio::net::TcpStream::connect(addr).await {
+                    let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                }
+            });
+        }
+    });
+
+    let fresh_proxy_client = || {
+        Client::new(
+            Endpoint {
+                url: format!("http://{proxy_addr}"),
+                relay: relay_pub.clone(),
+            },
+            "admin".into(),
+            serde_json::from_slice(&admin_bytes).unwrap(),
+        )
+        .unwrap()
+    };
+
+    // Idempotent policy actions retry after a single transport drop and succeed on attempt 2.
+    for action in [
+        Action::Policy {
+            room: "retry-pol".into(),
+            thread: None,
+            message: None,
+        },
+        Action::PolicyAudit {
+            room: "retry-pol".into(),
+            limit: 10,
+        },
+        Action::RequiredStatus {
+            room: "retry-pol".into(),
+            thread: None,
+            message: Some(msg_seq),
+        },
+        Action::ClearPolicy {
+            room: "retry-pol".into(),
+            thread: None,
+            message: None,
+        },
+    ] {
+        attempts.store(0, Ordering::SeqCst);
+        drop_next.store(true, Ordering::SeqCst);
+        let res = fresh_proxy_client().call(action).await;
+        assert!(
+            res.is_ok(),
+            "idempotent policy action should retry: {res:?}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    }
+
+    // Mutating policy actions (SetPolicy, RetryRequired) must NOT auto-retry on transport drop.
+    for action in [
+        Action::SetPolicy {
+            room: "retry-pol".into(),
+            thread: None,
+            message: None,
+            responders: Some(vec!["bot-a".into()]),
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        },
+        Action::RetryRequired {
+            room: "retry-pol".into(),
+            seq: msg_seq,
+            actor: None,
+            extend_deadline: None,
+        },
+    ] {
+        attempts.store(0, Ordering::SeqCst);
+        drop_next.store(true, Ordering::SeqCst);
+        let err = fresh_proxy_client().call(action).await.unwrap_err();
+        assert!(
+            !err.is::<Rejected>(),
+            "expected raw transport error without retry, got Rejected: {err:#}"
+        );
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    }
+
+    proxy_task.abort();
     admin.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }

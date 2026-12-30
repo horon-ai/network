@@ -84,6 +84,8 @@ struct E2eeCache {
 ///
 /// `Send` is safe because [`Client::call`] always pins a stable `client_id` before sending,
 /// and the relay deduplicates `(actor, client_id)` atomically inside SQLite.
+/// Read-only policy queries and `ClearPolicy` are also idempotent; mutating policy writes
+/// (`SetPolicy`, `RetryRequired`) are intentionally excluded.
 fn is_idempotent_for_retry(action: &Action) -> bool {
     matches!(
         action,
@@ -99,6 +101,10 @@ fn is_idempotent_for_retry(action: &Action) -> bool {
             | Action::Read { .. }
             | Action::Keys { .. }
             | Action::PublishKey { .. }
+            | Action::Policy { .. }
+            | Action::PolicyAudit { .. }
+            | Action::RequiredStatus { .. }
+            | Action::ClearPolicy { .. }
             | Action::Send { id: Some(_), .. }
     )
 }
@@ -403,7 +409,7 @@ impl Client {
 
     pub async fn call(&self, action: Action) -> Result<Value> {
         match action {
-            Action::Create { ref room, e2ee } => {
+            Action::Create { ref room, e2ee, .. } => {
                 let room_name = room.clone();
                 let out = self.raw_call(action).await?;
                 self.e2ee
@@ -469,6 +475,12 @@ impl Client {
                 attachment,
                 ciphertext,
                 epoch,
+                responders,
+                require_all,
+                require,
+                no_require,
+                deadline,
+                max_retries,
             } => {
                 let client_id = id.get_or_insert_with(random_id).clone();
                 if ciphertext.is_some() {
@@ -483,6 +495,12 @@ impl Client {
                             attachment,
                             ciphertext,
                             epoch,
+                            responders,
+                            require_all,
+                            require,
+                            no_require,
+                            deadline,
+                            max_retries,
                         })
                         .await;
                 }
@@ -534,6 +552,12 @@ impl Client {
                             attachment,
                             ciphertext: None,
                             epoch: None,
+                            responders,
+                            require_all,
+                            require,
+                            no_require,
+                            deadline,
+                            max_retries,
                         })
                         .await;
                 }
@@ -586,6 +610,12 @@ impl Client {
                             attachment: None,
                             ciphertext: Some(ct),
                             epoch: Some(send_epoch),
+                            responders: responders.clone(),
+                            require_all,
+                            require: require.clone(),
+                            no_require,
+                            deadline,
+                            max_retries,
                         })
                         .await;
                     match attempt {
