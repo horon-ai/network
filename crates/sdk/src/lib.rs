@@ -432,17 +432,22 @@ impl Client {
                 let client_id = id.get_or_insert_with(random_id).clone();
                 if ciphertext.is_none() {
                     let known = self.e2ee.lock().await.room_mode.get(room).copied();
-                    let is_e2ee = match known {
-                        Some(flag) => flag,
+                    let (is_e2ee, fresh_sync) = match known {
+                        Some(flag) => (flag, None),
                         None => {
                             let synced = self.sync_room_keys(room).await?;
-                            synced["e2ee"].as_bool().unwrap_or(false)
+                            let flag = synced["e2ee"].as_bool().unwrap_or(false);
+                            (flag, Some(synced))
                         }
                     };
                     if is_e2ee {
                         validate_plaintext_fields(text, link.as_deref(), attachment.as_deref())?;
-                        // Ensure current epoch key is fresh and wrapped for any newly joined members.
-                        let synced = self.sync_room_keys(room).await?;
+                        // Reuse the initial sync on cold clients; otherwise refresh so newly joined
+                        // members receive wrapped epoch keys before sending.
+                        let synced = match fresh_sync {
+                            Some(already) => already,
+                            None => self.sync_room_keys(room).await?,
+                        };
                         let epoch = synced["epoch"].as_i64().unwrap_or(1);
                         let key = {
                             let cache = self.e2ee.lock().await;
@@ -456,11 +461,11 @@ impl Client {
                                 "missing E2EE key for room '{room}' epoch {epoch}; ask the room owner to run sync-keys"
                             )))
                         })?;
-                        let plain = serde_json::to_vec(&json!({
+                        let plain = Zeroizing::new(serde_json::to_vec(&json!({
                             "text": text,
                             "link": link,
                             "attachment": attachment
-                        }))?;
+                        }))?);
                         let ct = seal_e2ee_message(
                             &key,
                             room,
@@ -523,10 +528,12 @@ impl Client {
                             let parent = row["parent"].as_i64();
                             let ct = row["untrusted"]["ciphertext"].as_str()?;
                             let key = cache.keys.get(&(room_name.clone(), epoch))?;
-                            let plain = open_e2ee_message(
-                                key, &room_name, epoch, msg_actor, client_id, parent, ct,
-                            )
-                            .ok()?;
+                            let plain = Zeroizing::new(
+                                open_e2ee_message(
+                                    key, &room_name, epoch, msg_actor, client_id, parent, ct,
+                                )
+                                .ok()?,
+                            );
                             serde_json::from_slice(&plain).ok()
                         })();
                         match decrypted {
@@ -557,12 +564,12 @@ impl Client {
         };
         let mut delays = retry_delays.iter().copied();
         loop {
-            let plain = serde_json::to_vec(&Request {
+            let plain = Zeroizing::new(serde_json::to_vec(&Request {
                 actor: self.actor.clone(),
                 nonce: random_id(),
                 time: now(),
                 action: action.clone(),
-            })?;
+            })?);
             let (packet, session) = request(&self.identity, &self.relay, &plain)?;
             let payload = serde_json::to_vec(&packet)?;
             ensure!(
@@ -570,7 +577,7 @@ impl Client {
                 Rejected("request exceeds relay frame limit".into())
             );
             let exchanged = timeout(Duration::from_secs(15), self.exchange(payload)).await;
-            let response = match exchanged {
+            let mut response = Zeroizing::new(match exchanged {
                 Ok(Ok(bytes)) => bytes,
                 Ok(Err(err)) => {
                     if let Some(delay_ms) = delays.next() {
@@ -581,8 +588,9 @@ impl Client {
                     return Err(err);
                 }
                 Err(elapsed) => return Err(elapsed.into()),
-            };
-            let v: Value = serde_json::from_slice(&session.open(&response)?)?;
+            });
+            session.open_in_place(&mut response)?;
+            let v: Value = serde_json::from_slice(&response)?;
             if let Some(error) = v.get("error") {
                 if v["retryable"] == true {
                     bail!("relay deferred request: {error}")

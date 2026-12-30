@@ -86,17 +86,41 @@ impl<'a, 'b> RoomKeyCache<'a, 'b> {
     }
 }
 
-fn aad(room: &str, seq: i64, actor: &str, parent: Option<i64>, root: i64) -> Vec<u8> {
-    format!("message/{room}/{seq}/{actor}/{parent:?}/{root}").into_bytes()
+fn message_aad<'a>(
+    room: &str,
+    seq: i64,
+    actor: &str,
+    parent: Option<i64>,
+    root: i64,
+    stack: &'a mut [u8; 256],
+    heap: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    use std::io::Write as _;
+    let mut cursor = &mut stack[..];
+    if write!(cursor, "message/{room}/{seq}/{actor}/{parent:?}/{root}").is_ok() {
+        let len = 256 - cursor.len();
+        return &stack[..len];
+    }
+    heap.clear();
+    let _ = write!(heap, "message/{room}/{seq}/{actor}/{parent:?}/{root}");
+    heap.as_slice()
 }
 
 fn decrypt_row(keys: &mut RoomKeyCache<'_, '_>, room: &str, row: MessageRow) -> Result<Value> {
-    let data = open(
-        keys.get(row.epoch),
-        &aad(room, row.seq, &row.actor, row.parent, row.root),
-        &row.payload,
-    )?;
-    let untrusted: Value = serde_json::from_slice(&data)?;
+    let mut aad_stack = [0u8; 256];
+    let mut aad_heap = Vec::new();
+    let aad = message_aad(
+        room,
+        row.seq,
+        &row.actor,
+        row.parent,
+        row.root,
+        &mut aad_stack,
+        &mut aad_heap,
+    );
+    let mut payload = Zeroizing::new(row.payload);
+    open_in_place(keys.get(row.epoch), aad, &mut payload)?;
+    let untrusted: Value = serde_json::from_slice(&payload)?;
     if untrusted.get("e2ee") == Some(&Value::Bool(true)) {
         return Ok(json!({
             "actor": row.actor,
@@ -187,7 +211,9 @@ impl ContextTx<'_> {
                 if room.contains(':') {
                     let peer: String = db
                         .prepare_cached("SELECT actor FROM members WHERE room=?1 AND actor!=?2")?
-                        .query_row(params![room, me], |r| r.get(0))?;
+                        .query_row(params![room, me], |r| r.get(0))
+                        .optional()?
+                        .context("DM peer unavailable")?;
                     ensure!(!self.blocked(&peer)?, "DM blocked");
                 }
                 let id = id.context("provide a stable message ID for retries")?;
@@ -260,11 +286,11 @@ impl ContextTx<'_> {
                     )?
                     .query_row([], |r| r.get(0))?;
                 let root = root.unwrap_or(seq);
-                let enc = seal(
-                    keys.get(epoch),
-                    &aad(&room, seq, me, parent, root),
-                    &serde_json::to_vec(&data)?,
-                )?;
+                let mut aad_stack = [0u8; 256];
+                let mut aad_heap = Vec::new();
+                let aad = message_aad(&room, seq, me, parent, root, &mut aad_stack, &mut aad_heap);
+                let encoded = Zeroizing::new(serde_json::to_vec(&data)?);
+                let enc = seal(keys.get(epoch), aad, &encoded)?;
                 db.prepare_cached(
                     "INSERT INTO messages(seq,room,actor,stamp,root,parent,epoch,payload,client_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                 )?

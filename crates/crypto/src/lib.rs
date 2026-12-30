@@ -348,6 +348,12 @@ impl Session {
     pub fn open(self, sealed: &[u8]) -> Result<Vec<u8>> {
         open(&self.reply_key, &[], sealed).context("reply does not belong to this request")
     }
+
+    /// Decrypts and authenticates the answer to the sent request in place,
+    /// avoiding an extra copy of `buffer`.
+    pub fn open_in_place(self, buffer: &mut Vec<u8>) -> Result<()> {
+        open_in_place(&self.reply_key, &[], buffer).context("reply does not belong to this request")
+    }
 }
 
 fn reply_transcript(recipient: &Public, kem: &[u8], sealed: &[u8]) -> [u8; 32] {
@@ -860,8 +866,10 @@ fn decrypt_in_place_raw(key: &[u8; 32], aad: &[u8], buffer: &mut [u8]) -> Result
     Ok(end)
 }
 
-/// Replaces `nonce || ciphertext || tag` in `buffer` with the plaintext.
-fn open_in_place(key: &[u8; 32], aad: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
+/// Replaces `nonce || ciphertext || tag` in `buffer` with the authenticated plaintext in place.
+///
+/// Fails without revealing unauthenticated plaintext if the key, `aad`, or any byte differs.
+pub fn open_in_place(key: &[u8; 32], aad: &[u8], buffer: &mut Vec<u8>) -> Result<()> {
     let end = decrypt_in_place_raw(key, aad, buffer)?;
     buffer.copy_within(NONCE_LEN..end, 0);
     buffer.truncate(end - NONCE_LEN);

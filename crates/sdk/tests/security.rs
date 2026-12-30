@@ -627,6 +627,7 @@ async fn unauthenticated_websocket_ping_flood_is_disconnected_without_exhausting
 async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
     let (dir, addr, relay_pub, admin_id, task) = start_relay().await;
     let alice_id = Identity::generate();
+    let alice_bytes = serde_json::to_vec(&alice_id).unwrap();
     let alice_fp = alice_id.public().fingerprint();
     let bob_id = Identity::generate();
     let bob_fp = bob_id.public().fingerprint();
@@ -635,7 +636,7 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
         relay: relay_pub,
     };
     let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
-    let alice = Client::new(endpoint, "alice".into(), alice_id).unwrap();
+    let alice = Client::new(endpoint.clone(), "alice".into(), alice_id).unwrap();
 
     for (id, fp) in [("alice", alice_fp), ("bob", bob_fp)] {
         admin
@@ -704,7 +705,7 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
         .unwrap();
     let admin_hist = admin
         .call(Action::History {
-            room,
+            room: room.clone(),
             after: 0,
             thread: None,
         })
@@ -712,6 +713,38 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
         .unwrap();
     assert_eq!(admin_hist[1]["decrypted"], true);
     assert_eq!(admin_hist[1]["untrusted"]["text"], dm_secret_2);
+
+    // Cold E2EE client sends with a single Keys sync (Metrics + Keys + Send = +3 requests, not +4).
+    let cold_alice = Client::new(
+        endpoint,
+        "alice".into(),
+        serde_json::from_slice(&alice_bytes).unwrap(),
+    )
+    .unwrap();
+    let reqs_before = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    cold_alice
+        .call(Action::Send {
+            room,
+            text: "cold-client-single-sync".into(),
+            parent: Some(1),
+            id: Some("dm-e2ee-3".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    let reqs_after = admin.call(Action::Metrics).await.unwrap()["requests"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        reqs_after - reqs_before,
+        3,
+        "cold E2EE send must not duplicate sync_room_keys"
+    );
 
     // Opening a plaintext DM with Bob and later asking for `--e2ee` fails closed.
     let plain_dm = admin
@@ -730,6 +763,44 @@ async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
             })
             .await
             .is_err()
+    );
+    assert!(
+        admin
+            .call(Action::Send {
+                room: "dm:admin:bob".into(),
+                text: "bad link".into(),
+                parent: None,
+                id: Some("bad-link-dm".into()),
+                permit: None,
+                link: Some("https://horon.ai/path\\escape".into()),
+                attachment: None,
+                ciphertext: None,
+            })
+            .await
+            .is_err()
+    );
+
+    // Sending to a DM after the peer is revoked returns a clean domain error.
+    admin
+        .call(Action::Revoke { id: "bob".into() })
+        .await
+        .unwrap();
+    let dm_err = admin
+        .call(Action::Send {
+            room: "dm:admin:bob".into(),
+            text: "hello after revoke".into(),
+            parent: None,
+            id: Some("dm-after-revoke".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        dm_err.to_string().contains("DM peer unavailable"),
+        "unexpected error: {dm_err}"
     );
 
     admin.call(Action::Shutdown).await.unwrap();

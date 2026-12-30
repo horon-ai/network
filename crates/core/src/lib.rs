@@ -5,7 +5,7 @@ mod policy;
 mod skills;
 pub use action::{Action, Request};
 use anyhow::{Context, Result, bail, ensure};
-use horon_network_crypto::{Public, WrappedRoomKey, derive, open, random_key, seal};
+use horon_network_crypto::{Public, WrappedRoomKey, derive, open, open_in_place, random_key, seal};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
@@ -92,7 +92,7 @@ pub fn valid_https_link(url: &str) -> bool {
         return false;
     }
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-    !authority.is_empty() && !authority.contains(['@', '\\'])
+    !authority.is_empty() && !authority.contains('@') && !rest.contains('\\')
 }
 fn valid_hash(s: &str) -> Result<()> {
     ensure!(
@@ -761,6 +761,13 @@ impl ContextTx<'_> {
         Ok(json!({"ok": true}))
     }
     fn room_key(&self, room: &str, epoch: i64) -> Zeroizing<[u8; 32]> {
+        use std::io::Write as _;
+        let mut stack = [0u8; 128];
+        let mut cursor = &mut stack[..];
+        if write!(cursor, "horon/room/{room}/{epoch}").is_ok() {
+            let len = 128 - cursor.len();
+            return Zeroizing::new(derive(self.key, &stack[..len]));
+        }
         Zeroizing::new(derive(
             self.key,
             format!("horon/room/{room}/{epoch}").as_bytes(),
