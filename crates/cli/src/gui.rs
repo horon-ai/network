@@ -74,11 +74,16 @@ async fn dispatch(
             let action = match other {
                 Operation::Rooms => Action::Rooms,
                 Operation::Create { room, e2ee } => Action::Create { room, e2ee },
-                Operation::History { room, after } => Action::History {
-                    room,
-                    after,
-                    thread: None,
-                },
+                Operation::History { room, after } => {
+                    if after < 0 {
+                        return Err(StatusCode::BAD_REQUEST);
+                    }
+                    Action::History {
+                        room,
+                        after,
+                        thread: None,
+                    }
+                }
                 Operation::Invite { room, peer } => {
                     if !matches!(peer.as_str(), "horon" | "omp" | "codex" | "claude" | "omo") {
                         return Err(StatusCode::BAD_REQUEST);

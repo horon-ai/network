@@ -1235,7 +1235,9 @@ impl<D: SqlDb> ContextOp<'_, D> {
                                 return false;
                             }
                             let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
-                            !authority.is_empty() && !authority.contains(['@', '\\'])
+                            !authority.is_empty()
+                                && !authority.contains('@')
+                                && !rest.contains('\\')
                         }),
                         "only HTTPS link metadata is accepted"
                     );
@@ -1260,7 +1262,8 @@ impl<D: SqlDb> ContextOp<'_, D> {
                             "SELECT actor FROM members WHERE room=?1 AND actor!=?2",
                             &[SqlVal::from(room.as_str()), SqlVal::from(me)],
                         )?
-                        .single()?
+                        .optional()
+                        .context("DM peer unavailable")?
                         .col(0)?
                         .as_str()?
                         .to_owned();
@@ -2469,5 +2472,66 @@ mod tests {
         );
         assert_eq!(e2ee_dm["result"]["room"], "dm:admin:bob");
         assert_eq!(e2ee_dm["result"]["e2ee"], true);
+
+        // Sending to a DM after the peer is revoked fails cleanly instead of leaking SQL errors.
+        let (rev_bob, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Revoke { id: "bob".into() },
+            now + 18,
+        );
+        assert_eq!(rev_bob["result"]["revoked"], "bob");
+        let (dm_send_after_rev, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Send {
+                room: "dm:admin:bob".into(),
+                text: String::new(),
+                parent: None,
+                id: Some("dm-after-revoke".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: Some("e2ee_v1:AAAA".into()),
+            },
+            now + 19,
+        );
+        assert_eq!(dm_send_after_rev["error"], "DM peer unavailable");
+
+        // HTTPS link metadata rejects backslashes anywhere in the URL.
+        let (plain_room, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Create {
+                room: "links".into(),
+                e2ee: false,
+            },
+            now + 20,
+        );
+        assert_eq!(plain_room["result"]["ok"], true);
+        let (bad_link, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Send {
+                room: "links".into(),
+                text: "check link".into(),
+                parent: None,
+                id: Some("bad-link-1".into()),
+                permit: None,
+                link: Some("https://horon.ai/docs\\escape".into()),
+                attachment: None,
+                ciphertext: None,
+            },
+            now + 21,
+        );
+        assert!(bad_link.get("error").is_some());
     }
 }

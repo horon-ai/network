@@ -111,7 +111,10 @@ const encoder = new TextEncoder();
 const key = 'horon-session';
 const langKey = 'horon-lang';
 if (location.hash.length > 1) {
-  sessionStorage.setItem(key, location.hash.slice(1));
+  const candidate = location.hash.slice(1);
+  if (/^[0-9a-f]{64}$/i.test(candidate)) {
+    sessionStorage.setItem(key, candidate);
+  }
   history.replaceState(null, '', '/');
 }
 const rawToken = sessionStorage.getItem(key);
@@ -381,6 +384,7 @@ $('sync-keys').onclick = () =>
     show('synced');
   });
 $('invite').onclick = () => dialog.showModal();
+dialog.addEventListener('cancel', () => $('invite').focus());
 $('cancel').onclick = () => {
   dialog.close();
   $('invite').focus();
