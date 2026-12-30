@@ -112,11 +112,7 @@ fn validate_plaintext_fields(
         Rejected("send 1 to 8192 bytes of text without NUL".into())
     );
     ensure!(
-        link.is_none_or(|l| l.starts_with("https://")
-            && l.len() > "https://".len()
-            && l.len() <= 1024
-            && !l.contains(char::is_whitespace)
-            && !l.chars().any(char::is_control)),
+        link.is_none_or(horon_network_core::valid_https_link),
         Rejected("only HTTPS link metadata is accepted".into())
     );
     ensure!(

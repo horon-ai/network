@@ -77,6 +77,23 @@ pub fn valid_id(id: &str) -> Result<()> {
     );
     Ok(())
 }
+
+/// Validates message link metadata: single-line `https://` URL without embedded credentials or backslashes.
+#[must_use]
+pub fn valid_https_link(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else {
+        return false;
+    };
+    if rest.is_empty()
+        || url.len() > 1024
+        || url.contains(char::is_whitespace)
+        || url.chars().any(char::is_control)
+    {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    !authority.is_empty() && !authority.contains(['@', '\\'])
+}
 fn valid_hash(s: &str) -> Result<()> {
     ensure!(
         s.len() == 64

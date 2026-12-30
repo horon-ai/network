@@ -227,6 +227,8 @@ fn endpoint_secrets_are_rejected_without_being_echoed() {
     let (_temp, executable, home) = fixture();
     for endpoint in [
         "https://user:hunter2@relay.example",
+        "https://user:hunter2@relay.example?x=1",
+        "https://evil.example\\hunter2@relay.example",
         "wss://relay.example/ws?token=hunter2",
     ] {
         let error = install(&home, &executable, endpoint).unwrap_err();
@@ -311,19 +313,50 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
     incompatible.protocol = ProtocolRange { min: 9, max: 10 };
     assert!(incompatible.check_eligibility("0.1.0", false).is_err());
 
-    // Update policy rejects enabled state without pinned signer and URL.
+    // Update policy rejects enabled state without pinned signer and URL, and rejects backslash/credential URLs.
     let mut policy = UpdatePolicy {
         enabled: true,
         ..UpdatePolicy::default()
     };
     assert!(policy.validate().is_err());
+    policy.signer = Some(release_signer.public());
+    for bad_url in [
+        "https://user:pass@github.com?x=1",
+        "https://evil.example\\@github.com/manifest.json",
+    ] {
+        policy.manifest_url = Some(bad_url.into());
+        assert!(policy.validate().is_err(), "should reject {bad_url}");
+    }
     policy.manifest_url =
         Some("https://github.com/horon-ai/network/releases/latest/download/manifest.json".into());
-    policy.signer = Some(release_signer.public());
     policy.validate().unwrap();
 
     // Upgrade lock prevents concurrent upgrade runs.
     let temp = tempfile::tempdir().unwrap();
     let _first = acquire_upgrade_lock(temp.path()).unwrap();
     assert!(acquire_upgrade_lock(temp.path()).is_err());
+
+    // Upgrade audit log refuses appending through a symlink.
+    #[cfg(unix)]
+    {
+        use horon_network_setup::{UpgradeAuditEvent, append_upgrade_audit};
+        let outside = temp.path().join("outside-audit.txt");
+        fs::write(&outside, "untouched").unwrap();
+        let setup_dir = temp.path().join("setup");
+        fs::create_dir_all(&setup_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, setup_dir.join("upgrade-audit.jsonl")).unwrap();
+        let event = UpgradeAuditEvent {
+            timestamp: 1,
+            event: "test".into(),
+            from_version: None,
+            to_version: None,
+            old_pid: None,
+            new_pid: None,
+            sha256: None,
+            outcome: "ok".into(),
+            detail: None,
+        };
+        assert!(append_upgrade_audit(temp.path(), &event).is_err());
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "untouched");
+    }
 }

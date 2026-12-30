@@ -137,9 +137,9 @@ impl ContextTx<'_> {
                 ciphertext,
             } => {
                 self.member(&room, true)?;
-                let room_e2ee: bool = db
-                    .prepare_cached("SELECT e2ee FROM rooms WHERE id=?1")?
-                    .query_row([&room], |r| r.get(0))?;
+                let (room_e2ee, epoch): (bool, i64) = db
+                    .prepare_cached("SELECT e2ee, epoch FROM rooms WHERE id=?1")?
+                    .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?)))?;
                 let data = if room_e2ee {
                     ensure!(
                         text.is_empty() && link.is_none() && attachment.is_none(),
@@ -167,11 +167,7 @@ impl ContextTx<'_> {
                         "send 1 to 8192 bytes of text without NUL"
                     );
                     ensure!(
-                        link.as_ref().is_none_or(|l| l.starts_with("https://")
-                            && l.len() > "https://".len()
-                            && l.len() <= 1024
-                            && !l.contains(char::is_whitespace)
-                            && !l.chars().any(char::is_control)),
+                        link.as_deref().is_none_or(valid_https_link),
                         "only HTTPS link metadata is accepted"
                     );
                     ensure!(
@@ -258,11 +254,11 @@ impl ContextTx<'_> {
                     }
                     self.finish(&permit, false)?;
                 }
-                let (epoch, seq): (i64, i64) = db
+                let seq: i64 = db
                     .prepare_cached(
-                        "SELECT epoch, max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='messages'),0), coalesce((SELECT max(seq) FROM messages),0)) + 1 FROM rooms WHERE id=?1",
+                        "SELECT max(coalesce((SELECT seq FROM sqlite_sequence WHERE name='messages'),0), coalesce((SELECT max(seq) FROM messages),0)) + 1",
                     )?
-                    .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                    .query_row([], |r| r.get(0))?;
                 let root = root.unwrap_or(seq);
                 let enc = seal(
                     keys.get(epoch),
@@ -289,7 +285,7 @@ impl ContextTx<'_> {
                     "SELECT seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
                 )?;
                 let mut keys = RoomKeyCache::new(self, &room);
-                let mut rows = Vec::new();
+                let mut rows = Vec::with_capacity(32);
                 for row in q.query_map(params![room, after, thread, me], read_row)? {
                     rows.push(decrypt_row(&mut keys, &room, row?)?);
                 }

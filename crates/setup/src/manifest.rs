@@ -463,6 +463,17 @@ pub fn append_upgrade_audit(home: &Path, event: &UpgradeAuditEvent) -> Result<()
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    match fs::symlink_metadata(&path) {
+        Ok(meta) => ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "upgrade audit log must be a regular non-symlink file: {}",
+            path.display()
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
+    }
     let mut options = OpenOptions::new();
     options.create(true).append(true);
     #[cfg(unix)]
@@ -490,10 +501,10 @@ fn validate_https_url(url: &str, label: &str) -> Result<()> {
         "{label} must be a single-line HTTPS URL"
     );
     let rest = &url["https://".len()..];
-    let authority = rest.split('/').next().unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(
-        !authority.is_empty() && !authority.contains('@') && !rest.contains('#'),
-        "{label} must not contain credentials or a fragment"
+        !authority.is_empty() && !authority.contains(['@', '\\']) && !rest.contains('#'),
+        "{label} must not contain credentials, backslashes, or a fragment"
     );
     Ok(())
 }

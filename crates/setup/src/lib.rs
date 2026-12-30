@@ -661,10 +661,10 @@ fn check_endpoint(endpoint: &str) -> Result<()> {
         matches!(scheme, "http" | "https" | "ws" | "wss"),
         "endpoint must use http, https, ws, wss, or unix scheme"
     );
-    let authority = rest.split('/').next().unwrap_or_default();
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(
-        !authority.is_empty() && !authority.contains('@') && !rest.contains(['?', '#']),
-        "endpoint must not contain credentials, a query, or a fragment"
+        !authority.is_empty() && !authority.contains(['@', '\\']) && !rest.contains(['?', '#']),
+        "endpoint must not contain credentials, backslashes, a query, or a fragment"
     );
     Ok(())
 }

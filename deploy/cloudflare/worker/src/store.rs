@@ -1183,11 +1183,20 @@ impl<D: SqlDb> ContextOp<'_, D> {
                         "send 1 to 8192 bytes of text without NUL"
                     );
                     ensure!(
-                        link.as_ref().is_none_or(|l| l.starts_with("https://")
-                            && l.len() > "https://".len()
-                            && l.len() <= 1024
-                            && !l.contains(char::is_whitespace)
-                            && !l.chars().any(char::is_control)),
+                        link.as_ref().is_none_or(|l| {
+                            let Some(rest) = l.strip_prefix("https://") else {
+                                return false;
+                            };
+                            if rest.is_empty()
+                                || l.len() > 1024
+                                || l.contains(char::is_whitespace)
+                                || l.chars().any(char::is_control)
+                            {
+                                return false;
+                            }
+                            let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+                            !authority.is_empty() && !authority.contains(['@', '\\'])
+                        }),
                         "only HTTPS link metadata is accepted"
                     );
                     ensure!(

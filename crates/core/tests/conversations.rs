@@ -726,3 +726,36 @@ fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_sk
             .any(|m| m["id"] == "bot0")
     );
 }
+
+#[test]
+fn message_link_metadata_rejects_embedded_credentials_and_backslashes() {
+    let (_dir, mut db) = room(0);
+    for (idx, bad) in [
+        "https://user:pass@evil.example/doc",
+        "https://user:pass@evil.example?q=1",
+        "https://evil.example\\@trusted.example",
+        "https:///missing-host",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        assert!(
+            call(
+                &mut db,
+                "admin",
+                101,
+                json!({"op":"send","room":"r","text":"check link","id":format!("bad-{idx}"),"link":bad})
+            )
+            .is_err(),
+            "should reject link {bad}"
+        );
+    }
+    let ok = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"valid link","id":"good-1","link":"https://docs.example/search?q=alice@example.com"}),
+    )
+    .unwrap();
+    assert_eq!(ok["seq"], 2);
+}
