@@ -5,7 +5,9 @@ use std::collections::HashSet;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64ct::{Base64, Encoding as _};
-use horon_network_crypto::{Identity, Packet, accept, derive, open, random_key, seal};
+use horon_network_crypto::{
+    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, random_key, seal,
+};
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
 
@@ -17,6 +19,7 @@ use crate::{
 
 const REPLAY_RETENTION_SECS: i64 = 300;
 const MAX_QUERY_BYTES: usize = 256;
+const MAX_WRAPPED_KEY_BYTES: usize = 16 * 1024;
 const CALL_TOKENS: i64 = 4096;
 const CALL_MICROS: i64 = 10_000;
 const BACKUP_DERIVE_LABEL: &[u8] = b"horon/cf/backup/v1";
@@ -25,10 +28,11 @@ const BACKUP_AAD: &[u8] = b"horon-cf-backup-v1";
 /// Individual DDL statements compatible with Cloudflare Durable Objects SQLite
 /// (which manages PRAGMAs at the runtime layer and executes one statement per call).
 const SCHEMA_STATEMENTS: &[&str] = &[
-    "CREATE TABLE IF NOT EXISTS actors(id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, human INTEGER NOT NULL, capability TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', seen INTEGER NOT NULL DEFAULT 0)",
-    "CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES actors, direct INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1)",
+    "CREATE TABLE IF NOT EXISTS actors(id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, human INTEGER NOT NULL, capability TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', seen INTEGER NOT NULL DEFAULT 0, public_key BLOB)",
+    "CREATE TABLE IF NOT EXISTS rooms(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES actors, direct INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1, e2ee INTEGER NOT NULL DEFAULT 0)",
     "CREATE TABLE IF NOT EXISTS members(room TEXT REFERENCES rooms, actor TEXT REFERENCES actors, role TEXT NOT NULL, PRIMARY KEY(room,actor))",
     "CREATE INDEX IF NOT EXISTS actor_rooms ON members(actor,room,role)",
+    "CREATE TABLE IF NOT EXISTS room_keys(room TEXT NOT NULL REFERENCES rooms, epoch INTEGER NOT NULL, recipient TEXT NOT NULL REFERENCES actors, sender TEXT NOT NULL REFERENCES actors, wrapped BLOB NOT NULL, PRIMARY KEY(room,epoch,recipient))",
     "CREATE TABLE IF NOT EXISTS filters(actor TEXT REFERENCES actors, peer TEXT REFERENCES actors, mode TEXT NOT NULL, PRIMARY KEY(actor,peer))",
     "CREATE INDEX IF NOT EXISTS filters_peer ON filters(peer,actor,mode)",
     "CREATE TABLE IF NOT EXISTS messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL REFERENCES rooms, actor TEXT NOT NULL REFERENCES actors, stamp INTEGER NOT NULL, root INTEGER NOT NULL, parent INTEGER, epoch INTEGER NOT NULL, payload BLOB NOT NULL, client_id TEXT NOT NULL, UNIQUE(actor,client_id))",
@@ -144,6 +148,7 @@ struct MessageRow {
     root: i64,
     epoch: i64,
     payload: Vec<u8>,
+    client_id: String,
 }
 
 fn parse_message_row(row: &SqlRow, offset: usize) -> Result<MessageRow> {
@@ -155,6 +160,7 @@ fn parse_message_row(row: &SqlRow, offset: usize) -> Result<MessageRow> {
         root: row.col(offset + 4)?.as_i64()?,
         epoch: row.col(offset + 5)?.as_i64()?,
         payload: row.col(offset + 6)?.as_blob()?.to_vec(),
+        client_id: row.col(offset + 7)?.as_str()?.to_owned(),
     })
 }
 
@@ -178,6 +184,20 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
         valid_hash(admin_fingerprint)?;
         for stmt in SCHEMA_STATEMENTS {
             db.exec(stmt, &[])?;
+        }
+        // Additive upgrades for existing Durable Object SQLite stores created before v3 E2EE.
+        for alter in [
+            "ALTER TABLE actors ADD COLUMN public_key BLOB",
+            "ALTER TABLE rooms ADD COLUMN e2ee INTEGER NOT NULL DEFAULT 0",
+        ] {
+            if let Err(err) = db.exec(alter, &[])
+                && !err
+                    .to_string()
+                    .to_ascii_lowercase()
+                    .contains("duplicate column")
+            {
+                return Err(err);
+            }
         }
         db.transaction(|| {
             db.exec(
@@ -219,7 +239,7 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
         let packet: Packet = serde_json::from_slice(raw_packet)?;
         let (public, plain, session) = accept(relay, packet)?;
         let req: Request = serde_json::from_slice(&plain)?;
-        let out = self.apply(&public.fingerprint(), req, at);
+        let out = self.apply_with_public(&public, req, at);
         let response = match out.result {
             Ok(v) if v.get("error").is_some() => json!({"error": v}),
             Ok(v) => json!({"result": v}),
@@ -232,6 +252,20 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
     }
 
     pub fn apply(&self, fingerprint: &str, req: Request, at: i64) -> ApplyOutput {
+        self.apply_inner(fingerprint, None, req, at)
+    }
+
+    pub fn apply_with_public(&self, public: &Public, req: Request, at: i64) -> ApplyOutput {
+        self.apply_inner(&public.fingerprint(), Some(public), req, at)
+    }
+
+    fn apply_inner(
+        &self,
+        fingerprint: &str,
+        public: Option<&Public>,
+        req: Request,
+        at: i64,
+    ) -> ApplyOutput {
         if let Err(err) = valid_id(&req.actor).and_then(|()| valid_hash(&req.nonce)) {
             return ApplyOutput {
                 result: Err(err),
@@ -254,7 +288,7 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             let row = self
                 .db
                 .exec(
-                    "SELECT human, status, seen FROM actors WHERE id=?1 AND fingerprint=?2",
+                    "SELECT human, status, seen, public_key IS NOT NULL FROM actors WHERE id=?1 AND fingerprint=?2",
                     &[SqlVal::from(actor.as_str()), SqlVal::from(fingerprint)],
                 )?
                 .optional()
@@ -262,6 +296,16 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             let human = row.col(0)?.as_bool()?;
             let current_status = row.col(1)?.as_str()?.to_owned();
             let seen = row.col(2)?.as_i64()?;
+            let has_pub = row.col(3)?.as_bool()?;
+            if !has_pub
+                && let Some(pub_key) = public
+            {
+                let encoded = serde_json::to_vec(pub_key)?;
+                self.db.exec(
+                    "UPDATE actors SET public_key=?1 WHERE id=?2",
+                    &[SqlVal::from(encoded), SqlVal::from(actor.as_str())],
+                )?;
+            }
 
             self.db.exec(
                 "DELETE FROM replay WHERE stamp < ?1",
@@ -523,13 +567,27 @@ fn decrypt_row<D: SqlDb>(
         &message_aad(room, row.seq, &row.actor, row.parent, row.root),
         &row.payload,
     )?;
+    let untrusted: Value = serde_json::from_slice(&data)?;
+    if untrusted.get("e2ee") == Some(&Value::Bool(true)) {
+        return Ok(json!({
+            "actor": row.actor,
+            "seq": row.seq,
+            "time": row.stamp,
+            "parent": row.parent,
+            "root": row.root,
+            "epoch": row.epoch,
+            "client_id": row.client_id,
+            "e2ee": true,
+            "untrusted": untrusted,
+        }));
+    }
     Ok(json!({
         "actor": row.actor,
         "seq": row.seq,
         "time": row.stamp,
         "parent": row.parent,
         "root": row.root,
-        "untrusted": serde_json::from_slice::<Value>(&data)?,
+        "untrusted": untrusted,
     }))
 }
 
@@ -840,7 +898,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let updated = self
                     .db
                     .exec(
-                        "UPDATE actors SET fingerprint=?1 WHERE id=?2 RETURNING id",
+                        "UPDATE actors SET fingerprint=?1, public_key=NULL WHERE id=?2 RETURNING id",
                         &[
                             SqlVal::from(fingerprint.as_str()),
                             SqlVal::from(id.as_str()),
@@ -897,7 +955,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let rows = self
                     .db
                     .exec(
-                        "SELECT room, role, direct FROM members JOIN rooms ON room=id WHERE actor=?1 ORDER BY room",
+                        "SELECT room, role, direct, e2ee FROM members JOIN rooms ON room=id WHERE actor=?1 ORDER BY room",
                         &[SqlVal::from(me)],
                     )?
                     .rows
@@ -907,17 +965,22 @@ impl<D: SqlDb> ContextOp<'_, D> {
                             "room": r.col(0)?.as_str()?,
                             "role": r.col(1)?.as_str()?,
                             "direct": r.col(2)?.as_bool()?,
+                            "e2ee": r.col(3)?.as_bool()?,
                         }))
                     })
                     .collect::<Result<Vec<_>>>()?;
                 Ok(json!(rows))
             }
-            Create { room } => {
+            Create { room, e2ee } => {
                 self.person()?;
                 valid_id(&room)?;
                 self.db.exec(
-                    "INSERT INTO rooms(id,owner,direct) VALUES(?1,?2,0)",
-                    &[SqlVal::from(room.as_str()), SqlVal::from(me)],
+                    "INSERT INTO rooms(id,owner,direct,e2ee) VALUES(?1,?2,0,?3)",
+                    &[
+                        SqlVal::from(room.as_str()),
+                        SqlVal::from(me),
+                        SqlVal::from(e2ee),
+                    ],
                 )?;
                 self.db.exec(
                     "INSERT INTO members VALUES(?1,?2,'writer')",
@@ -1028,32 +1091,66 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 permit,
                 link,
                 attachment,
+                ciphertext,
             } => {
                 self.member(&room, true)?;
-                ensure!(
-                    !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
-                    "send 1 to 8192 bytes of text without NUL"
-                );
-                ensure!(
-                    link.as_ref().is_none_or(|l| l.starts_with("https://")
-                        && l.len() > "https://".len()
-                        && l.len() <= 1024
-                        && !l.contains(char::is_whitespace)
-                        && !l.chars().any(char::is_control)),
-                    "only HTTPS link metadata is accepted"
-                );
-                ensure!(
-                    attachment.as_ref().is_none_or(|n| {
-                        let trimmed = n.trim();
-                        !trimmed.is_empty()
-                            && trimmed != "."
-                            && trimmed != ".."
-                            && !n.contains(['/', '\\', '\0'])
-                            && !n.chars().any(char::is_control)
-                            && n.len() <= 256
-                    }),
-                    "attachment must be a filename"
-                );
+                let room_e2ee = self
+                    .db
+                    .exec(
+                        "SELECT e2ee FROM rooms WHERE id=?1",
+                        &[SqlVal::from(room.as_str())],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_bool()?;
+                let data = if room_e2ee {
+                    ensure!(
+                        text.is_empty() && link.is_none() && attachment.is_none(),
+                        "E2EE room rejects plaintext; encrypt client-side"
+                    );
+                    let ct = ciphertext
+                        .as_deref()
+                        .context("E2EE room requires client-encrypted ciphertext")?;
+                    ensure!(
+                        ct.starts_with("e2ee_v1:")
+                            && ct.len() > "e2ee_v1:".len()
+                            && ct.len() <= 24_576
+                            && !ct.contains(char::is_whitespace)
+                            && !ct.chars().any(char::is_control),
+                        "invalid E2EE ciphertext envelope"
+                    );
+                    json!({"e2ee": true, "ciphertext": ct})
+                } else {
+                    ensure!(
+                        ciphertext.is_none(),
+                        "ciphertext is only accepted in E2EE rooms"
+                    );
+                    ensure!(
+                        !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
+                        "send 1 to 8192 bytes of text without NUL"
+                    );
+                    ensure!(
+                        link.as_ref().is_none_or(|l| l.starts_with("https://")
+                            && l.len() > "https://".len()
+                            && l.len() <= 1024
+                            && !l.contains(char::is_whitespace)
+                            && !l.chars().any(char::is_control)),
+                        "only HTTPS link metadata is accepted"
+                    );
+                    ensure!(
+                        attachment.as_ref().is_none_or(|n| {
+                            let trimmed = n.trim();
+                            !trimmed.is_empty()
+                                && trimmed != "."
+                                && trimmed != ".."
+                                && !n.contains(['/', '\\', '\0'])
+                                && !n.chars().any(char::is_control)
+                                && n.len() <= 256
+                        }),
+                        "attachment must be a filename"
+                    );
+                    json!({"text": text, "link": link, "attachment": attachment})
+                };
                 if room.contains(':') {
                     let peer = self
                         .db
@@ -1069,11 +1166,10 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 }
                 let id = id.context("provide a stable message ID for retries")?;
                 valid_id(&id)?;
-                let data = json!({"text": text, "link": link, "attachment": attachment});
                 if let Some(existing) = self
                     .db
                     .exec(
-                        "SELECT room,seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE actor=?1 AND client_id=?2",
+                        "SELECT room,seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages WHERE actor=?1 AND client_id=?2",
                         &[SqlVal::from(me), SqlVal::from(id.as_str())],
                     )?
                     .optional()
@@ -1113,22 +1209,23 @@ impl<D: SqlDb> ContextOp<'_, D> {
                         .col(0)?
                         .as_bool()?;
                     ensure!(ok, "expired or invalid reply reservation");
-                    let candidate = NormalizedText::new(&text);
-                    let recent = self
-                        .db
-                        .exec(
-                            "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE root=?1 ORDER BY seq DESC LIMIT 12",
-                            &[SqlVal::from(root)],
-                        )?
-                        .rows;
-                    for raw_row in recent {
-                        let prior = decrypt_row(&mut keys, &room, parse_message_row(&raw_row, 0)?)?;
-                        if candidate.matches(
-                            prior["untrusted"]["text"]
-                                .as_str()
-                                .context("invalid payload")?,
-                        ) {
-                            return self.trip(root, "echo or near duplicate");
+                    if !room_e2ee {
+                        let candidate = NormalizedText::new(&text);
+                        let recent = self
+                            .db
+                            .exec(
+                                "SELECT seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages WHERE root=?1 ORDER BY seq DESC LIMIT 12",
+                                &[SqlVal::from(root)],
+                            )?
+                            .rows;
+                        for raw_row in recent {
+                            let prior =
+                                decrypt_row(&mut keys, &room, parse_message_row(&raw_row, 0)?)?;
+                            if let Some(prior_text) = prior["untrusted"]["text"].as_str()
+                                && candidate.matches(prior_text)
+                            {
+                                return self.trip(root, "echo or near duplicate");
+                            }
                         }
                     }
                     self.finish(&permit, false)?;
@@ -1179,7 +1276,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let raw_rows = self
                     .db
                     .exec(
-                        "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
+                        "SELECT seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
                         &[
                             SqlVal::from(room.as_str()),
                             SqlVal::from(after),
@@ -1480,6 +1577,117 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     }
                 }
             }
+            Keys { room } => {
+                self.member(&room, false)?;
+                let meta = self
+                    .db
+                    .exec(
+                        "SELECT r.owner, a.fingerprint, r.epoch, r.e2ee FROM rooms r JOIN actors a ON a.id=r.owner WHERE r.id=?1",
+                        &[SqlVal::from(room.as_str())],
+                    )?
+                    .single()?;
+                let owner = meta.col(0)?.as_str()?.to_owned();
+                let owner_fp = meta.col(1)?.as_str()?.to_owned();
+                let epoch = meta.col(2)?.as_i64()?;
+                let e2ee = meta.col(3)?.as_bool()?;
+                let members = self
+                    .db
+                    .exec(
+                        "SELECT m.actor, a.fingerprint, m.role, a.public_key, EXISTS(SELECT 1 FROM room_keys rk WHERE rk.room=m.room AND rk.epoch=?2 AND rk.recipient=m.actor) FROM members m JOIN actors a ON a.id=m.actor WHERE m.room=?1 ORDER BY m.actor",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(epoch)],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| -> Result<Value> {
+                        let public = match r.col(3)? {
+                            SqlVal::Null => Value::Null,
+                            SqlVal::Blob(b) => serde_json::from_slice(b)?,
+                            other => bail!("unexpected public_key type: {other:?}"),
+                        };
+                        Ok(json!({
+                            "id": r.col(0)?.as_str()?,
+                            "fingerprint": r.col(1)?.as_str()?,
+                            "role": r.col(2)?.as_str()?,
+                            "public": public,
+                            "has_current_key": r.col(4)?.as_bool()?,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                let wrapped_keys = self
+                    .db
+                    .exec(
+                        "SELECT rk.epoch, rk.sender, a.fingerprint, rk.wrapped FROM room_keys rk JOIN actors a ON a.id=rk.sender WHERE rk.room=?1 AND rk.recipient=?2 ORDER BY rk.epoch",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(me)],
+                    )?
+                    .rows
+                    .into_iter()
+                    .map(|r| -> Result<Value> {
+                        let wrapped: Value = serde_json::from_slice(r.col(3)?.as_blob()?)?;
+                        Ok(json!({
+                            "epoch": r.col(0)?.as_i64()?,
+                            "sender": r.col(1)?.as_str()?,
+                            "sender_fingerprint": r.col(2)?.as_str()?,
+                            "wrapped": wrapped,
+                        }))
+                    })
+                    .collect::<Result<Vec<_>>>()?;
+                Ok(json!({
+                    "room": room,
+                    "owner": owner,
+                    "owner_fingerprint": owner_fp,
+                    "e2ee": e2ee,
+                    "epoch": epoch,
+                    "members": members,
+                    "wrapped_keys": wrapped_keys,
+                }))
+            }
+            PublishKey {
+                room,
+                epoch,
+                recipient,
+                wrapped,
+            } => {
+                self.owner(&room)?;
+                valid_id(&recipient)?;
+                let meta = self
+                    .db
+                    .exec(
+                        "SELECT epoch, e2ee FROM rooms WHERE id=?1",
+                        &[SqlVal::from(room.as_str())],
+                    )?
+                    .single()?;
+                let room_epoch = meta.col(0)?.as_i64()?;
+                let e2ee = meta.col(1)?.as_bool()?;
+                ensure!(e2ee, "room is not E2EE enabled");
+                ensure!((1..=room_epoch).contains(&epoch), "invalid room key epoch");
+                let active_member = self
+                    .db
+                    .exec(
+                        "SELECT EXISTS(SELECT 1 FROM members WHERE room=?1 AND actor=?2 AND role!='invited')",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(recipient.as_str())],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_bool()?;
+                ensure!(active_member, "recipient must be a joined room member");
+                let parsed: WrappedRoomKey = serde_json::from_value(wrapped)?;
+                let bytes = serde_json::to_vec(&parsed)?;
+                ensure!(
+                    bytes.len() <= MAX_WRAPPED_KEY_BYTES,
+                    "wrapped key too large"
+                );
+                self.db.exec(
+                    "INSERT OR REPLACE INTO room_keys(room,epoch,recipient,sender,wrapped) VALUES(?1,?2,?3,?4,?5)",
+                    &[
+                        SqlVal::from(room.as_str()),
+                        SqlVal::from(epoch),
+                        SqlVal::from(recipient.as_str()),
+                        SqlVal::from(me),
+                        SqlVal::from(bytes),
+                    ],
+                )?;
+                Ok(json!({"room": room, "epoch": epoch, "recipient": recipient}))
+            }
             Shutdown => {
                 self.admin()?;
                 bail!("managed by Cloudflare Workers; use wrangler rollback or delete")
@@ -1563,6 +1771,7 @@ mod tests {
             "admin",
             Action::Create {
                 room: "design".into(),
+                e2ee: false,
             },
             now,
         );
@@ -1606,6 +1815,7 @@ mod tests {
                 permit: None,
                 link: Some("https://horon.ai".into()),
                 attachment: Some("notes.md".into()),
+                ciphertext: None,
             },
             now,
         );
@@ -1629,6 +1839,7 @@ mod tests {
                 permit: None,
                 link: Some("https://horon.ai".into()),
                 attachment: Some("notes.md".into()),
+                ciphertext: None,
             },
             now + 1,
         );
@@ -1662,6 +1873,7 @@ mod tests {
                 permit: Some(permit1),
                 link: None,
                 attachment: None,
+                ciphertext: None,
             },
             now + 3,
         );
@@ -1845,5 +2057,182 @@ mod tests {
         assert_eq!(*parse_store_key(&hex::encode(raw)).unwrap(), raw);
         assert_eq!(*parse_store_key(&Base64::encode_string(&raw)).unwrap(), raw);
         assert!(parse_store_key("too-short").is_err());
+    }
+
+    #[test]
+    fn e2ee_room_rejects_plaintext_and_preserves_zero_relay_knowledge() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let alice = Identity::generate();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+        let now = 1_760_000_000;
+
+        sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Create {
+                room: "vault".into(),
+                e2ee: true,
+            },
+            now,
+        );
+        sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Register {
+                id: "alice".into(),
+                fingerprint: alice.public().fingerprint(),
+                human: true,
+                capability: "chat".into(),
+            },
+            now,
+        );
+        sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Invite {
+                room: "vault".into(),
+                peer: "alice".into(),
+            },
+            now,
+        );
+        sealed_call(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            Action::Join {
+                room: "vault".into(),
+            },
+            now,
+        );
+
+        // Plaintext send is rejected fail-closed.
+        let (bad, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Send {
+                room: "vault".into(),
+                text: "must-never-be-stored".into(),
+                parent: None,
+                id: Some("bad-1".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+            },
+            now + 1,
+        );
+        assert!(bad.get("error").is_some());
+
+        // Wrap room key with X-Wing + ML-DSA-65, publish, unwrap as Alice, send & decrypt ciphertext.
+        let room_key = random_key();
+        let wrapped =
+            horon_network_crypto::wrap_room_key(&admin, &alice.public(), "vault", 1, &room_key)
+                .unwrap();
+        let (pub_res, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::PublishKey {
+                room: "vault".into(),
+                epoch: 1,
+                recipient: "alice".into(),
+                wrapped: serde_json::to_value(&wrapped).unwrap(),
+            },
+            now + 2,
+        );
+        assert_eq!(pub_res["result"]["recipient"], "alice");
+
+        let (keys_res, _) = sealed_call(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            Action::Keys {
+                room: "vault".into(),
+            },
+            now + 3,
+        );
+        let fetched_wrapped: WrappedRoomKey =
+            serde_json::from_value(keys_res["result"]["wrapped_keys"][0]["wrapped"].clone())
+                .unwrap();
+        let (sender_pub, unwrapped) =
+            horon_network_crypto::unwrap_room_key(&alice, "vault", 1, &fetched_wrapped).unwrap();
+        assert_eq!(sender_pub, admin.public());
+
+        let secret = "CLOUDFLARE-OPERATOR-CANNOT-READ-THIS";
+        let ct = horon_network_crypto::seal_e2ee_message(
+            &room_key,
+            "vault",
+            1,
+            "admin",
+            "cf-e2ee-1",
+            None,
+            &serde_json::to_vec(&json!({"text": secret})).unwrap(),
+        )
+        .unwrap();
+        let (sent, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Send {
+                room: "vault".into(),
+                text: String::new(),
+                parent: None,
+                id: Some("cf-e2ee-1".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: Some(ct),
+            },
+            now + 4,
+        );
+        assert_eq!(sent["result"]["seq"], 1);
+
+        let (hist, _) = sealed_call(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            Action::History {
+                room: "vault".into(),
+                after: 0,
+                thread: None,
+            },
+            now + 5,
+        );
+        let row = &hist["result"][0];
+        assert_eq!(row["e2ee"], true);
+        let plain = horon_network_crypto::open_e2ee_message(
+            &unwrapped,
+            "vault",
+            row["epoch"].as_i64().unwrap(),
+            row["actor"].as_str().unwrap(),
+            row["client_id"].as_str().unwrap(),
+            row["parent"].as_i64(),
+            row["untrusted"]["ciphertext"].as_str().unwrap(),
+        )
+        .unwrap();
+        let parsed: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(parsed["text"], secret);
+
+        // Even an opened R2 snapshot (with store_key!) contains zero plaintext secret.
+        let snap = store.export_encrypted_snapshot(now + 10).unwrap();
+        let opened =
+            CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&store_key, &snap).unwrap();
+        assert!(!serde_json::to_string(&opened).unwrap().contains(secret));
     }
 }

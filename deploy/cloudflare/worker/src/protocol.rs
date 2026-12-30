@@ -64,6 +64,8 @@ pub enum Action {
     Rooms,
     Create {
         room: String,
+        #[serde(default)]
+        e2ee: bool,
     },
     Dm {
         peer: String,
@@ -86,12 +88,15 @@ pub enum Action {
     },
     Send {
         room: String,
+        #[serde(default)]
         text: String,
         parent: Option<i64>,
         id: Option<String>,
         permit: Option<String>,
         link: Option<String>,
         attachment: Option<String>,
+        #[serde(default)]
+        ciphertext: Option<String>,
     },
     History {
         room: String,
@@ -172,6 +177,15 @@ pub enum Action {
         version: String,
         input: String,
     },
+    Keys {
+        room: String,
+    },
+    PublishKey {
+        room: String,
+        epoch: i64,
+        recipient: String,
+        wrapped: Value,
+    },
     Shutdown,
 }
 
@@ -208,6 +222,8 @@ impl Action {
             InstallSkill { .. } => "install_skill",
             RevokeSkill { .. } => "revoke_skill",
             RunSkill { .. } => "run_skill",
+            Keys { .. } => "keys",
+            PublishKey { .. } => "publish_key",
             Shutdown => "shutdown",
         }
     }
@@ -225,6 +241,7 @@ impl Action {
                 | Logs
                 | Skills { .. }
                 | Fetch { .. }
+                | Keys { .. }
                 | Shutdown
         )
     }
@@ -246,7 +263,9 @@ impl Action {
             | Claim { room, .. }
             | Share { room, .. }
             | Fetch { room, .. }
-            | RunSkill { room, .. } => Some(room.as_str()),
+            | RunSkill { room, .. }
+            | Keys { room }
+            | PublishKey { room, .. } => Some(room.as_str()),
             Status { room } => room.as_deref(),
             _ => None,
         }
