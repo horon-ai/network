@@ -1,8 +1,12 @@
 use crate::home::Home;
 use anyhow::{Context, Result, bail, ensure};
+use horon_network_core::valid_id;
 use horon_network_sdk::{Action, Client, random_id};
 use serde_json::{Value, json};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
+
+const MAX_COLLECT_ROUNDS: usize = 5;
+const MAX_COLLECT_RETRY_WAIT_SECS: u64 = 30;
 
 async fn reserve(c: &Client, room: &str, parent: i64, kind: &str) -> Result<String> {
     let lease = c
@@ -28,6 +32,12 @@ fn response(room: String, parent: i64, text: String, permit: String) -> Action {
         attachment: None,
         ciphertext: None,
         epoch: None,
+        responders: None,
+        require_all: false,
+        require: None,
+        no_require: false,
+        deadline: None,
+        max_retries: None,
     }
 }
 pub async fn adapter(
@@ -79,6 +89,139 @@ pub async fn adapter(
     }
     result
 }
+fn default_adapter_kind(actor: &str) -> &str {
+    match actor {
+        "horon" => "horon-agent",
+        "omp" | "claude" | "codex" | "omo" => actor,
+        other => other,
+    }
+}
+fn pending_required_actors(status: &Value) -> Vec<String> {
+    if status["complete"] == true
+        || matches!(
+            status["status"].as_str(),
+            Some("completed" | "expired" | "stopped")
+        )
+    {
+        return Vec::new();
+    }
+    let max_retries = status["max_retries"].as_i64().unwrap_or(0);
+    status["turns"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|turn| {
+            let actor = turn["actor"].as_str()?;
+            let turn_status = turn["status"].as_str()?;
+            let attempts = turn["attempts"].as_i64()?;
+            if turn_status == "pending" && attempts < max_retries {
+                Some(actor.to_owned())
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+pub async fn collect(
+    home: &Home,
+    room: &str,
+    seq: i64,
+    adapters: &[String],
+    retry_wait: u64,
+) -> Result<Value> {
+    ensure!(seq > 0, "use a positive message sequence");
+    ensure!(
+        retry_wait <= MAX_COLLECT_RETRY_WAIT_SECS,
+        "retry-wait must be between 0 and {MAX_COLLECT_RETRY_WAIT_SECS} seconds"
+    );
+    let mut overrides = HashMap::new();
+    for spec in adapters {
+        let Some((actor, kind)) = spec.split_once('=') else {
+            bail!("adapter override must use ACTOR=KIND format");
+        };
+        valid_id(actor)?;
+        ensure!(
+            !kind.is_empty() && !kind.chars().any(|c| c.is_whitespace() || c.is_control()),
+            "adapter kind for '{actor}' must be a non-empty token"
+        );
+        ensure!(
+            overrides
+                .insert(actor.to_owned(), kind.to_owned())
+                .is_none(),
+            "duplicate adapter override for actor '{actor}'"
+        );
+    }
+
+    let admin = home.client("admin")?;
+    let mut runs = Vec::new();
+    let mut final_status = admin
+        .call(Action::RequiredStatus {
+            room: room.into(),
+            thread: None,
+            message: Some(seq),
+        })
+        .await?;
+
+    for round in 0..MAX_COLLECT_ROUNDS {
+        if round > 0 {
+            final_status = admin
+                .call(Action::RequiredStatus {
+                    room: room.into(),
+                    thread: None,
+                    message: Some(seq),
+                })
+                .await?;
+        }
+        let pending = pending_required_actors(&final_status);
+        if pending.is_empty() {
+            break;
+        }
+        for actor in pending {
+            let kind = overrides
+                .get(&actor)
+                .map(String::as_str)
+                .unwrap_or_else(|| default_adapter_kind(&actor));
+            match adapter(home, &actor, kind, room, seq).await {
+                Ok(replied) => runs.push(json!({
+                    "actor": actor,
+                    "kind": kind,
+                    "ok": true,
+                    "seq": replied["seq"],
+                })),
+                Err(err) => runs.push(json!({
+                    "actor": actor,
+                    "kind": kind,
+                    "ok": false,
+                    "error": format!("{err:#}"),
+                })),
+            }
+        }
+        final_status = admin
+            .call(Action::RequiredStatus {
+                room: room.into(),
+                thread: None,
+                message: Some(seq),
+            })
+            .await?;
+        let remaining = pending_required_actors(&final_status);
+        if remaining.is_empty() || round + 1 >= MAX_COLLECT_ROUNDS {
+            break;
+        }
+        if retry_wait > 0 {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => bail!("cancelled"),
+                _ = tokio::time::sleep(Duration::from_secs(retry_wait)) => {}
+            }
+        }
+    }
+
+    Ok(json!({
+        "room": room,
+        "seq": seq,
+        "status": final_status,
+        "runs": runs,
+    }))
+}
 pub async fn tool(
     home: &Home,
     c: &Client,
@@ -111,6 +254,16 @@ async fn handle(home: &Home, client: &Client, name: &str, args: Value) -> Result
         let p = args["parent"].as_i64().context("parent required")?;
         ensure!(p > 0, "use a positive message sequence");
         Ok(p)
+    };
+    let optional_positive = |k: &str| -> Result<Option<i64>> {
+        match args.get(k) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => {
+                let n = v.as_i64().with_context(|| format!("invalid {k}"))?;
+                ensure!(n > 0, "use a positive {k} sequence");
+                Ok(Some(n))
+            }
+        }
     };
     let action = match name {
         "rooms" => Action::Rooms,
@@ -179,6 +332,32 @@ async fn handle(home: &Home, client: &Client, name: &str, args: Value) -> Result
             )
             .await;
         }
+        "reply_policy" => {
+            let thread = optional_positive("thread")?;
+            let message = optional_positive("message")?;
+            ensure!(
+                thread.is_none() || message.is_none(),
+                "specify at most one of thread or message"
+            );
+            Action::Policy {
+                room: s("room")?.into(),
+                thread,
+                message,
+            }
+        }
+        "required_status" => {
+            let thread = optional_positive("thread")?;
+            let message = optional_positive("message")?;
+            ensure!(
+                thread.is_none() || message.is_none(),
+                "specify at most one of thread or message"
+            );
+            Action::RequiredStatus {
+                room: s("room")?.into(),
+                thread,
+                message,
+            }
+        }
         _ => bail!("unknown tool"),
     };
     client.call(action).await
@@ -213,6 +392,10 @@ pub async fn demo(home: &Home, first: &str, second: &str) -> Result<Value> {
         .call(Action::Create {
             room: room.clone(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await?;
     let id = |name: &str| {
@@ -248,6 +431,12 @@ pub async fn demo(home: &Home, first: &str, second: &str) -> Result<Value> {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await?["seq"]
         .as_i64()

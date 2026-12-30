@@ -73,7 +73,14 @@ async fn dispatch(
         other => {
             let action = match other {
                 Operation::Rooms => Action::Rooms,
-                Operation::Create { room, e2ee } => Action::Create { room, e2ee },
+                Operation::Create { room, e2ee } => Action::Create {
+                    room,
+                    e2ee,
+                    responders: None,
+                    require_all: false,
+                    deadline: None,
+                    max_retries: None,
+                },
                 Operation::History { room, after } => {
                     if after < 0 {
                         return Err(StatusCode::BAD_REQUEST);
@@ -100,6 +107,12 @@ async fn dispatch(
                     attachment: None,
                     ciphertext: None,
                     epoch: None,
+                    responders: None,
+                    require_all: false,
+                    require: None,
+                    no_require: false,
+                    deadline: None,
+                    max_retries: None,
                 },
                 Operation::SyncKeys { .. } => unreachable!(),
             };

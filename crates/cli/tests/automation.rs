@@ -52,13 +52,27 @@ impl Node {
     }
 
     fn ok(&self, args: &[&str]) -> Value {
-        decode(self.cmd().args(args).output().unwrap())
+        let o = self.cmd().args(args).output().unwrap();
+        assert!(
+            o.status.success(),
+            "command {args:?} failed: {}",
+            String::from_utf8_lossy(&o.stderr)
+        );
+        serde_json::from_slice(&o.stdout).unwrap()
     }
 
     fn deny(&self, args: &[&str]) {
+        let _ = self.deny_err(args);
+    }
+
+    fn deny_err(&self, args: &[&str]) -> String {
         let o = self.cmd().args(args).output().unwrap();
         assert!(!o.status.success(), "unexpected acceptance {args:?}");
-        assert!(serde_json::from_slice::<Value>(&o.stderr).unwrap()["error"].is_string());
+        let err = serde_json::from_slice::<Value>(&o.stderr).unwrap();
+        err["error"]
+            .as_str()
+            .expect("expected error string")
+            .to_owned()
     }
 
     fn setup(&self) -> Value {
@@ -138,7 +152,7 @@ fn mcp_stdio_bridge_enforces_agent_identity_and_surfaces_safe_policy_errors() {
     );
 
     let tools = rpc(&mut stdin, &mut stdout, 2, "tools/list", json!({}));
-    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 8);
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 10);
 
     let rooms = rpc(
         &mut stdin,
@@ -980,4 +994,673 @@ fi"#,
             "raw network.db leaked E2EE text {secret}"
         );
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn reply_policy_and_collect_required_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let n = Node::new();
+    n.setup();
+
+    // Create a room restricted to `omp` and `horon`, and invite `omp`, `horon`, `claude`.
+    n.ok(&["create", "desk", "--responders", "omp,horon"]);
+    for agent in ["omp", "horon", "claude"] {
+        n.ok(&["invite", "desk", agent]);
+        n.ok(&["--as", agent, "join", "desk"]);
+    }
+
+    // Room policy and audit trail reflect creation settings.
+    let room_pol = n.ok(&["policy", "desk"]);
+    assert_eq!(room_pol["effective"]["source"], "room");
+    assert_eq!(room_pol["effective"]["mode"], "allowlist");
+    assert_eq!(room_pol["effective"]["responders"], json!(["horon", "omp"]));
+    let initial_audit = n.ok(&["policy-audit", "desk"]);
+    assert!(
+        initial_audit
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["scope"] == "room" && row["change"] == "set")
+    );
+
+    // Thread and message overrides layer properly, and clearing restores inheritance.
+    let m1 = n.ok(&["send", "desk", "thread policy root", "--id", "rp-1"])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+    n.ok(&[
+        "set-policy",
+        "desk",
+        "--thread",
+        &m1_s,
+        "--responders",
+        "omp",
+    ]);
+    let thread_pol = n.ok(&["policy", "desk", "--thread", &m1_s]);
+    assert_eq!(thread_pol["effective"]["source"], "thread");
+    assert_eq!(thread_pol["effective"]["responders"], json!(["omp"]));
+
+    let m2 = n.ok(&[
+        "send",
+        "desk",
+        "owner override for claude",
+        "--parent",
+        &m1_s,
+        "--id",
+        "rp-2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m2_s = m2.to_string();
+    n.ok(&[
+        "set-policy",
+        "desk",
+        "--message",
+        &m2_s,
+        "--responders",
+        "claude",
+    ]);
+    let msg_pol_claude = n.ok(&["--as", "claude", "policy", "desk", "--message", &m2_s]);
+    assert_eq!(msg_pol_claude["effective"]["source"], "message");
+    assert_eq!(msg_pol_claude["effective"]["responders"], json!(["claude"]));
+    assert_eq!(msg_pol_claude["effective"]["allowed_for_caller"], true);
+    let msg_pol_omp = n.ok(&["--as", "omp", "policy", "desk", "--message", &m2_s]);
+    assert_eq!(msg_pol_omp["effective"]["allowed_for_caller"], false);
+
+    let cleared_msg = n.ok(&["clear-policy", "desk", "--message", &m2_s]);
+    assert_eq!(cleared_msg["cleared"], true);
+    let after_clear_msg = n.ok(&["policy", "desk", "--message", &m2_s]);
+    assert_eq!(after_clear_msg["effective"]["source"], "thread");
+    assert_eq!(after_clear_msg["effective"]["responders"], json!(["omp"]));
+
+    let cleared_thread = n.ok(&["clear-policy", "desk", "--thread", &m1_s]);
+    assert_eq!(cleared_thread["cleared"], true);
+    let after_clear_thread = n.ok(&["policy", "desk", "--thread", &m1_s]);
+    assert_eq!(after_clear_thread["effective"]["source"], "room");
+    assert_eq!(
+        after_clear_thread["effective"]["responders"],
+        json!(["horon", "omp"])
+    );
+
+    let audit = n.ok(&["policy-audit", "desk"]);
+    let audit_rows = audit.as_array().unwrap();
+    assert!(audit_rows.iter().any(|r| r["change"] == "clear"));
+    assert!(audit_rows.iter().any(|r| r["scope"] == "message"));
+    assert!(audit_rows.iter().any(|r| r["scope"] == "thread"));
+
+    // Write local NDJSON plugin fixtures inside the node tempdir.
+    let ok_plugin = n.home.join("ok-plugin.sh");
+    fs::write(
+        &ok_plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"done\",\"text\":\"%s\"}\\n' \"$1\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ok_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let flaky_state = n.home.join("flaky-once.flag");
+    let flaky_plugin = n.home.join("flaky-plugin.sh");
+    fs::write(
+        &flaky_plugin,
+        "#!/bin/sh\nread -r _line\nif [ ! -f \"$1\" ]; then\n  : > \"$1\"\n  printf '{\"type\":\"error\"}\\n'\nelse\n  printf '{\"type\":\"done\",\"text\":\"zulu omp recovered cleanly after retry\"}\\n'\nfi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&flaky_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_plugin = n.home.join("always-fail-plugin.sh");
+    fs::write(
+        &fail_plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"error\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fail_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "ok-omp": {
+                    "command": ok_plugin,
+                    "args": ["bravo omp direct adapter response"],
+                    "timeout_secs": 10
+                },
+                "ok-horon": {
+                    "command": ok_plugin,
+                    "args": ["alpha horon verification completed independently"],
+                    "timeout_secs": 10
+                },
+                "flaky-omp": {
+                    "command": flaky_plugin,
+                    "args": [flaky_state],
+                    "timeout_secs": 10
+                },
+                "fail-once": {
+                    "command": fail_plugin,
+                    "timeout_secs": 10
+                },
+                "ok-retry": {
+                    "command": ok_plugin,
+                    "args": ["charlie omp finalized after reopen"],
+                    "timeout_secs": 10
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Allowed agent `omp` succeeds through `adapter`.
+    let adapted = n.ok(&["--as", "omp", "adapter", "ok-omp", "desk", &m1_s]);
+    assert!(adapted["seq"].as_i64().unwrap() > m1);
+
+    // Send a message requiring both `omp` and `horon` with up to 2 attempts.
+    let sent_req = n.ok(&[
+        "send",
+        "desk",
+        "collect all required agents",
+        "--id",
+        "rp-req-1",
+        "--responders",
+        "omp,horon",
+        "--require-all",
+        "--max-retries",
+        "2",
+    ]);
+    let m_req = sent_req["seq"].as_i64().unwrap();
+    let m_req_s = m_req.to_string();
+    assert_eq!(sent_req["required"]["mode"], "all");
+    assert_eq!(sent_req["required"]["actors"], json!(["horon", "omp"]));
+
+    // Allowed agent `omp` reads `reply_policy` and `required_status` over real stdio MCP.
+    let mut mcp_child = n
+        .cmd()
+        .args(["--as", "omp", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut mcp_in = mcp_child.stdin.take().unwrap();
+    let mut mcp_out = BufReader::new(mcp_child.stdout.take().unwrap());
+
+    let mcp_pol = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        1,
+        "tools/call",
+        json!({"name": "reply_policy", "arguments": {"room": "desk", "message": m_req}}),
+    );
+    assert_eq!(mcp_pol["result"]["isError"], false);
+    assert_eq!(
+        mcp_pol["result"]["structuredContent"]["effective"]["allowed_for_caller"],
+        true
+    );
+    assert_eq!(
+        mcp_pol["result"]["structuredContent"]["effective"]["responders"],
+        json!(["horon", "omp"])
+    );
+
+    let mcp_req = rpc(
+        &mut mcp_in,
+        &mut mcp_out,
+        2,
+        "tools/call",
+        json!({"name": "required_status", "arguments": {"room": "desk", "message": m_req}}),
+    );
+    assert_eq!(mcp_req["result"]["isError"], false);
+    assert_eq!(mcp_req["result"]["structuredContent"]["status"], "pending");
+    assert_eq!(mcp_req["result"]["structuredContent"]["complete"], false);
+    assert_eq!(
+        mcp_req["result"]["structuredContent"]["pending"],
+        json!(["horon", "omp"])
+    );
+
+    drop(mcp_in);
+    assert!(mcp_child.wait().unwrap().success());
+
+    // `collect` runs both agents, retries flaky `omp` after cooldown, and completes cleanly.
+    let collected = n.ok(&[
+        "collect",
+        "desk",
+        &m_req_s,
+        "--adapter",
+        "omp=flaky-omp",
+        "--adapter",
+        "horon=ok-horon",
+        "--retry-wait",
+        "2",
+    ]);
+    assert_eq!(collected["room"], "desk");
+    assert_eq!(collected["seq"], m_req);
+    assert_eq!(collected["status"]["complete"], true);
+    assert_eq!(collected["status"]["status"], "completed");
+    let runs = collected["runs"].as_array().unwrap();
+    assert_eq!(
+        runs.len(),
+        3,
+        "expected horon ok, omp fail, omp ok: {runs:?}"
+    );
+    assert_eq!(runs[0]["actor"], "horon");
+    assert_eq!(runs[0]["ok"], true);
+    assert!(runs[0]["seq"].as_i64().unwrap() > m_req);
+    assert_eq!(runs[1]["actor"], "omp");
+    assert_eq!(runs[1]["ok"], false);
+    assert!(runs[1]["error"].is_string());
+    assert_eq!(runs[2]["actor"], "omp");
+    assert_eq!(runs[2]["ok"], true);
+    assert!(runs[2]["seq"].as_i64().unwrap() > m_req);
+
+    // Verify `required-status`, `receipt`, and `status` reflect completion.
+    let req_status = n.ok(&["required-status", "desk", "--message", &m_req_s]);
+    assert_eq!(req_status["complete"], true);
+    assert_eq!(req_status["status"], "completed");
+    assert_eq!(req_status["answered"], json!(["horon", "omp"]));
+    assert_eq!(req_status["missing"], json!([]));
+
+    let receipt = n.ok(&["receipt", "desk", &m_req_s]);
+    assert_eq!(receipt["required"]["complete"], true);
+    assert_eq!(receipt["required"]["status"], "completed");
+    assert_eq!(receipt["replies"].as_array().unwrap().len(), 2);
+
+    let room_status = n.ok(&["status", "desk"]);
+    let thread_row = room_status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["root"] == m_req)
+        .expect("thread row for required message");
+    assert_eq!(thread_row["policy_mode"], "allowlist");
+    assert_eq!(thread_row["required_tasks_total"], 1);
+    assert_eq!(thread_row["required_tasks_completed"], 1);
+    assert_eq!(thread_row["required_tasks_pending"], 0);
+    assert_eq!(thread_row["required_tasks_failed"], 0);
+
+    // Failure with `--max-retries 1` marks the turn failed; `retry-required` re-opens it.
+    let m_fail = n.ok(&[
+        "send",
+        "desk",
+        "reopen after single failure",
+        "--id",
+        "rp-req-2",
+        "--responders",
+        "omp",
+        "--require",
+        "omp",
+        "--max-retries",
+        "1",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m_fail_s = m_fail.to_string();
+
+    let first_collect = n.ok(&[
+        "collect",
+        "desk",
+        &m_fail_s,
+        "--adapter",
+        "omp=fail-once",
+        "--retry-wait",
+        "0",
+    ]);
+    assert_eq!(first_collect["status"]["complete"], false);
+    assert_eq!(first_collect["status"]["status"], "failed");
+    assert_eq!(first_collect["status"]["failed"], json!(["omp"]));
+
+    let reopened = n.ok(&[
+        "retry-required",
+        "desk",
+        &m_fail_s,
+        "--actor",
+        "omp",
+        "--extend-deadline",
+        "300",
+    ]);
+    assert_eq!(reopened["status"], "pending");
+    assert_eq!(reopened["max_retries"], 2);
+    assert_eq!(reopened["pending"], json!(["omp"]));
+    assert_eq!(reopened["failed"], json!([]));
+
+    let second_collect = n.ok(&[
+        "collect",
+        "desk",
+        &m_fail_s,
+        "--adapter",
+        "omp=ok-retry",
+        "--retry-wait",
+        "2",
+    ]);
+    assert_eq!(second_collect["status"]["complete"], true);
+    assert_eq!(second_collect["status"]["status"], "completed");
+}
+
+#[cfg(unix)]
+#[test]
+fn reply_policy_denials_e2e() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let n = Node::new();
+    n.setup();
+
+    // Room policy allows only `omp`; `claude`, `horon`, and human `alice` are joined members.
+    n.ok(&["create", "restricted", "--responders", "omp"]);
+    for agent in ["omp", "claude", "horon"] {
+        n.ok(&["invite", "restricted", agent]);
+        n.ok(&["--as", agent, "join", "restricted"]);
+    }
+    let alice_fp = n.ok(&["keygen", "alice"])["fingerprint"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    n.ok(&["register", "alice", &alice_fp, "--human"]);
+    n.ok(&["invite", "restricted", "alice"]);
+    n.ok(&["--as", "alice", "join", "restricted"]);
+
+    let m1 = n.ok(&[
+        "send",
+        "restricted",
+        "only omp may answer",
+        "--id",
+        "den-1",
+        "--require",
+        "omp",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+    n.ok(&["approve", "restricted", &m1_s, "--turns", "4"]);
+
+    // Share + install a valid skill for `claude` and configure an allowlisted MCP tool so
+    // `skill_run` and `tool_call` reach and fail specifically on reply policy.
+    let skill_file = n.home.join("deny-tidy.json");
+    n.ok(&["skill", "new", "tidy", skill_file.to_str().unwrap()]);
+    let shared = n.ok(&["skill", "share", "restricted", skill_file.to_str().unwrap()]);
+    let skill_version = shared["version"].as_str().unwrap().to_owned();
+    let skill_digest = shared["digest"].as_str().unwrap().to_owned();
+    n.ok(&["install-skill", "claude", &skill_digest]);
+
+    fs::write(
+        n.home.join("tools.json"),
+        json!({
+            "servers": {
+                "peer": {
+                    "command": BIN,
+                    "args": ["--home", n.home, "--as", "horon", "mcp"],
+                    "tools": ["rooms"],
+                    "timeout_secs": 20
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // Excluded agent `claude` fails BEFORE spawning its plugin process.
+    let marker = n.home.join("claude-spawned.marker");
+    let marker_plugin = n.home.join("marker-plugin.sh");
+    fs::write(
+        &marker_plugin,
+        "#!/bin/sh\ntouch \"$1\"\nread -r _line\nprintf '{\"type\":\"done\",\"text\":\"must never run\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&marker_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "marker-bot": {
+                    "command": marker_plugin,
+                    "args": [marker],
+                    "timeout_secs": 10
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let adapter_err = n.deny_err(&[
+        "--as",
+        "claude",
+        "adapter",
+        "marker-bot",
+        "restricted",
+        &m1_s,
+    ]);
+    assert!(
+        adapter_err.contains("reply policy denied"),
+        "expected reply policy denial, got: {adapter_err}"
+    );
+    assert!(
+        !marker.exists(),
+        "excluded agent adapter must fail before spawning plugin process"
+    );
+
+    // Excluded agent `claude` over real stdio MCP: read tools succeed, write tools denied.
+    let mut child = n
+        .cmd()
+        .args(["--as", "claude", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let listed = rpc(&mut stdin, &mut stdout, 1, "tools/list", json!({}));
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    for read_tool in ["reply_policy", "required_status"] {
+        let def = tools
+            .iter()
+            .find(|t| t["name"] == read_tool)
+            .unwrap_or_else(|| panic!("missing MCP tool {read_tool}"));
+        assert_eq!(def["annotations"]["readOnlyHint"], true);
+    }
+    for forbidden in [
+        "set_policy",
+        "clear_policy",
+        "retry_required",
+        "policy_audit",
+    ] {
+        assert!(
+            tools.iter().all(|t| t["name"] != forbidden),
+            "MCP must not expose policy-write/audit tool {forbidden}"
+        );
+    }
+
+    let hist = rpc(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "tools/call",
+        json!({"name": "history", "arguments": {"room": "restricted", "after": 0}}),
+    );
+    assert_eq!(hist["result"]["isError"], false);
+    assert!(
+        hist["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("only omp may answer")
+    );
+
+    let pol = rpc(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "tools/call",
+        json!({"name": "reply_policy", "arguments": {"room": "restricted"}}),
+    );
+    assert_eq!(pol["result"]["isError"], false);
+    assert_eq!(
+        pol["result"]["structuredContent"]["effective"]["allowed_for_caller"],
+        false
+    );
+
+    let req = rpc(
+        &mut stdin,
+        &mut stdout,
+        4,
+        "tools/call",
+        json!({"name": "required_status", "arguments": {"room": "restricted", "message": m1}}),
+    );
+    assert_eq!(req["result"]["isError"], false);
+    assert_eq!(req["result"]["structuredContent"]["status"], "pending");
+
+    let home_str = n.home.to_str().unwrap();
+    for (id, call_params) in [
+        (
+            5u64,
+            json!({
+                "name": "send",
+                "arguments": {"room": "restricted", "parent": m1, "text": "disallowed reply"}
+            }),
+        ),
+        (
+            6,
+            json!({
+                "name": "skill_run",
+                "arguments": {
+                    "room": "restricted",
+                    "parent": m1,
+                    "name": "tidy",
+                    "version": skill_version,
+                    "input": "  hi  "
+                }
+            }),
+        ),
+        (
+            7,
+            json!({
+                "name": "tool_call",
+                "arguments": {
+                    "room": "restricted",
+                    "parent": m1,
+                    "server": "peer",
+                    "tool": "rooms",
+                    "arguments": {}
+                }
+            }),
+        ),
+    ] {
+        let res = rpc(&mut stdin, &mut stdout, id, "tools/call", call_params);
+        assert_eq!(res["result"]["isError"], true, "call {id} must be denied");
+        let msg = res["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            msg.contains("reply policy denied"),
+            "call {id} expected reply policy denial, got: {msg}"
+        );
+        assert!(
+            !msg.contains(home_str),
+            "call {id} leaked local path: {msg}"
+        );
+    }
+
+    let unknown_write = rpc(
+        &mut stdin,
+        &mut stdout,
+        8,
+        "tools/call",
+        json!({"name": "set_policy", "arguments": {"room": "restricted"}}),
+    );
+    assert_eq!(unknown_write["error"]["code"], -32602);
+
+    let both_targets = rpc(
+        &mut stdin,
+        &mut stdout,
+        9,
+        "tools/call",
+        json!({"name": "reply_policy", "arguments": {"room": "restricted", "thread": m1, "message": m1}}),
+    );
+    assert_eq!(both_targets["result"]["isError"], true);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // Non-admin running `collect` is denied locally, and invalid `collect` args are rejected.
+    let non_admin_collect = n.deny_err(&["--as", "omp", "collect", "restricted", &m1_s]);
+    assert!(
+        non_admin_collect.contains("select the local administrator"),
+        "unexpected collect denial: {non_admin_collect}"
+    );
+    n.deny(&["collect", "restricted", "0"]);
+    n.deny(&["collect", "restricted", &m1_s, "--retry-wait", "31"]);
+    n.deny(&["collect", "restricted", &m1_s, "--adapter", "malformed"]);
+    n.deny(&[
+        "collect",
+        "restricted",
+        &m1_s,
+        "--adapter",
+        "omp=a",
+        "--adapter",
+        "omp=b",
+    ]);
+
+    // Agent cannot write policy, read policy audit, retry required, or send with policy flags.
+    n.deny(&[
+        "--as",
+        "omp",
+        "set-policy",
+        "restricted",
+        "--responders",
+        "all",
+    ]);
+    n.deny(&["--as", "omp", "clear-policy", "restricted"]);
+    n.deny(&["--as", "omp", "policy-audit", "restricted"]);
+    n.deny(&["--as", "omp", "retry-required", "restricted", &m1_s]);
+    n.deny(&[
+        "--as",
+        "omp",
+        "send",
+        "restricted",
+        "agent policy flag attempt",
+        "--parent",
+        &m1_s,
+        "--id",
+        "ag-pol-1",
+        "--responders",
+        "omp",
+    ]);
+    assert_eq!(
+        n.ok(&["--as", "omp", "doctor"])["outbox_pending"],
+        0,
+        "relay-rejected send must not enqueue into offline outbox"
+    );
+
+    // Non-owner human `alice`: denied room set-policy, policy-audit, and widening; allowed narrowing.
+    n.deny(&[
+        "--as",
+        "alice",
+        "set-policy",
+        "restricted",
+        "--responders",
+        "all",
+    ]);
+    n.deny(&["--as", "alice", "policy-audit", "restricted"]);
+    n.deny(&[
+        "--as",
+        "alice",
+        "send",
+        "restricted",
+        "widen attempt",
+        "--id",
+        "alice-widen",
+        "--responders",
+        "claude",
+    ]);
+    let narrowed = n.ok(&[
+        "--as",
+        "alice",
+        "send",
+        "restricted",
+        "narrowed to omp",
+        "--id",
+        "alice-narrow",
+        "--responders",
+        "omp",
+    ]);
+    let narrowed_seq = narrowed["seq"].as_i64().unwrap().to_string();
+    let narrowed_pol = n.ok(&["policy", "restricted", "--message", &narrowed_seq]);
+    assert_eq!(narrowed_pol["effective"]["source"], "message");
+    assert_eq!(narrowed_pol["effective"]["responders"], json!(["omp"]));
 }
