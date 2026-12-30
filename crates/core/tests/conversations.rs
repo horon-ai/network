@@ -575,7 +575,7 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
         &admin,
         "admin",
         200,
-        json!({"op":"register","id":"alice","fingerprint":alice.public().fingerprint(),"human":true}),
+        json!({"op":"register","id":"alice","fingerprint":alice.public().fingerprint(),"human":true,"capability":"chat"}),
     )
     .unwrap();
     send_req(
