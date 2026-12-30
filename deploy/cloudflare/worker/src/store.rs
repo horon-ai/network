@@ -1655,6 +1655,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
             }
             InstallSkill { agent, digest } => {
                 self.admin()?;
+                valid_id(&agent)?;
                 valid_hash(
                     digest
                         .strip_prefix("sha256:")
@@ -1663,13 +1664,16 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let exists = self
                     .db
                     .exec(
-                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room WHERE m.role!='invited' AND m.actor=?1 AND digest=?2)",
+                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room JOIN actors a ON a.id=m.actor WHERE m.role!='invited' AND m.actor=?1 AND a.fingerprint NOT LIKE 'revoked:%' AND digest=?2)",
                         &[SqlVal::from(agent.as_str()), SqlVal::from(digest.as_str())],
                     )?
                     .single()?
                     .col(0)?
                     .as_bool()?;
-                ensure!(exists, "agent needs access to the exact package first");
+                ensure!(
+                    exists,
+                    "active agent needs access to the exact package first"
+                );
                 self.db.exec(
                     "INSERT OR IGNORE INTO installed VALUES(?1,?2)",
                     &[SqlVal::from(agent.as_str()), SqlVal::from(digest.as_str())],

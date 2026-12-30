@@ -78,6 +78,7 @@ impl ContextTx<'_> {
             }
             InstallSkill { agent, digest } => {
                 self.admin()?;
+                valid_id(&agent)?;
                 valid_hash(
                     digest
                         .strip_prefix("sha256:")
@@ -85,10 +86,13 @@ impl ContextTx<'_> {
                 )?;
                 let exists: bool = db
                     .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room WHERE m.role!='invited' AND m.actor=?1 AND digest=?2)",
+                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room JOIN actors a ON a.id=m.actor WHERE m.role!='invited' AND m.actor=?1 AND a.fingerprint NOT LIKE 'revoked:%' AND digest=?2)",
                     )?
                     .query_row(params![agent, digest], |r| r.get(0))?;
-                ensure!(exists, "agent needs access to the exact package first");
+                ensure!(
+                    exists,
+                    "active agent needs access to the exact package first"
+                );
                 db.prepare_cached("INSERT OR IGNORE INTO installed VALUES(?1,?2)")?
                     .execute(params![agent, digest])?;
                 Ok(json!({"approved": digest}))

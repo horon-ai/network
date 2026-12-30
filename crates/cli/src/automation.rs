@@ -87,6 +87,7 @@ pub async fn tool(
     args: Value,
 ) -> Result<Value> {
     ensure!(parent > 0, "use a positive message sequence");
+    ensure!(args.is_object(), "tool arguments must be a JSON object");
     let permit = reserve(c, room, parent, "tool").await?;
     let result = tokio::time::timeout(
         Duration::from_secs(90),

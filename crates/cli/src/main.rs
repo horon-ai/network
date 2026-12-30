@@ -645,13 +645,16 @@ async fn execute(
                     name,
                     version,
                     input,
-                } => Action::RunSkill {
-                    room,
-                    parent,
-                    name,
-                    version,
-                    input,
-                },
+                } => {
+                    ensure!(parent > 0, "use a positive message sequence");
+                    Action::RunSkill {
+                        room,
+                        parent,
+                        name,
+                        version,
+                        input,
+                    }
+                }
             };
             cached_client(home, actor, cache)?.call(action).await
         }
