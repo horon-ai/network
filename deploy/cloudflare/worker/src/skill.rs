@@ -75,20 +75,30 @@ pub enum Step {
 
 impl Skill {
     pub fn validate(&self) -> Result<()> {
-        validate_name(&self.name)?;
-        validate_version(&self.version)?;
-        validate_text(
-            &self.metadata.description,
-            "metadata.description",
-            MAX_VALUE_BYTES,
-        )?;
         ensure!(
-            self.metadata.required_tools.len() <= MAX_ITEMS,
-            "too many required tools"
+            is_identifier(&self.name, b"-"),
+            "name must be 1-{MAX_NAME_BYTES} of a-z, 0-9 or `-`, starting with a letter or digit"
         );
-        for tool in &self.metadata.required_tools {
-            validate_name(tool).context("invalid required tool name")?;
+        validate_version(&self.version)?;
+        ensure!(
+            !self.metadata.description.trim().is_empty()
+                && self.metadata.description.len() <= MAX_VALUE_BYTES
+                && !self.metadata.description.contains('\0'),
+            "metadata.description must be 1-{MAX_VALUE_BYTES} non-empty bytes"
+        );
+        let tools = &self.metadata.required_tools;
+        ensure!(tools.len() <= MAX_ITEMS, "too many required tools");
+        for (index, tool) in tools.iter().enumerate() {
+            ensure!(is_identifier(tool, b"-_.:"), "invalid required tool name");
+            ensure!(
+                !tools[..index].contains(tool),
+                "duplicate required tool name"
+            );
         }
+        ensure!(
+            tools.is_empty() || self.metadata.permission != Permission::None,
+            "required_tools need a permission other than `none`"
+        );
         self.input.validate("input")?;
         self.output.validate("output")?;
         ensure!(self.conditions.len() <= MAX_ITEMS, "too many conditions");
@@ -185,8 +195,8 @@ impl Step {
             Self::Suffix { text } => validate_optional_text(text, "suffix.text", MAX_VALUE_BYTES),
             Self::Truncate { max_chars } => {
                 ensure!(
-                    *max_chars > 0 && *max_chars <= MAX_SKILL_TEXT_BYTES,
-                    "truncate.max_chars must be between 1 and {MAX_SKILL_TEXT_BYTES}"
+                    *max_chars <= MAX_SKILL_TEXT_BYTES,
+                    "truncate.max_chars must be at most {MAX_SKILL_TEXT_BYTES}"
                 );
                 Ok(())
             }
@@ -277,42 +287,26 @@ impl Step {
     }
 }
 
-fn validate_name(name: &str) -> Result<()> {
-    ensure!(
-        !name.is_empty() && name.len() <= MAX_NAME_BYTES,
-        "name must be 1 to {MAX_NAME_BYTES} bytes"
-    );
-    let mut bytes = name.bytes();
-    let first = bytes.next().unwrap_or_default();
-    ensure!(
-        first.is_ascii_lowercase() || first.is_ascii_digit(),
-        "name must start with a lowercase letter or digit"
-    );
-    ensure!(
-        bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
-        "name may contain only lowercase letters, digits and hyphens"
-    );
-    Ok(())
+fn is_identifier(value: &str, punctuation: &[u8]) -> bool {
+    let alphanumeric = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit();
+    value.len() <= MAX_NAME_BYTES
+        && value.bytes().next().is_some_and(alphanumeric)
+        && value
+            .bytes()
+            .all(|b| alphanumeric(b) || punctuation.contains(&b))
 }
 
 fn validate_version(version: &str) -> Result<()> {
-    let mut parts = version.split('.');
-    let Some(major) = parts.next() else {
-        bail!("version must be MAJOR.MINOR.PATCH");
-    };
-    let Some(minor) = parts.next() else {
-        bail!("version must be MAJOR.MINOR.PATCH");
-    };
-    let Some(patch) = parts.next() else {
-        bail!("version must be MAJOR.MINOR.PATCH");
-    };
-    ensure!(parts.next().is_none(), "version must be MAJOR.MINOR.PATCH");
-    for part in [major, minor, patch] {
-        ensure!(
-            !part.is_empty() && part.len() <= 10 && part.bytes().all(|b| b.is_ascii_digit()),
-            "version must be MAJOR.MINOR.PATCH"
-        );
-    }
+    ensure!(
+        version.len() <= MAX_NAME_BYTES
+            && version.split('.').count() == 3
+            && version.split('.').all(|part| {
+                !part.is_empty()
+                    && part.bytes().all(|b| b.is_ascii_digit())
+                    && (part == "0" || !part.starts_with('0'))
+            }),
+        "version must be MAJOR.MINOR.PATCH"
+    );
     Ok(())
 }
 
@@ -334,4 +328,59 @@ fn check_bytes(text: &str, label: &str) -> Result<()> {
     );
     ensure!(!text.contains('\0'), "{label} contains a NUL byte");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_skill() -> Skill {
+        Skill {
+            name: "tidy".into(),
+            version: "0.1.0".into(),
+            metadata: Metadata {
+                description: "Trim text".into(),
+                required_tools: Vec::new(),
+                permission: Permission::None,
+            },
+            input: Constraints {
+                min_chars: 0,
+                max_chars: 8000,
+            },
+            output: Constraints {
+                min_chars: 0,
+                max_chars: 8000,
+            },
+            conditions: Vec::new(),
+            steps: vec![Step::Trim {}],
+        }
+    }
+
+    #[test]
+    fn skill_validation_matches_native_adapter_contract() {
+        let mut s = base_skill();
+        s.metadata.required_tools = vec!["files.read".into(), "mcp_search:v1".into()];
+        // Non-empty required_tools requires permission != None.
+        assert!(s.validate().is_err());
+        s.metadata.permission = Permission::Read;
+        s.validate().unwrap();
+
+        // Duplicate tool names are rejected.
+        s.metadata.required_tools.push("files.read".into());
+        assert!(s.validate().is_err());
+
+        // Leading-zero version and whitespace-only description are rejected.
+        let mut bad_ver = base_skill();
+        bad_ver.version = "01.0.0".into();
+        assert!(bad_ver.validate().is_err());
+
+        let mut blank_desc = base_skill();
+        blank_desc.metadata.description = "   \t\n".into();
+        assert!(blank_desc.validate().is_err());
+
+        // Truncate(0) is valid and produces empty string when min_chars allows it.
+        let mut trunc = base_skill();
+        trunc.steps = vec![Step::Truncate { max_chars: 0 }];
+        assert_eq!(trunc.run("hello").unwrap(), "");
+    }
 }
