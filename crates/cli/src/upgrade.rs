@@ -376,6 +376,10 @@ pub fn configure_policy(home: &Home, patch: PolicyPatch) -> Result<Value> {
         !(patch.enable && patch.disable),
         "cannot pass both --enable and --disable"
     );
+    ensure!(
+        !(patch.disable && patch.auto_apply == Some(true)),
+        "cannot pass --disable with --auto-apply true"
+    );
     let mut policy = UpdatePolicy::load(&home.0)?;
     let mut modified = false;
     if patch.enable {

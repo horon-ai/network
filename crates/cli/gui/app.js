@@ -114,7 +114,8 @@ if (location.hash.length > 1) {
   sessionStorage.setItem(key, location.hash.slice(1));
   history.replaceState(null, '', '/');
 }
-const token = sessionStorage.getItem(key);
+const rawToken = sessionStorage.getItem(key);
+const token = rawToken && /^[0-9a-f]{64}$/i.test(rawToken) ? rawToken : null;
 let savedLang = null;
 try {
   savedLang = localStorage.getItem(langKey);
@@ -240,6 +241,8 @@ async function run(work) {
   if (busy) return;
   busy = true;
   show();
+  const panel = document.querySelector('.panel');
+  if (panel) panel.setAttribute('aria-busy', 'true');
   const inputs = document.querySelectorAll('button:not(#language),input,textarea,select');
   inputs.forEach((node) => {
     node.disabled = true;
@@ -254,18 +257,22 @@ async function run(work) {
     show(code);
   } finally {
     busy = false;
+    if (panel) panel.setAttribute('aria-busy', 'false');
     inputs.forEach((node) => {
       node.disabled = false;
     });
     render();
   }
 }
-async function readMessages() {
+async function readMessages(reset = false) {
+  if (reset) items = [];
   const page = await call('history', { room, after: items.at(-1)?.seq ?? 0 });
   items.push(...page);
   $('more').hidden = page.length !== 32;
 }
 async function selectRoom(name) {
+  const selected = rooms.find((r) => r.room === name);
+  if (!selected) return;
   if (room) drafts.set(room, $('message').value);
   room = name;
   $('room').value = name;
@@ -276,8 +283,7 @@ async function selectRoom(name) {
   updateByteCount();
   $('new-room').hidden = true;
   $('chat').hidden = false;
-  const selected = rooms.find((r) => r.room === name);
-  const isE2ee = Boolean(selected?.e2ee);
+  const isE2ee = Boolean(selected.e2ee);
   $('room-e2ee-badge').hidden = !isE2ee;
   $('sync-keys').hidden = !isE2ee;
   $('invite').hidden = selected.direct;
@@ -365,14 +371,20 @@ $('compose').onsubmit = async (event) => {
   });
   $('message').focus();
 };
-$('reload').onclick = $('more').onclick = () => run(readMessages);
+$('reload').onclick = () =>
+  run(() => readMessages(items.some((entry) => entry.e2ee && entry.decrypted === false)));
+$('more').onclick = () => run(() => readMessages(false));
 $('sync-keys').onclick = () =>
   run(async () => {
     await call('sync_keys', { room });
+    await readMessages(true);
     show('synced');
   });
 $('invite').onclick = () => dialog.showModal();
-$('cancel').onclick = () => dialog.close();
+$('cancel').onclick = () => {
+  dialog.close();
+  $('invite').focus();
+};
 $('invite-form').onsubmit = (event) => {
   event.preventDefault();
   dialog.close();

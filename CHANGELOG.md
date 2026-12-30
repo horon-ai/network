@@ -22,7 +22,8 @@ All notable changes to this project are recorded here. The format follows
 ### Changed
 
 - Hardened relay and local key security: 300s replay nonce retention, stricter input validation (including authority credential and backslash filtering on endpoints, manifests, and message links), early browser `Origin`/`Sec-Fetch-*` rejection, slowloris body-read timeout, unauthenticated WebSocket ping-flood disconnection, built-in agent `HORON_RELAY_*`/`HORON_RELEASE_*` env scrubbing and non-empty `omo` session ID validation, symlink-safe upgrade audit log append, security response headers, regular-file/`0600`/`Zeroizing` local key verification, and removal of unmaintained `fs2`/`winapi` dependencies.
-- Accelerated SQLite storage (including single-query room metadata fetch in `send`), post-quantum request/accept hot paths, persistent WebSocket connection reuse, interactive `shell` client caching, E2EE unavailable-past-epoch poll caching, and full-LTO release binary optimization (`lto = "fat"`, `codegen-units = 1`).
+- Accelerated SQLite storage (including single-query room metadata fetch in `send`), post-quantum request/accept and zero-copy E2EE message seal/open hot paths, persistent WebSocket connection reuse, interactive `shell` client caching, E2EE unavailable-past-epoch poll caching, and full-LTO release binary optimization (`lto = "fat"`, `codegen-units = 1`).
+- Improved local GUI E2EE UX and accessibility: strict 64-hex session token validation, automatic history re-decryption after `Sync E2EE keys` or `Refresh` when undecrypted messages are present, `aria-busy` status tracking, and modal focus restoration.
 
 ## [0.1.0] - 2026-12-30
 

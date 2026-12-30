@@ -594,3 +594,108 @@ fn broken_replacement_binary_triggers_automatic_rollback_and_keeps_service_alive
         "expected anti-loop rejection, got: {retry_err}"
     );
 }
+
+#[test]
+fn update_policy_and_offline_update_rollback_preserve_state() {
+    let n = Node::new();
+    let setup = n.setup();
+    let orig_sha = setup["install"]["sha256"].as_str().unwrap().to_owned();
+    let installed_bin = PathBuf::from(setup["install"]["binary"].as_str().unwrap());
+
+    let work = tempfile::tempdir().unwrap();
+    let signer_key = work.path().join("release.key");
+    write_secret_key(&signer_key, &Identity::generate());
+
+    // Signed manifest matching the running version reports up_to_date without --force.
+    let (same_manifest, pub_key) = write_signed_manifest(
+        &n,
+        work.path(),
+        env!("CARGO_PKG_VERSION"),
+        ProtocolRange::current(),
+        Path::new(BIN),
+        &signer_key,
+        "same",
+    );
+    let check_same = n.ok(&[
+        "update-check",
+        "--manifest",
+        same_manifest.to_str().unwrap(),
+        "--signer",
+        pub_key.to_str().unwrap(),
+    ]);
+    assert_eq!(check_same["status"], "up_to_date");
+    assert_eq!(check_same["eligible"], false);
+
+    let noop = n.ok(&[
+        "update",
+        "--manifest",
+        same_manifest.to_str().unwrap(),
+        "--signer",
+        pub_key.to_str().unwrap(),
+        "--artifact",
+        BIN,
+    ]);
+    assert_eq!(noop["updated"], false);
+    assert_eq!(noop["status"], "up_to_date");
+
+    // Configure update-policy, verify conflicting flags are refused, and disable cleanly.
+    n.deny(&["update-policy", "--enable", "--disable"]);
+    n.deny(&["update-policy", "--disable", "--auto-apply", "true"]);
+    let enabled = n.ok(&[
+        "update-policy",
+        "--enable",
+        "--manifest-url",
+        "https://github.com/horon-ai/network/releases/latest/download/release-manifest.json",
+        "--signer",
+        pub_key.to_str().unwrap(),
+        "--interval-secs",
+        "3600",
+        "--drain-secs",
+        "15",
+        "--health-secs",
+        "10",
+    ]);
+    assert_eq!(enabled["saved"], true);
+    assert_eq!(enabled["enabled"], true);
+    assert_eq!(enabled["check_interval_secs"], 3600);
+    assert_eq!(enabled["drain_timeout_secs"], 15);
+    assert_eq!(enabled["health_timeout_secs"], 10);
+
+    let disabled = n.ok(&["update-policy", "--disable"]);
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["auto_apply"], false);
+
+    // Stop daemon and verify offline update + offline rollback restore the exact binary.
+    n.ok(&["shutdown"]);
+    let next_bin = work.path().join("offline-next-bin");
+    fs::write(&next_bin, b"offline-staged-binary-payload").unwrap();
+    let next_sha = file_sha256(&next_bin).unwrap();
+    let (next_manifest, _) = write_signed_manifest(
+        &n,
+        work.path(),
+        "0.2.5",
+        ProtocolRange::current(),
+        &next_bin,
+        &signer_key,
+        "offline",
+    );
+
+    let off_upd = n.ok(&[
+        "update",
+        "--offline",
+        "--manifest",
+        next_manifest.to_str().unwrap(),
+        "--signer",
+        pub_key.to_str().unwrap(),
+        "--artifact",
+        next_bin.to_str().unwrap(),
+    ]);
+    assert_eq!(off_upd["updated"], true);
+    assert_eq!(off_upd["mode"], "offline");
+    assert_eq!(file_sha256(&installed_bin).unwrap(), next_sha);
+
+    let off_rb = n.ok(&["rollback", "--offline"]);
+    assert_eq!(off_rb["updated"], true);
+    assert_eq!(off_rb["mode"], "offline");
+    assert_eq!(file_sha256(&installed_bin).unwrap(), orig_sha);
+}
