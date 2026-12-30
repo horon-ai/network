@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-use crate::{hex, managed, write_atomic};
+use crate::{hex, managed, read_managed_file, write_atomic};
 
 /// Lowest wire protocol version supported by this release.
 pub const CURRENT_PROTOCOL_MIN: u32 = 1;
@@ -340,16 +340,13 @@ impl UpdatePolicy {
     /// Loads `home/update-policy.json` or returns the disabled default when absent.
     pub fn load(home: &Path) -> Result<Self> {
         let path = managed(home, POLICY_FILE)?;
-        match fs::read(&path) {
-            Ok(bytes) => {
-                let policy: Self = serde_json::from_slice(&bytes)
-                    .with_context(|| format!("invalid update policy {}", path.display()))?;
-                policy.validate()?;
-                Ok(policy)
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
-            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
-        }
+        let Some(bytes) = read_managed_file(&path, MAX_MANIFEST_BYTES as u64)? else {
+            return Ok(Self::default());
+        };
+        let policy: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid update policy {}", path.display()))?;
+        policy.validate()?;
+        Ok(policy)
     }
 
     /// Validates and atomically writes `home/update-policy.json`.
@@ -408,15 +405,14 @@ impl UpgradeState {
     /// Loads `home/setup/upgrade-state.json` or returns a clean default when absent.
     pub fn load(home: &Path) -> Result<Self> {
         let path = managed(home, STATE_FILE)?;
-        match fs::read(&path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .with_context(|| format!("invalid upgrade state {}", path.display())),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+        let Some(bytes) = read_managed_file(&path, MAX_MANIFEST_BYTES as u64)? else {
+            return Ok(Self {
                 status: default_status(),
                 ..Self::default()
-            }),
-            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
-        }
+            });
+        };
+        serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid upgrade state {}", path.display()))
     }
 
     /// Appends a bounded history record.
@@ -503,7 +499,7 @@ fn validate_https_url(url: &str, label: &str) -> Result<()> {
     let rest = &url["https://".len()..];
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(
-        !authority.is_empty() && !authority.contains(['@', '\\']) && !rest.contains('#'),
+        !authority.is_empty() && !authority.contains('@') && !rest.contains(['\\', '#']),
         "{label} must not contain credentials, backslashes, or a fragment"
     );
     Ok(())

@@ -359,6 +359,14 @@ async fn bind_tcp_listener(bind: SocketAddr, handover: bool) -> Result<TcpListen
 }
 
 fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAddr>) -> Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "ready file path must be a regular non-symlink file"
+        ),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     let payload = serde_json::to_vec_pretty(&json!({
         "pid": std::process::id(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -375,7 +383,7 @@ fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAd
     let tmp = dir.join(format!(
         ".ready-{}-{}.tmp",
         std::process::id(),
-        super::random_id()
+        &super::random_id()[..8]
     ));
     let write_res: Result<()> = (|| {
         use std::io::Write;
@@ -399,6 +407,12 @@ fn write_ready_file(path: &Path, bind: SocketAddr, control_addr: Option<SocketAd
 }
 
 fn remove_ready_file_if_owned(path: &Path) {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return;
+    }
     let Ok(bytes) = std::fs::read(path) else {
         return;
     };
@@ -478,34 +492,46 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
     #[cfg(unix)]
     let local = if let Some(path) = options.socket.as_deref() {
         use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-        let (sock, inode) = if options.handover {
-            let parent = path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            let staged = parent.join(format!(
-                ".sock-{}-{}.tmp",
-                std::process::id(),
-                super::random_id()
-            ));
-            let sock = tokio::net::UnixListener::bind(&staged)?;
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => {
+                ensure!(
+                    !meta.file_type().is_symlink() && meta.file_type().is_socket(),
+                    "socket path is not a Unix socket"
+                );
+                if !options.handover {
+                    ensure!(
+                        tokio::net::UnixStream::connect(path).await.is_err(),
+                        "socket path busy"
+                    );
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        // Keep the staged name short to stay well within macOS sun_path (104 bytes), and set
+        // mode 0600 before moving into place so the socket is never exposed with umask permissions.
+        let staged = parent.join(format!(
+            ".s-{}-{}",
+            std::process::id(),
+            &super::random_id()[..8]
+        ));
+        let sock = tokio::net::UnixListener::bind(&staged)?;
+        let bind_res: Result<u64> = (|| {
             std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
             let inode = std::fs::symlink_metadata(&staged)?.ino();
             std::fs::rename(&staged, path)?;
-            (sock, inode)
-        } else {
-            if path.exists() {
-                ensure!(
-                    path.symlink_metadata()?.file_type().is_socket()
-                        && tokio::net::UnixStream::connect(path).await.is_err(),
-                    "socket path busy"
-                );
-                std::fs::remove_file(path)?;
+            Ok(inode)
+        })();
+        let inode = match bind_res {
+            Ok(inode) => inode,
+            Err(err) => {
+                let _ = std::fs::remove_file(&staged);
+                return Err(err);
             }
-            let sock = tokio::net::UnixListener::bind(path)?;
-            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
-            let inode = std::fs::symlink_metadata(path)?.ino();
-            (sock, inode)
         };
         let router = app.clone();
         let mut done = rx.clone();

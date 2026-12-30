@@ -657,7 +657,7 @@ fn check_endpoint(endpoint: &str) -> Result<()> {
     );
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(
-        !authority.is_empty() && !authority.contains(['@', '\\']) && !rest.contains(['?', '#']),
+        !authority.is_empty() && !authority.contains('@') && !rest.contains(['\\', '?', '#']),
         "endpoint must not contain credentials, backslashes, a query, or a fragment"
     );
     Ok(())
@@ -758,14 +758,42 @@ fn lock(home: &Path) -> Result<File> {
     Ok(file)
 }
 
-fn load_manifest(home: &Path) -> Result<Option<Manifest>> {
-    let path = managed(home, MANIFEST)?;
-    let bytes = match fs::read(&path) {
-        Ok(bytes) => bytes,
+pub(crate) fn read_managed_file(path: &Path, max_bytes: u64) -> Result<Option<Vec<u8>>> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
-            return Err(error).with_context(|| format!("cannot read {}", path.display()));
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
         }
+    };
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "{} must be a regular non-symlink file",
+        path.display()
+    );
+    ensure!(
+        meta.len() <= max_bytes,
+        "{} exceeds {max_bytes} bytes",
+        path.display()
+    );
+    let mut bytes = Vec::new();
+    File::open(path)
+        .with_context(|| format!("cannot read {}", path.display()))?
+        .take(max_bytes + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= max_bytes,
+        "{} exceeds {max_bytes} bytes",
+        path.display()
+    );
+    Ok(Some(bytes))
+}
+
+fn load_manifest(home: &Path) -> Result<Option<Manifest>> {
+    let path = managed(home, MANIFEST)?;
+    let Some(bytes) = read_managed_file(&path, 1024 * 1024)? else {
+        return Ok(None);
     };
     serde_json::from_slice(&bytes)
         .with_context(|| format!("corrupt setup manifest {}", path.display()))
@@ -887,7 +915,9 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> Resu
     staged.write_all(bytes).with_context(context)?;
     if let Some(mode) = mode {
         set_mode(staged.path(), mode)?;
-    } else if let Ok(metadata) = fs::metadata(path) {
+    } else if let Ok(metadata) = fs::symlink_metadata(path)
+        && metadata.is_file()
+    {
         fs::set_permissions(staged.path(), metadata.permissions()).with_context(context)?;
     }
     commit(staged, path)

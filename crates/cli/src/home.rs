@@ -315,14 +315,28 @@ impl Home {
     }
     pub fn read_daemon_state(&self) -> Result<Option<Value>> {
         let path = self.daemon_state_path();
-        match fs::read(&path) {
-            Ok(bytes) => Ok(Some(serde_json::from_slice(&bytes)?)),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(error).with_context(|| format!("cannot read {}", path.display())),
+        match fs::symlink_metadata(&path) {
+            Ok(meta) => ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "daemon state must be a regular non-symlink file: {}",
+                path.display()
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+            }
         }
+        let bytes = fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
+        Ok(Some(serde_json::from_slice(&bytes)?))
     }
     fn remove_state_if_owned(&self) {
         let path = self.daemon_state_path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return;
+        }
         let Ok(bytes) = fs::read(&path) else {
             return;
         };
@@ -662,9 +676,10 @@ impl Home {
             random_id()
         );
         let binding = format!("{actor}/{}/{}", self.endpoint()?.relay.fingerprint(), id);
+        let payload = Zeroizing::new(serde_json::to_vec(action)?);
         save(
             &dir.join(&id),
-            &seal(&key, binding.as_bytes(), &serde_json::to_vec(action)?)?,
+            &seal(&key, binding.as_bytes(), &payload)?,
             false,
         )?;
         Ok(json!({"queued":id}))
@@ -673,8 +688,14 @@ impl Home {
         valid_id(actor)?;
         let _lock = self.exclusive(&format!("flush-{actor}.lock"))?;
         let dir = self.path(&format!("outbox-{actor}"));
-        if !dir.exists() {
-            return Ok(json!({"sent":0}));
+        match fs::symlink_metadata(&dir) {
+            Ok(_) => private(&dir)?,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(json!({"sent":0}));
+            }
+            Err(error) => {
+                return Err(error).with_context(|| format!("cannot inspect {}", dir.display()));
+            }
         }
         let client = self.client(actor)?;
         let mut paths = fs::read_dir(dir)?.collect::<std::io::Result<Vec<_>>>()?;

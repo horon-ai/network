@@ -52,6 +52,21 @@ fn independently_generated_key_requires_explicit_trust_on_both_sides() {
         &peer,
         &["connect", file, setup["relay"].as_str().unwrap(), &url],
     );
+    #[cfg(unix)]
+    {
+        let regular = tmp.path().join("not-a-socket");
+        std::fs::write(&regular, "keep").unwrap();
+        assert!(
+            !client(&relay)
+                .args(["serve", "--socket"])
+                .arg(&regular)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        assert_eq!(std::fs::read_to_string(&regular).unwrap(), "keep");
+    }
     let mut cmd = client(&relay);
     cmd.arg("serve");
     #[cfg(unix)]
@@ -93,6 +108,12 @@ fn independently_generated_key_requires_explicit_trust_on_both_sides() {
         assert_eq!(status["actor"], "reviewer");
         #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&socket)
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
             let local = ok(client(&peer)
                 .env("HORON_NETWORK_URL", format!("unix:{}", socket.display()))
                 .args(["--as", "reviewer", "status"])

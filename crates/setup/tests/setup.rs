@@ -323,6 +323,7 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
     for bad_url in [
         "https://user:pass@github.com?x=1",
         "https://evil.example\\@github.com/manifest.json",
+        "https://github.com/horon-ai/network/manifest\\x.json",
     ] {
         policy.manifest_url = Some(bad_url.into());
         assert!(policy.validate().is_err(), "should reject {bad_url}");
@@ -367,5 +368,16 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
         fs::create_dir_all(&lock_home).unwrap();
         std::os::unix::fs::symlink(&outside_lock, lock_home.join("upgrade.lock")).unwrap();
         assert!(acquire_upgrade_lock(&lock_home).is_err());
+
+        // Policy and upgrade state loaders refuse symlinks.
+        use horon_network_setup::UpgradeState;
+        let outside_json = lock_dir.path().join("outside.json");
+        fs::write(&outside_json, "{}").unwrap();
+        std::os::unix::fs::symlink(&outside_json, lock_home.join("update-policy.json")).unwrap();
+        assert!(UpdatePolicy::load(&lock_home).is_err());
+        let lock_setup = lock_home.join("setup");
+        fs::create_dir_all(&lock_setup).unwrap();
+        std::os::unix::fs::symlink(&outside_json, lock_setup.join("upgrade-state.json")).unwrap();
+        assert!(UpgradeState::load(&lock_home).is_err());
     }
 }
