@@ -2,6 +2,13 @@
 .github
 .hyper
 .horon
+docs
+deploy
+scripts
+README*.md
+CHANGELOG.md
+SECURITY.md
+CONTRIBUTING.md
 **/target
 **/.env*
 **/*.key
