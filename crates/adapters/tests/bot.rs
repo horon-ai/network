@@ -1,0 +1,667 @@
+use horon_network_adapters::bot::{
+    BotConfigFile, BotDriver, BotEvent, BotOutcome, BotSpec, CommandInputFormat, ContextMessage,
+    ReplyMode, SecretEnv, StartMode, TriggerMode, invoke_bot, load_bots_config,
+    parse_bots_config_bytes, preset_bot, preset_names, required_env_vars, sign_webhook_payload,
+    validate_bot_spec,
+};
+use serde_json::{Value, json};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+
+fn fixture_binary() -> PathBuf {
+    let name = format!("plugin-fixture{}", std::env::consts::EXE_SUFFIX);
+    std::env::current_exe()
+        .expect("test exe")
+        .ancestors()
+        .map(|dir| dir.join("examples").join(&name))
+        .find(|p| p.is_file())
+        .expect("cargo test builds plugin-fixture example")
+}
+
+fn no_redirect_http() -> reqwest::Client {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap()
+}
+
+fn sample_event(bot_name: &str, bot_actor: &str, text: &str) -> BotEvent {
+    BotEvent {
+        bot_name: bot_name.to_owned(),
+        bot_actor: bot_actor.to_owned(),
+        room: "general".to_owned(),
+        seq: 7,
+        thread: 7,
+        parent: None,
+        sender: "admin".to_owned(),
+        text: text.to_owned(),
+        time: Some(1_700_000_000),
+        e2ee: false,
+        system_prompt: Some("Be concise.".to_owned()),
+        history: vec![ContextMessage {
+            seq: 6,
+            actor: "admin".to_owned(),
+            text: "earlier context".to_owned(),
+            parent: None,
+            time: Some(1_699_999_900),
+        }],
+    }
+}
+
+fn base_spec(actor: &str, driver: BotDriver) -> BotSpec {
+    BotSpec {
+        enabled: true,
+        actor: actor.to_owned(),
+        rooms: vec!["general".to_owned()],
+        exclude_rooms: Vec::new(),
+        driver,
+        reply_mode: None,
+        trigger: TriggerMode::Human,
+        start_mode: StartMode::Latest,
+        system_prompt: Some("Be concise.".to_owned()),
+        context_messages: 8,
+        timeout_secs: 10,
+        max_retries: 1,
+        retry_backoff_secs: 1,
+        cooldown_secs: 0,
+        max_consecutive_failures: 3,
+    }
+}
+
+async fn spawn_http_mock(
+    status: u16,
+    extra_headers: &'static str,
+    response_body: String,
+) -> (String, Arc<Mutex<Vec<String>>>, tokio::task::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured = Arc::new(Mutex::new(Vec::new()));
+    let cap_bg = captured.clone();
+    let handle = tokio::spawn(async move {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut expected_total = None;
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if expected_total.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    let content_len = head
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    expected_total = Some(pos + 4 + content_len);
+                }
+                if let Some(total) = expected_total
+                    && buf.len() >= total
+                {
+                    break;
+                }
+            }
+            cap_bg
+                .lock()
+                .unwrap()
+                .push(String::from_utf8_lossy(&buf).into_owned());
+            let resp = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+                response_body.len()
+            );
+            let _ = stream.write_all(resp.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    (format!("http://{addr}"), captured, handle)
+}
+
+#[test]
+fn shipped_bots_example_and_all_presets_validate_cleanly() {
+    let example_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/bots.example.json");
+    let raw = std::fs::read(&example_path).unwrap();
+    let cfg: BotConfigFile = parse_bots_config_bytes(&raw).unwrap();
+    for expected in ["pickle", "grok-bot", "muse", "claude-duet", "omp-local"] {
+        assert!(cfg.bots.contains_key(expected), "missing {expected}");
+    }
+
+    for preset in preset_names() {
+        let (name, spec) = preset_bot(preset, "testbot", vec!["general".into()]).unwrap();
+        assert_eq!(name, *preset);
+        validate_bot_spec(&name, &spec).unwrap();
+    }
+    let (_, grok) = preset_bot("grok-bot", "grok", vec![]).unwrap();
+    assert_eq!(required_env_vars(&grok), vec!["XAI_API_KEY".to_owned()]);
+    let (_, duet) = preset_bot("claude-duet", "duet", vec![]).unwrap();
+    assert_eq!(
+        required_env_vars(&duet),
+        vec!["ANTHROPIC_API_KEY".to_owned()]
+    );
+    let (_, pickle) = preset_bot("pickle", "pickle", vec![]).unwrap();
+    assert_eq!(
+        required_env_vars(&pickle),
+        vec![
+            "PICKLE_HMAC_SECRET".to_owned(),
+            "PICKLE_WEBHOOK_TOKEN".to_owned()
+        ]
+    );
+}
+
+#[tokio::test]
+async fn openai_anthropic_and_webhook_drivers_exchange_context_and_sign_hmac() {
+    let http = no_redirect_http();
+    let env = SecretEnv::from_pairs([
+        ("XAI_API_KEY", "xai-test-secret-token"),
+        ("ANTHROPIC_API_KEY", "ant-test-secret-token"),
+        ("PICKLE_TOKEN", "pickle-bearer-secret"),
+        ("PICKLE_HMAC", "pickle-hmac-secret"),
+    ]);
+
+    // 1. OpenAI-compatible (Grok Bot)
+    let (openai_url, openai_req, openai_srv) = spawn_http_mock(
+        200,
+        "",
+        json!({"choices":[{"message":{"content":"grok reply"}}]}).to_string(),
+    )
+    .await;
+    let grok_spec = base_spec(
+        "grok",
+        BotDriver::Openai {
+            base_url: format!("{openai_url}/v1"),
+            model: "grok-4.7".into(),
+            api_key_env: Some("XAI_API_KEY".into()),
+            extra_headers_env: BTreeMap::new(),
+            max_tokens: Some(256),
+            temperature: Some(0.2),
+        },
+    );
+    let out = invoke_bot(
+        &grok_spec,
+        &sample_event("grok-bot", "grok", "hello grok"),
+        &http,
+        &env,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, BotOutcome::Reply("grok reply".into()));
+    openai_srv.await.unwrap();
+    let captured = openai_req.lock().unwrap()[0].clone();
+    assert!(captured.contains("POST /v1/chat/completions HTTP/1.1"));
+    assert!(
+        captured
+            .to_ascii_lowercase()
+            .contains("authorization: bearer xai-test-secret-token")
+    );
+    assert!(captured.contains("Be concise.") && captured.contains("earlier context"));
+
+    // 2. Anthropic Messages API (Claude Duet)
+    let (ant_url, ant_req, ant_srv) = spawn_http_mock(
+        200,
+        "",
+        json!({"content":[{"type":"text","text":"claude duet reply"}]}).to_string(),
+    )
+    .await;
+    let duet_spec = base_spec(
+        "duet",
+        BotDriver::Anthropic {
+            base_url: ant_url,
+            model: "claude-sonnet-4-5".into(),
+            api_key_env: "ANTHROPIC_API_KEY".into(),
+            max_tokens: 512,
+            anthropic_version: "2023-06-01".into(),
+        },
+    );
+    let out = invoke_bot(
+        &duet_spec,
+        &sample_event("claude-duet", "duet", "hello duet"),
+        &http,
+        &env,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, BotOutcome::Reply("claude duet reply".into()));
+    ant_srv.await.unwrap();
+    let ant_captured = ant_req.lock().unwrap()[0].clone();
+    assert!(ant_captured.contains("POST /v1/messages HTTP/1.1"));
+    assert!(
+        ant_captured
+            .to_ascii_lowercase()
+            .contains("x-api-key: ant-test-secret-token")
+    );
+    assert!(ant_captured.contains("\"system\":\"Be concise.\""));
+
+    // 3. Webhook sync reply + HMAC-SHA256 `{ts}.{body}` verification (Pickle)
+    let (wh_url, wh_req, wh_srv) = spawn_http_mock(
+        200,
+        "",
+        json!({"reply": "pickle instant reply"}).to_string(),
+    )
+    .await;
+    let pickle_spec = base_spec(
+        "pickle",
+        BotDriver::Webhook {
+            url: format!("{wh_url}/hook"),
+            auth_bearer_env: Some("PICKLE_TOKEN".into()),
+            hmac_secret_env: Some("PICKLE_HMAC".into()),
+            headers_env: BTreeMap::new(),
+        },
+    );
+    let out = invoke_bot(
+        &pickle_spec,
+        &sample_event("pickle", "pickle", "ping pickle"),
+        &http,
+        &env,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(out, BotOutcome::Reply("pickle instant reply".into()));
+    wh_srv.await.unwrap();
+    let raw_wh = wh_req.lock().unwrap()[0].clone();
+    let (head, body) = raw_wh.split_once("\r\n\r\n").unwrap();
+    let ts: u64 = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("x-horon-timestamp")
+                .then(|| v.trim().parse().ok())
+                .flatten()
+        })
+        .unwrap();
+    let sig = head
+        .lines()
+        .find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case("x-horon-signature-256")
+                .then(|| v.trim().to_owned())
+        })
+        .unwrap();
+    let expected_sig = format!(
+        "sha256={}",
+        sign_webhook_payload(b"pickle-hmac-secret", ts, body.as_bytes())
+    );
+    assert_eq!(sig, expected_sig);
+
+    // 4. Webhook ignore and async 202 modes
+    let (ign_url, _, ign_srv) = spawn_http_mock(200, "", json!({"ignore": true}).to_string()).await;
+    let ign_spec = base_spec(
+        "pickle",
+        BotDriver::Webhook {
+            url: ign_url,
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        },
+    );
+    assert_eq!(
+        invoke_bot(
+            &ign_spec,
+            &sample_event("pickle", "pickle", "skip"),
+            &http,
+            &env,
+            None
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Ignore
+    );
+    ign_srv.await.unwrap();
+
+    let (async_url, _, async_srv) =
+        spawn_http_mock(202, "", json!({"accepted": true}).to_string()).await;
+    let mut async_spec = base_spec(
+        "pickle",
+        BotDriver::Webhook {
+            url: async_url,
+            auth_bearer_env: None,
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        },
+    );
+    async_spec.reply_mode = Some(ReplyMode::Notify);
+    assert_eq!(
+        invoke_bot(
+            &async_spec,
+            &sample_event("pickle", "pickle", "wake"),
+            &http,
+            &env,
+            None
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Notified
+    );
+    async_srv.await.unwrap();
+}
+
+fn portable_rustc_binary() -> PathBuf {
+    let exe = format!("rustc{}", std::env::consts::EXE_SUFFIX);
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join(&exe))
+        .find(|p| p.is_file())
+        .expect("rustc must be available on PATH during cargo test")
+}
+
+#[tokio::test]
+async fn ndjson_command_and_inbox_drivers_enforce_env_isolation_and_write_events() {
+    let http = no_redirect_http();
+    let tmp = tempfile::tempdir().unwrap();
+    let env = SecretEnv::from_pairs([
+        ("ALLOWED_BOT_VAR", "ok-value"),
+        ("OTHER_BOT_SECRET", "top-secret-other-bot"),
+    ]);
+
+    // NDJSON driver passes additive metadata and receives streamed reply.
+    let ndjson_spec = base_spec(
+        "pluginbot",
+        BotDriver::Ndjson {
+            command: fixture_binary(),
+            args: vec!["echo".into()],
+            env: vec!["ALLOWED_BOT_VAR".into()],
+        },
+    );
+    let reply = invoke_bot(
+        &ndjson_spec,
+        &sample_event("pluginbot", "pluginbot", "ndjson hello"),
+        &http,
+        &env,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(reply, BotOutcome::Reply("echo: ndjson hello".into()));
+
+    // Cross-bot env isolation: fixture mode "env" checks CARGO_MANIFEST_DIR; undeclared vars stay absent.
+    let iso_spec = base_spec(
+        "pluginbot",
+        BotDriver::Ndjson {
+            command: fixture_binary(),
+            args: vec!["env".into()],
+            env: vec![],
+        },
+    );
+    assert_eq!(
+        invoke_bot(
+            &iso_spec,
+            &sample_event("pluginbot", "pluginbot", "check"),
+            &http,
+            &env,
+            None
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Reply("false".into())
+    );
+
+    // Command driver happy path (portable across Linux/macOS/Windows using absolute rustc path).
+    let cmd_spec = base_spec(
+        "cmdbot",
+        BotDriver::Command {
+            command: portable_rustc_binary(),
+            args: vec!["--version".into()],
+            env: vec!["ALLOWED_BOT_VAR".into()],
+            input_format: CommandInputFormat::Text,
+        },
+    );
+    match invoke_bot(
+        &cmd_spec,
+        &sample_event("cmdbot", "cmdbot", "hi"),
+        &http,
+        &env,
+        None,
+    )
+    .await
+    .unwrap()
+    {
+        BotOutcome::Reply(text) => assert!(text.starts_with("rustc "), "unexpected reply: {text}"),
+        other => panic!("expected Reply, got {other:?}"),
+    }
+
+    // Inbox driver (Muse VM pattern): atomically appends event JSONL and executes wake command.
+    let inbox_path = tmp.path().join("muse-inbox.jsonl");
+    let mut muse_spec = base_spec(
+        "muse",
+        BotDriver::Inbox {
+            path: inbox_path.clone(),
+            wake_command: Some(portable_rustc_binary()),
+            wake_args: vec!["--version".into()],
+            wake_env: vec!["ALLOWED_BOT_VAR".into()],
+        },
+    );
+    muse_spec.reply_mode = Some(ReplyMode::Notify);
+    let outcome = invoke_bot(
+        &muse_spec,
+        &sample_event("muse", "muse", "hello muse vm"),
+        &http,
+        &env,
+        None,
+    )
+    .await
+    .unwrap();
+    assert_eq!(outcome, BotOutcome::Notified);
+    let lines = std::fs::read_to_string(&inbox_path).unwrap();
+    let parsed: Value = serde_json::from_str(lines.trim()).unwrap();
+    assert_eq!(parsed["room"], "general");
+    assert_eq!(parsed["seq"], 7);
+    assert_eq!(parsed["text"], "hello muse vm");
+}
+
+#[tokio::test]
+async fn unsafe_configs_redirects_non_loopback_http_and_secret_leaks_are_rejected() {
+    let http = no_redirect_http();
+    let secret = "super-sensitive-api-key-9999";
+    let env = SecretEnv::from_pairs([("API_KEY", secret)]);
+
+    // Validation rejections: non-loopback http://, embedded URL creds, batch file, relative cmd, HORON_* env.
+    for (spec, expected) in [
+        (
+            base_spec(
+                "b",
+                BotDriver::Webhook {
+                    url: "http://example.com/hook".into(),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+            ),
+            "https://",
+        ),
+        (
+            base_spec(
+                "b",
+                BotDriver::Openai {
+                    base_url: "https://user:pass@api.x.ai/v1".into(),
+                    model: "grok-4.7".into(),
+                    api_key_env: None,
+                    extra_headers_env: BTreeMap::new(),
+                    max_tokens: None,
+                    temperature: None,
+                },
+            ),
+            "credentials",
+        ),
+        (
+            base_spec(
+                "b",
+                BotDriver::Command {
+                    command: PathBuf::from("relative-bin"),
+                    args: vec![],
+                    env: vec![],
+                    input_format: CommandInputFormat::Text,
+                },
+            ),
+            "absolute path",
+        ),
+        (
+            base_spec(
+                "b",
+                BotDriver::Command {
+                    command: std::env::temp_dir().join("script.BAT"),
+                    args: vec![],
+                    env: vec![],
+                    input_format: CommandInputFormat::Text,
+                },
+            ),
+            "batch file",
+        ),
+        (
+            base_spec(
+                "b",
+                BotDriver::Ndjson {
+                    command: fixture_binary(),
+                    args: vec![],
+                    env: vec!["HORON_STORE_KEY".into()],
+                },
+            ),
+            "protected Horon",
+        ),
+    ] {
+        let err = validate_bot_spec("b", &spec).unwrap_err().to_string();
+        assert!(err.contains(expected), "expected `{expected}` in `{err}`");
+    }
+
+    // HTTP 302 redirect is refused without following.
+    let (redir_url, _, redir_srv) =
+        spawn_http_mock(302, "Location: https://evil.example/\r\n", String::new()).await;
+    let redir_spec = base_spec(
+        "b",
+        BotDriver::Webhook {
+            url: redir_url,
+            auth_bearer_env: Some("API_KEY".into()),
+            hmac_secret_env: None,
+            headers_env: BTreeMap::new(),
+        },
+    );
+    let err = format!(
+        "{:#}",
+        invoke_bot(
+            &redir_spec,
+            &sample_event("b", "b", "hi"),
+            &http,
+            &env,
+            None
+        )
+        .await
+        .unwrap_err()
+    );
+    assert!(err.contains("redirect"), "{err}");
+    assert!(!err.contains(secret), "secret leaked into error: {err}");
+    redir_srv.await.unwrap();
+
+    // HTTP 500 error never leaks secret token.
+    let (err_url, _, err_srv) = spawn_http_mock(500, "", "backend error".into()).await;
+    let err_spec = base_spec(
+        "b",
+        BotDriver::Openai {
+            base_url: err_url,
+            model: "grok-4.7".into(),
+            api_key_env: Some("API_KEY".into()),
+            extra_headers_env: BTreeMap::new(),
+            max_tokens: None,
+            temperature: None,
+        },
+    );
+    let err = format!(
+        "{:#}",
+        invoke_bot(&err_spec, &sample_event("b", "b", "hi"), &http, &env, None)
+            .await
+            .unwrap_err()
+    );
+    assert!(err.contains("500"), "{err}");
+    assert!(!err.contains(secret), "secret leaked into error: {err}");
+    err_srv.await.unwrap();
+
+    // Timeout aborts hung subprocess cleanly.
+    let mut hang_spec = base_spec(
+        "b",
+        BotDriver::Ndjson {
+            command: fixture_binary(),
+            args: vec!["hang".into()],
+            env: vec![],
+        },
+    );
+    hang_spec.timeout_secs = 1;
+    let err = invoke_bot(&hang_spec, &sample_event("b", "b", "hi"), &http, &env, None)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("timed out"), "{err}");
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_permissions_and_symlinks_are_enforced_for_bots_json_and_bot_env() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cfg_path = tmp.path().join("bots.json");
+    std::fs::write(&cfg_path, r#"{"version":1,"bots":{}}"#).unwrap();
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        load_bots_config(&cfg_path)
+            .unwrap_err()
+            .to_string()
+            .contains("chmod 600")
+    );
+    std::fs::set_permissions(&cfg_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(load_bots_config(&cfg_path).unwrap().version, 1);
+
+    let cfg_link = tmp.path().join("bots-link.json");
+    std::os::unix::fs::symlink(&cfg_path, &cfg_link).unwrap();
+    assert!(
+        load_bots_config(&cfg_link)
+            .unwrap_err()
+            .to_string()
+            .contains("non-symlink")
+    );
+
+    let env_path = tmp.path().join("bot.env");
+    std::fs::write(&env_path, "export XAI_API_KEY=\"secret-val\"\n# comment\n").unwrap();
+    std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(
+        SecretEnv::load_optional_file(&env_path)
+            .unwrap_err()
+            .to_string()
+            .contains("chmod 600")
+    );
+    std::fs::set_permissions(&env_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let loaded = SecretEnv::load_optional_file(&env_path).unwrap();
+    assert_eq!(
+        loaded
+            .get_file_only("XAI_API_KEY")
+            .as_deref()
+            .map(String::as_str),
+        Some("secret-val")
+    );
+
+    let env_link = tmp.path().join("bot-link.env");
+    std::os::unix::fs::symlink(&env_path, &env_link).unwrap();
+    assert!(
+        SecretEnv::load_optional_file(&env_link)
+            .unwrap_err()
+            .to_string()
+            .contains("non-symlink")
+    );
+}

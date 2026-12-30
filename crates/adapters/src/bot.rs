@@ -1,0 +1,1625 @@
+//! Universal pluggable bot adapters for the Horon Network real-time daemon.
+//!
+//! Supports seven transport drivers (`builtin`, `ndjson`, `command`, `openai`, `anthropic`,
+//! `webhook`, `inbox`), preset templates for Pickle, Grok Bot, Muse, Claude Duet, and the five
+//! built-in CLI agents, plus in-memory [`SecretEnv`] loading from private `bot.env` files so
+//! secret values never appear in `bots.json`, OS service manifests, or error messages.
+
+use crate::agents::Agent;
+use crate::process::execute;
+use crate::{MAX_PROMPT_BYTES, MAX_RESPONSE_BYTES};
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    fs::{self, File, OpenOptions},
+    io::{Read, Write},
+    net::IpAddr,
+    path::{Path, PathBuf},
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+use tokio::process::Command;
+use zeroize::Zeroizing;
+
+/// Current `bots.json` schema version.
+pub const BOTS_CONFIG_VERSION: u32 = 1;
+const MAX_BOTS_CONFIG_BYTES: u64 = 256 * 1024;
+const MAX_ENV_FILE_BYTES: u64 = 64 * 1024;
+const MAX_SYSTEM_PROMPT_BYTES: usize = 16 * 1024;
+const MAX_CONTEXT_MESSAGES: usize = 32;
+const MAX_TIMEOUT_SECS: u64 = 3600;
+const BASE_SUBPROCESS_ENV: [&str; 3] = ["PATH", "HOME", "SystemRoot"];
+
+const fn default_true() -> bool {
+    true
+}
+const fn default_context_messages() -> usize {
+    8
+}
+const fn default_timeout_secs() -> u64 {
+    90
+}
+const fn default_max_retries() -> u32 {
+    2
+}
+const fn default_retry_backoff_secs() -> u64 {
+    2
+}
+const fn default_cooldown_secs() -> u64 {
+    2
+}
+const fn default_max_consecutive_failures() -> u32 {
+    5
+}
+fn default_anthropic_base_url() -> String {
+    "https://api.anthropic.com".to_owned()
+}
+const fn default_anthropic_max_tokens() -> u32 {
+    1024
+}
+fn default_anthropic_version() -> String {
+    "2023-06-01".to_owned()
+}
+
+/// Top-level `bots.json` declaration file.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotConfigFile {
+    pub version: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_interval_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reconcile_interval_secs: Option<u64>,
+    #[serde(default)]
+    pub bots: BTreeMap<String, BotSpec>,
+}
+
+impl Default for BotConfigFile {
+    fn default() -> Self {
+        Self {
+            version: BOTS_CONFIG_VERSION,
+            poll_interval_ms: None,
+            reconcile_interval_secs: None,
+            bots: BTreeMap::new(),
+        }
+    }
+}
+
+/// Whether the daemon claims a permit and sends the adapter's reply, or delivers a notification
+/// for an autonomous bot (such as Muse VM, Pickle, or Claude Duet) to reply via its own CLI/MCP.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReplyMode {
+    Reply,
+    Notify,
+}
+
+/// Which incoming messages trigger a bot.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TriggerMode {
+    /// Only human-authored messages trigger this bot (default; prevents bot-to-bot loops).
+    #[default]
+    Human,
+    /// Only messages mentioning `@<actor>` or `@<bot_name>` trigger this bot.
+    Mention,
+    /// Any non-self message triggers this bot (still bounded by relay `Approve`/`Claim` budgets).
+    All,
+}
+
+/// Initial cursor placement for a room that has never been tracked before.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum StartMode {
+    /// Fast-forward to the current tail sequence on initial attach to an already-populated room.
+    #[default]
+    Latest,
+    /// Process from sequence 0 (including historical messages in existing rooms).
+    Beginning,
+}
+
+/// Input payload format fed on stdin to a `command` driver.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CommandInputFormat {
+    #[default]
+    Text,
+    Json,
+}
+
+/// One configured bot entry in `bots.json`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BotSpec {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    pub actor: String,
+    #[serde(default)]
+    pub rooms: Vec<String>,
+    #[serde(default)]
+    pub exclude_rooms: Vec<String>,
+    pub driver: BotDriver,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reply_mode: Option<ReplyMode>,
+    #[serde(default)]
+    pub trigger: TriggerMode,
+    #[serde(default)]
+    pub start_mode: StartMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default = "default_context_messages")]
+    pub context_messages: usize,
+    #[serde(default = "default_timeout_secs")]
+    pub timeout_secs: u64,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: u32,
+    #[serde(default = "default_retry_backoff_secs")]
+    pub retry_backoff_secs: u64,
+    #[serde(default = "default_cooldown_secs")]
+    pub cooldown_secs: u64,
+    #[serde(default = "default_max_consecutive_failures")]
+    pub max_consecutive_failures: u32,
+}
+
+impl BotSpec {
+    /// Effective reply mode for this bot (`Notify` by default for `Inbox`, `Reply` otherwise).
+    #[must_use]
+    pub fn effective_reply_mode(&self) -> ReplyMode {
+        self.reply_mode.unwrap_or(match self.driver {
+            BotDriver::Inbox { .. } => ReplyMode::Notify,
+            _ => ReplyMode::Reply,
+        })
+    }
+
+    /// Returns `true` if this bot subscribes to `room`.
+    #[must_use]
+    pub fn watches_room(&self, room: &str) -> bool {
+        if self.exclude_rooms.iter().any(|r| r == room) {
+            return false;
+        }
+        self.rooms.is_empty() || self.rooms.iter().any(|r| r == room)
+    }
+}
+
+/// Transport driver describing how the daemon delivers a message to a bot.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "kebab-case", deny_unknown_fields)]
+pub enum BotDriver {
+    /// Built-in CLI assistant (`horon-agent`, `omp`, `claude`, `codex`, `omo`).
+    Builtin { kind: String },
+    /// Existing Horon NDJSON protocol v1 executable (with additive metadata fields).
+    Ndjson {
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<String>,
+    },
+    /// Universal shell-free executable receiving stdin text/JSON and printing reply on stdout.
+    Command {
+        command: PathBuf,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default)]
+        env: Vec<String>,
+        #[serde(default)]
+        input_format: CommandInputFormat,
+    },
+    /// OpenAI-compatible Chat Completions endpoint (Grok Bot / xAI, OpenAI, Magpie, Ollama).
+    Openai {
+        base_url: String,
+        model: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        api_key_env: Option<String>,
+        #[serde(default)]
+        extra_headers_env: BTreeMap<String, String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_tokens: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        temperature: Option<f32>,
+    },
+    /// Anthropic Messages API (`POST /v1/messages`, Claude / Claude Duet API).
+    Anthropic {
+        #[serde(default = "default_anthropic_base_url")]
+        base_url: String,
+        model: String,
+        api_key_env: String,
+        #[serde(default = "default_anthropic_max_tokens")]
+        max_tokens: u32,
+        #[serde(default = "default_anthropic_version")]
+        anthropic_version: String,
+    },
+    /// Generic HTTPS/loopback JSON webhook (Pickle, Muse, Claude Duet, custom bridges).
+    Webhook {
+        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        auth_bearer_env: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        hmac_secret_env: Option<String>,
+        #[serde(default)]
+        headers_env: BTreeMap<String, String>,
+    },
+    /// Atomic NDJSON inbox file + optional wake-up executable (Muse VM, Pickle, autonomous loops).
+    Inbox {
+        path: PathBuf,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wake_command: Option<PathBuf>,
+        #[serde(default)]
+        wake_args: Vec<String>,
+        #[serde(default)]
+        wake_env: Vec<String>,
+    },
+}
+
+/// Recent conversation message passed as read-only context to a bot adapter.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ContextMessage {
+    pub seq: i64,
+    pub actor: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<i64>,
+}
+
+/// Structured message event dispatched from the daemon to a bot adapter.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct BotEvent {
+    pub bot_name: String,
+    pub bot_actor: String,
+    pub room: String,
+    pub seq: i64,
+    pub thread: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent: Option<i64>,
+    pub sender: String,
+    pub text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time: Option<i64>,
+    pub e2ee: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub history: Vec<ContextMessage>,
+}
+
+/// Outcome returned by [`invoke_bot`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BotOutcome {
+    /// Adapter produced a reply string to send back to the room.
+    Reply(String),
+    /// Adapter explicitly declined to answer (release permit cleanly without failure).
+    Ignore,
+    /// Event was delivered in `notify` mode; the external bot owns any follow-up reply.
+    Notified,
+}
+
+/// In-memory secret environment loaded from an optional mode-`0600` `bot.env` file.
+///
+/// Never mutates process-wide environment variables, preventing cross-bot leakage and avoiding
+/// `unsafe std::env::set_var`.
+#[derive(Clone, Default)]
+pub struct SecretEnv {
+    vars: BTreeMap<String, Zeroizing<String>>,
+}
+
+impl std::fmt::Debug for SecretEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let keys: Vec<&str> = self.vars.keys().map(String::as_str).collect();
+        f.debug_struct("SecretEnv").field("keys", &keys).finish()
+    }
+}
+
+impl SecretEnv {
+    /// Constructs a `SecretEnv` directly from key/value pairs (useful for tests or callers).
+    #[must_use]
+    pub fn from_pairs<I, K, V>(pairs: I) -> Self
+    where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+    {
+        let vars = pairs
+            .into_iter()
+            .map(|(k, v)| (k.into(), Zeroizing::new(v.into())))
+            .collect();
+        Self { vars }
+    }
+
+    /// Loads `KEY=VALUE` entries from a private regular non-symlink file (`chmod 600` on Unix).
+    ///
+    /// Returns an empty `SecretEnv` when `path` does not exist.
+    pub fn load_optional_file(path: &Path) -> Result<Self> {
+        let meta = match fs::symlink_metadata(path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
+            Err(err) => {
+                return Err(err).with_context(|| format!("cannot inspect {}", path.display()));
+            }
+        };
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "bot env file must be a regular non-symlink file: {}",
+            path.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            ensure!(
+                meta.permissions().mode() & 0o077 == 0,
+                "bot env file must be private (chmod 600): {}",
+                path.display()
+            );
+        }
+        ensure!(
+            meta.len() <= MAX_ENV_FILE_BYTES,
+            "bot env file exceeds {MAX_ENV_FILE_BYTES} bytes"
+        );
+        let mut raw = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+        File::open(path)
+            .with_context(|| format!("cannot open {}", path.display()))?
+            .take(MAX_ENV_FILE_BYTES + 1)
+            .read_to_end(&mut raw)
+            .with_context(|| format!("cannot read {}", path.display()))?;
+        ensure!(
+            raw.len() as u64 <= MAX_ENV_FILE_BYTES,
+            "bot env file exceeds {MAX_ENV_FILE_BYTES} bytes"
+        );
+        let text = Zeroizing::new(
+            String::from_utf8(std::mem::take(&mut *raw))
+                .map_err(|_| anyhow!("bot env file is not valid UTF-8"))?,
+        );
+        Self::parse(&text)
+    }
+
+    fn parse(text: &str) -> Result<Self> {
+        let mut vars = BTreeMap::new();
+        for (idx, raw_line) in text.lines().enumerate() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let body = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+            let Some((raw_key, raw_val)) = body.split_once('=') else {
+                bail!("invalid bot env entry at line {}", idx + 1);
+            };
+            let key = raw_key.trim();
+            validate_env_name(key)?;
+            let mut val = raw_val.trim();
+            if val.len() >= 2
+                && ((val.starts_with('"') && val.ends_with('"'))
+                    || (val.starts_with('\'') && val.ends_with('\'')))
+            {
+                val = &val[1..val.len() - 1];
+            }
+            ensure!(
+                !val.contains('\0'),
+                "bot env value contains NUL at line {}",
+                idx + 1
+            );
+            vars.insert(key.to_owned(), Zeroizing::new(val.to_owned()));
+        }
+        Ok(Self { vars })
+    }
+
+    /// Resolves `name` from the loaded `bot.env` map first, then from the process environment.
+    #[must_use]
+    pub fn get(&self, name: &str) -> Option<Zeroizing<String>> {
+        if let Some(val) = self.vars.get(name) {
+            return Some(Zeroizing::new((**val).clone()));
+        }
+        std::env::var(name).ok().map(Zeroizing::new)
+    }
+
+    /// Resolves `name` ONLY from this `SecretEnv` map (ignoring process env).
+    #[must_use]
+    pub fn get_file_only(&self, name: &str) -> Option<Zeroizing<String>> {
+        self.vars.get(name).map(|v| Zeroizing::new((**v).clone()))
+    }
+
+    /// Returns `true` if `name` is present and non-empty in `bot.env` or process environment.
+    #[must_use]
+    pub fn has_non_empty(&self, name: &str) -> bool {
+        self.get(name).is_some_and(|v| !v.trim().is_empty())
+    }
+}
+
+/// Validates and parses `bots.json` from bytes (useful for shipped example configs and tests).
+pub fn parse_bots_config_bytes(bytes: &[u8]) -> Result<BotConfigFile> {
+    ensure!(
+        bytes.len() as u64 <= MAX_BOTS_CONFIG_BYTES,
+        "bot config exceeds {MAX_BOTS_CONFIG_BYTES} bytes"
+    );
+    let config: BotConfigFile = serde_json::from_slice(bytes).map_err(|error| {
+        anyhow!(
+            "invalid bot config at line {} column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
+    validate_bots_config(&config)?;
+    Ok(config)
+}
+
+/// Loads and validates `bots.json` from disk, rejecting symlinks and group/world-readable modes.
+pub fn load_bots_config(path: &Path) -> Result<BotConfigFile> {
+    let meta =
+        fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+    ensure!(
+        !meta.file_type().is_symlink() && meta.is_file(),
+        "bot config must be a regular non-symlink file: {}",
+        path.display()
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            meta.permissions().mode() & 0o077 == 0,
+            "bot config must be private (chmod 600): {}",
+            path.display()
+        );
+    }
+    ensure!(
+        meta.len() <= MAX_BOTS_CONFIG_BYTES,
+        "bot config exceeds {MAX_BOTS_CONFIG_BYTES} bytes"
+    );
+    let mut bytes = Vec::with_capacity(meta.len() as usize);
+    File::open(path)
+        .with_context(|| format!("cannot open {}", path.display()))?
+        .take(MAX_BOTS_CONFIG_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .with_context(|| format!("cannot read {}", path.display()))?;
+    parse_bots_config_bytes(&bytes)
+}
+
+/// Validates a full [`BotConfigFile`].
+pub fn validate_bots_config(config: &BotConfigFile) -> Result<()> {
+    ensure!(
+        config.version == BOTS_CONFIG_VERSION,
+        "unsupported bot config version {} (expected {BOTS_CONFIG_VERSION})",
+        config.version
+    );
+    if let Some(ms) = config.poll_interval_ms {
+        ensure!(
+            (250..=60_000).contains(&ms),
+            "poll_interval_ms must be between 250 and 60000"
+        );
+    }
+    if let Some(secs) = config.reconcile_interval_secs {
+        ensure!(
+            (5..=3600).contains(&secs),
+            "reconcile_interval_secs must be between 5 and 3600"
+        );
+    }
+    for (name, spec) in &config.bots {
+        validate_identifier(name, "bot name")?;
+        validate_bot_spec(name, spec)?;
+    }
+    Ok(())
+}
+
+/// Validates a single [`BotSpec`].
+pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
+    validate_identifier(&spec.actor, "bot actor")?;
+    for room in spec.rooms.iter().chain(spec.exclude_rooms.iter()) {
+        validate_room_name(room)?;
+    }
+    if let Some(prompt) = &spec.system_prompt {
+        ensure!(
+            prompt.len() <= MAX_SYSTEM_PROMPT_BYTES && !prompt.contains('\0'),
+            "bot `{name}` system_prompt exceeds {MAX_SYSTEM_PROMPT_BYTES} bytes or contains NUL"
+        );
+    }
+    ensure!(
+        spec.context_messages <= MAX_CONTEXT_MESSAGES,
+        "bot `{name}` context_messages must be at most {MAX_CONTEXT_MESSAGES}"
+    );
+    ensure!(
+        (1..=MAX_TIMEOUT_SECS).contains(&spec.timeout_secs),
+        "bot `{name}` timeout_secs must be between 1 and {MAX_TIMEOUT_SECS}"
+    );
+    ensure!(
+        spec.max_retries <= 5,
+        "bot `{name}` max_retries must be between 0 and 5"
+    );
+    ensure!(
+        (1..=60).contains(&spec.retry_backoff_secs),
+        "bot `{name}` retry_backoff_secs must be between 1 and 60"
+    );
+    ensure!(
+        spec.cooldown_secs <= 60,
+        "bot `{name}` cooldown_secs must be between 0 and 60"
+    );
+    ensure!(
+        (1..=50).contains(&spec.max_consecutive_failures),
+        "bot `{name}` max_consecutive_failures must be between 1 and 50"
+    );
+
+    match &spec.driver {
+        BotDriver::Builtin { kind } => {
+            ensure!(
+                Agent::from_kind(kind).is_some(),
+                "bot `{name}` unknown built-in agent kind `{kind}`"
+            );
+        }
+        BotDriver::Ndjson { command, env, .. } | BotDriver::Command { command, env, .. } => {
+            validate_command_path(command, name)?;
+            for var in env {
+                validate_subprocess_env_name(var, name)?;
+            }
+        }
+        BotDriver::Openai {
+            base_url,
+            model,
+            api_key_env,
+            extra_headers_env,
+            temperature,
+            ..
+        } => {
+            validate_http_endpoint(base_url, "openai base_url")?;
+            ensure!(
+                !model.trim().is_empty()
+                    && model.len() <= 128
+                    && !model.chars().any(char::is_control),
+                "bot `{name}` openai model must be a non-empty single line"
+            );
+            if let Some(env_name) = api_key_env {
+                validate_env_name(env_name)?;
+            }
+            for (header_name, env_name) in extra_headers_env {
+                validate_header_name(header_name)?;
+                validate_env_name(env_name)?;
+            }
+            if let Some(temp) = temperature {
+                ensure!(
+                    (0.0..=2.0).contains(temp),
+                    "bot `{name}` temperature must be between 0.0 and 2.0"
+                );
+            }
+        }
+        BotDriver::Anthropic {
+            base_url,
+            model,
+            api_key_env,
+            max_tokens,
+            anthropic_version,
+        } => {
+            validate_http_endpoint(base_url, "anthropic base_url")?;
+            ensure!(
+                !model.trim().is_empty()
+                    && model.len() <= 128
+                    && !model.chars().any(char::is_control),
+                "bot `{name}` anthropic model must be a non-empty single line"
+            );
+            validate_env_name(api_key_env)?;
+            ensure!(
+                (1..=65_536).contains(max_tokens),
+                "bot `{name}` anthropic max_tokens must be between 1 and 65536"
+            );
+            ensure!(
+                !anthropic_version.trim().is_empty()
+                    && !anthropic_version.chars().any(char::is_control),
+                "bot `{name}` invalid anthropic_version"
+            );
+        }
+        BotDriver::Webhook {
+            url,
+            auth_bearer_env,
+            hmac_secret_env,
+            headers_env,
+        } => {
+            validate_http_endpoint(url, "webhook url")?;
+            if let Some(env_name) = auth_bearer_env {
+                validate_env_name(env_name)?;
+            }
+            if let Some(env_name) = hmac_secret_env {
+                validate_env_name(env_name)?;
+            }
+            for (header_name, env_name) in headers_env {
+                validate_header_name(header_name)?;
+                validate_env_name(env_name)?;
+            }
+        }
+        BotDriver::Inbox {
+            path,
+            wake_command,
+            wake_env,
+            ..
+        } => {
+            ensure!(
+                spec.reply_mode != Some(ReplyMode::Reply),
+                "bot `{name}` inbox driver supports notify mode only"
+            );
+            ensure!(
+                path.is_absolute() && !path.to_string_lossy().chars().any(char::is_control),
+                "bot `{name}` inbox path must be an absolute path without control characters"
+            );
+            if let Some(cmd) = wake_command {
+                validate_command_path(cmd, name)?;
+            }
+            for var in wake_env {
+                validate_subprocess_env_name(var, name)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Lists all environment variable names referenced by `spec` (never values).
+#[must_use]
+pub fn required_env_vars(spec: &BotSpec) -> Vec<String> {
+    let mut vars = Vec::new();
+    match &spec.driver {
+        BotDriver::Builtin { .. } => {}
+        BotDriver::Ndjson { env, .. } | BotDriver::Command { env, .. } => {
+            vars.extend(env.iter().cloned());
+        }
+        BotDriver::Openai {
+            api_key_env,
+            extra_headers_env,
+            ..
+        } => {
+            if let Some(v) = api_key_env {
+                vars.push(v.clone());
+            }
+            vars.extend(extra_headers_env.values().cloned());
+        }
+        BotDriver::Anthropic { api_key_env, .. } => {
+            vars.push(api_key_env.clone());
+        }
+        BotDriver::Webhook {
+            auth_bearer_env,
+            hmac_secret_env,
+            headers_env,
+            ..
+        } => {
+            if let Some(v) = auth_bearer_env {
+                vars.push(v.clone());
+            }
+            if let Some(v) = hmac_secret_env {
+                vars.push(v.clone());
+            }
+            vars.extend(headers_env.values().cloned());
+        }
+        BotDriver::Inbox { wake_env, .. } => {
+            vars.extend(wake_env.iter().cloned());
+        }
+    }
+    vars.sort();
+    vars.dedup();
+    vars
+}
+
+/// Returns all built-in preset identifiers accepted by [`preset_bot`].
+#[must_use]
+pub const fn preset_names() -> &'static [&'static str] {
+    &[
+        "pickle",
+        "grok-bot",
+        "muse",
+        "claude-duet",
+        "omp",
+        "horon-agent",
+        "claude",
+        "codex",
+        "omo",
+        "openai",
+        "anthropic",
+        "webhook",
+        "ndjson",
+        "command",
+        "inbox",
+    ]
+}
+
+/// Builds a ready-to-customize `(bot_name, BotSpec)` preset for the named bot or driver.
+pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(String, BotSpec)> {
+    validate_identifier(actor, "bot actor")?;
+    let base =
+        |driver: BotDriver, reply_mode: Option<ReplyMode>, system_prompt: Option<&str>| BotSpec {
+            enabled: true,
+            actor: actor.to_owned(),
+            rooms: rooms.clone(),
+            exclude_rooms: Vec::new(),
+            driver,
+            reply_mode,
+            trigger: TriggerMode::Human,
+            start_mode: StartMode::Latest,
+            system_prompt: system_prompt.map(str::to_owned),
+            context_messages: default_context_messages(),
+            timeout_secs: default_timeout_secs(),
+            max_retries: default_max_retries(),
+            retry_backoff_secs: default_retry_backoff_secs(),
+            cooldown_secs: default_cooldown_secs(),
+            max_consecutive_failures: default_max_consecutive_failures(),
+        };
+
+    let spec = match preset {
+        "pickle" => base(
+            BotDriver::Webhook {
+                url: "http://127.0.0.1:8791/horon/pickle".to_owned(),
+                auth_bearer_env: Some("PICKLE_WEBHOOK_TOKEN".to_owned()),
+                hmac_secret_env: Some("PICKLE_HMAC_SECRET".to_owned()),
+                headers_env: BTreeMap::new(),
+            },
+            Some(ReplyMode::Reply),
+            Some(
+                "You are Pickle connected to a Horon Network room. Reply concisely and accurately.",
+            ),
+        ),
+        "grok-bot" => base(
+            BotDriver::Openai {
+                base_url: "https://api.x.ai/v1".to_owned(),
+                model: "grok-4.7".to_owned(),
+                api_key_env: Some("XAI_API_KEY".to_owned()),
+                extra_headers_env: BTreeMap::new(),
+                max_tokens: Some(1024),
+                temperature: Some(0.3),
+            },
+            Some(ReplyMode::Reply),
+            Some("You are Grok Bot replying inside a Horon Network room. Be direct and concise."),
+        ),
+        "muse" => base(
+            BotDriver::Inbox {
+                path: PathBuf::from("/tmp/horon-muse-inbox.jsonl"),
+                wake_command: None,
+                wake_args: Vec::new(),
+                wake_env: Vec::new(),
+            },
+            Some(ReplyMode::Notify),
+            Some(
+                "You are Muse running inside a VM. Read incoming room events and reply via horon-network.",
+            ),
+        ),
+        "claude-duet" => base(
+            BotDriver::Anthropic {
+                base_url: default_anthropic_base_url(),
+                model: "claude-sonnet-4-5".to_owned(),
+                api_key_env: "ANTHROPIC_API_KEY".to_owned(),
+                max_tokens: default_anthropic_max_tokens(),
+                anthropic_version: default_anthropic_version(),
+            },
+            Some(ReplyMode::Reply),
+            Some(
+                "You are Claude Duet connected to a Horon Network room. Reply clearly and concisely.",
+            ),
+        ),
+        "omp" | "horon-agent" | "claude" | "codex" | "omo" => base(
+            BotDriver::Builtin {
+                kind: preset.to_owned(),
+            },
+            Some(ReplyMode::Reply),
+            None,
+        ),
+        "openai" => base(
+            BotDriver::Openai {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                model: "gpt-4o-mini".to_owned(),
+                api_key_env: Some("OPENAI_API_KEY".to_owned()),
+                extra_headers_env: BTreeMap::new(),
+                max_tokens: Some(1024),
+                temperature: Some(0.3),
+            },
+            Some(ReplyMode::Reply),
+            None,
+        ),
+        "anthropic" => base(
+            BotDriver::Anthropic {
+                base_url: default_anthropic_base_url(),
+                model: "claude-sonnet-4-5".to_owned(),
+                api_key_env: "ANTHROPIC_API_KEY".to_owned(),
+                max_tokens: default_anthropic_max_tokens(),
+                anthropic_version: default_anthropic_version(),
+            },
+            Some(ReplyMode::Reply),
+            None,
+        ),
+        "webhook" => base(
+            BotDriver::Webhook {
+                url: "http://127.0.0.1:8790/webhook".to_owned(),
+                auth_bearer_env: Some("BOT_WEBHOOK_TOKEN".to_owned()),
+                hmac_secret_env: None,
+                headers_env: BTreeMap::new(),
+            },
+            Some(ReplyMode::Reply),
+            None,
+        ),
+        "ndjson" => base(
+            BotDriver::Ndjson {
+                command: PathBuf::from("/usr/local/bin/horon-bot-ndjson"),
+                args: Vec::new(),
+                env: Vec::new(),
+            },
+            Some(ReplyMode::Reply),
+            None,
+        ),
+        "command" => base(
+            BotDriver::Command {
+                command: PathBuf::from("/usr/local/bin/horon-bot-cmd"),
+                args: Vec::new(),
+                env: Vec::new(),
+                input_format: CommandInputFormat::Text,
+            },
+            Some(ReplyMode::Reply),
+            None,
+        ),
+        "inbox" => base(
+            BotDriver::Inbox {
+                path: PathBuf::from("/tmp/horon-bot-inbox.jsonl"),
+                wake_command: None,
+                wake_args: Vec::new(),
+                wake_env: Vec::new(),
+            },
+            Some(ReplyMode::Notify),
+            None,
+        ),
+        other => bail!(
+            "unknown preset `{other}` (choose one of: {})",
+            preset_names().join(", ")
+        ),
+    };
+    Ok((preset.to_owned(), spec))
+}
+
+/// Validates prompt bounds and driver declaration before claiming a non-refundable relay permit.
+pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) -> Result<()> {
+    validate_bot_spec(&event.bot_name, spec)?;
+    ensure!(
+        !event.text.trim().is_empty(),
+        "incoming message text is empty"
+    );
+    ensure!(!event.text.contains('\0'), "incoming message contains NUL");
+    ensure!(
+        event.text.len() <= MAX_PROMPT_BYTES,
+        "incoming message exceeds {MAX_PROMPT_BYTES} bytes"
+    );
+    match &spec.driver {
+        BotDriver::Anthropic { api_key_env, .. } => {
+            ensure!(
+                env.has_non_empty(api_key_env),
+                "missing required secret environment variable `{api_key_env}`"
+            );
+        }
+        BotDriver::Openai {
+            api_key_env: Some(var),
+            ..
+        } => {
+            ensure!(
+                env.has_non_empty(var),
+                "missing required secret environment variable `{var}`"
+            );
+        }
+        BotDriver::Webhook {
+            auth_bearer_env,
+            hmac_secret_env,
+            ..
+        } => {
+            if let Some(var) = auth_bearer_env {
+                ensure!(
+                    env.has_non_empty(var),
+                    "missing required secret environment variable `{var}`"
+                );
+            }
+            if let Some(var) = hmac_secret_env {
+                ensure!(
+                    env.has_non_empty(var),
+                    "missing required secret environment variable `{var}`"
+                );
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+/// Dispatches `event` to the adapter configured in `spec` using caller-supplied `http` client
+/// (which should be built via `horon_network_sdk::net::http_client_builder_with` with
+/// `reqwest::redirect::Policy::none()`).
+pub async fn invoke_bot(
+    spec: &BotSpec,
+    event: &BotEvent,
+    http: &reqwest::Client,
+    env: &SecretEnv,
+    timeout_override: Option<Duration>,
+) -> Result<BotOutcome> {
+    validate_invocation(spec, event, env)?;
+    let limit = timeout_override.unwrap_or_else(|| Duration::from_secs(spec.timeout_secs));
+    let outcome = tokio::time::timeout(limit, invoke_inner(spec, event, http, env))
+        .await
+        .context("bot adapter timed out")??;
+    match outcome {
+        BotOutcome::Reply(reply) => {
+            let trimmed = reply.trim();
+            ensure!(!trimmed.is_empty(), "bot adapter returned an empty reply");
+            ensure!(
+                !trimmed.contains('\0'),
+                "bot adapter reply contains a NUL byte"
+            );
+            ensure!(
+                trimmed.len() <= MAX_RESPONSE_BYTES,
+                "bot adapter reply exceeds {MAX_RESPONSE_BYTES} bytes"
+            );
+            Ok(BotOutcome::Reply(trimmed.to_owned()))
+        }
+        other => Ok(other),
+    }
+}
+
+async fn invoke_inner(
+    spec: &BotSpec,
+    event: &BotEvent,
+    http: &reqwest::Client,
+    env: &SecretEnv,
+) -> Result<BotOutcome> {
+    let reply_mode = spec.effective_reply_mode();
+    match &spec.driver {
+        BotDriver::Builtin { kind } => {
+            let agent = Agent::from_kind(kind).context("unknown built-in agent kind")?;
+            let workdir = tempfile::tempdir().context("cannot create adapter working directory")?;
+            let formatted = format_text_prompt(event);
+            ensure!(
+                formatted.len() <= MAX_PROMPT_BYTES,
+                "formatted prompt exceeds {MAX_PROMPT_BYTES} bytes"
+            );
+            let text = agent.run(workdir.path(), &formatted).await?;
+            Ok(if reply_mode == ReplyMode::Notify {
+                BotOutcome::Notified
+            } else {
+                BotOutcome::Reply(text)
+            })
+        }
+        BotDriver::Ndjson {
+            command,
+            args,
+            env: env_names,
+        } => {
+            let workdir = tempfile::tempdir().context("cannot create adapter working directory")?;
+            let cmd = build_subprocess_command(command, args, env_names, workdir.path(), env);
+            let mut request = serde_json::to_vec(&json!({
+                "type": "prompt",
+                "protocol": 1,
+                "prompt": event.text,
+                "room": event.room,
+                "seq": event.seq,
+                "thread": event.thread,
+                "parent": event.parent,
+                "actor": event.sender,
+                "bot_actor": event.bot_actor,
+                "system_prompt": event.system_prompt,
+                "history": event.history,
+            }))?;
+            request.push(b'\n');
+            let output = execute(cmd, &request).await?;
+            let text = parse_ndjson_events(&output.text()?)?;
+            Ok(if reply_mode == ReplyMode::Notify {
+                BotOutcome::Notified
+            } else {
+                BotOutcome::Reply(text)
+            })
+        }
+        BotDriver::Command {
+            command,
+            args,
+            env: env_names,
+            input_format,
+        } => {
+            let workdir = tempfile::tempdir().context("cannot create adapter working directory")?;
+            let cmd = build_subprocess_command(command, args, env_names, workdir.path(), env);
+            let payload = match input_format {
+                CommandInputFormat::Text => format_text_prompt(event).into_bytes(),
+                CommandInputFormat::Json => {
+                    let mut bytes = serde_json::to_vec(event)?;
+                    bytes.push(b'\n');
+                    bytes
+                }
+            };
+            let output = execute(cmd, &payload).await?;
+            let stdout = output.text()?;
+            if reply_mode == ReplyMode::Notify {
+                Ok(BotOutcome::Notified)
+            } else {
+                Ok(BotOutcome::Reply(stdout))
+            }
+        }
+        BotDriver::Openai {
+            base_url,
+            model,
+            api_key_env,
+            extra_headers_env,
+            max_tokens,
+            temperature,
+        } => {
+            let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+            let mut messages = Vec::new();
+            if let Some(sys) = &event.system_prompt {
+                messages.push(json!({"role": "system", "content": sys}));
+            }
+            for item in &event.history {
+                let role = if item.actor == event.bot_actor {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                messages.push(json!({
+                    "role": role,
+                    "content": format!("[{} #{}] {}", item.actor, item.seq, item.text),
+                }));
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": format!("[{} in {} #{}] {}", event.sender, event.room, event.seq, event.text),
+            }));
+            let mut body = json!({
+                "model": model,
+                "messages": messages,
+            });
+            if let Some(limit) = max_tokens {
+                body["max_tokens"] = json!(limit);
+            }
+            if let Some(temp) = temperature {
+                body["temperature"] = json!(temp);
+            }
+
+            let mut req = http.post(&url).header("Content-Type", "application/json");
+            if let Some(var) = api_key_env {
+                let token = env
+                    .get(var)
+                    .filter(|v| !v.trim().is_empty())
+                    .with_context(|| format!("missing secret env `{var}`"))?;
+                req = req.header("Authorization", format!("Bearer {}", token.trim()));
+            }
+            req = apply_env_headers(req, extra_headers_env, env)?;
+            let resp = req
+                .body(serde_json::to_vec(&body)?)
+                .send()
+                .await
+                .map_err(|_| anyhow!("openai-compatible endpoint request failed"))?;
+            let bytes = read_bounded_http_response(resp, "openai-compatible").await?;
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow!("openai-compatible endpoint returned non-JSON body"))?;
+            let text = extract_openai_text(&parsed)
+                .context("openai-compatible response missing assistant content")?;
+            Ok(if reply_mode == ReplyMode::Notify {
+                BotOutcome::Notified
+            } else {
+                BotOutcome::Reply(text)
+            })
+        }
+        BotDriver::Anthropic {
+            base_url,
+            model,
+            api_key_env,
+            max_tokens,
+            anthropic_version,
+        } => {
+            let trimmed = base_url.trim_end_matches('/');
+            let url = if trimmed.ends_with("/v1/messages") {
+                trimmed.to_owned()
+            } else if trimmed.ends_with("/v1") {
+                format!("{trimmed}/messages")
+            } else {
+                format!("{trimmed}/v1/messages")
+            };
+            let api_key = env
+                .get(api_key_env)
+                .filter(|v| !v.trim().is_empty())
+                .with_context(|| format!("missing secret env `{api_key_env}`"))?;
+
+            let mut messages = Vec::new();
+            for item in &event.history {
+                let role = if item.actor == event.bot_actor {
+                    "assistant"
+                } else {
+                    "user"
+                };
+                messages.push(json!({
+                    "role": role,
+                    "content": format!("[{} #{}] {}", item.actor, item.seq, item.text),
+                }));
+            }
+            messages.push(json!({
+                "role": "user",
+                "content": format!("[{} in {} #{}] {}", event.sender, event.room, event.seq, event.text),
+            }));
+            let mut body = json!({
+                "model": model,
+                "max_tokens": max_tokens,
+                "messages": messages,
+            });
+            if let Some(sys) = &event.system_prompt {
+                body["system"] = json!(sys);
+            }
+
+            let resp = http
+                .post(&url)
+                .header("Content-Type", "application/json")
+                .header("x-api-key", api_key.trim())
+                .header("anthropic-version", anthropic_version)
+                .body(serde_json::to_vec(&body)?)
+                .send()
+                .await
+                .map_err(|_| anyhow!("anthropic endpoint request failed"))?;
+            let bytes = read_bounded_http_response(resp, "anthropic").await?;
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow!("anthropic endpoint returned non-JSON body"))?;
+            let text = parsed["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|block| block["type"] == "text")
+                .filter_map(|block| block["text"].as_str())
+                .collect::<Vec<_>>()
+                .join("");
+            ensure!(!text.trim().is_empty(), "anthropic response had no text");
+            Ok(if reply_mode == ReplyMode::Notify {
+                BotOutcome::Notified
+            } else {
+                BotOutcome::Reply(text)
+            })
+        }
+        BotDriver::Webhook {
+            url,
+            auth_bearer_env,
+            hmac_secret_env,
+            headers_env,
+        } => {
+            let timestamp = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs();
+            let payload = serde_json::to_vec(&json!({
+                "protocol": 1,
+                "event": "message",
+                "timestamp": timestamp,
+                "bot_name": event.bot_name,
+                "bot_actor": event.bot_actor,
+                "reply_mode": reply_mode,
+                "room": event.room,
+                "seq": event.seq,
+                "thread": event.thread,
+                "parent": event.parent,
+                "actor": event.sender,
+                "text": event.text,
+                "time": event.time,
+                "e2ee": event.e2ee,
+                "system_prompt": event.system_prompt,
+                "history": event.history,
+            }))?;
+
+            let delivery_id = format!("{}:{}:{}", event.room, event.seq, event.bot_actor);
+            let mut req = http
+                .post(url)
+                .header("Content-Type", "application/json")
+                .header("X-Horon-Event", "message")
+                .header("X-Horon-Delivery", delivery_id)
+                .header("X-Horon-Timestamp", timestamp.to_string());
+            if let Some(var) = auth_bearer_env {
+                let token = env
+                    .get(var)
+                    .filter(|v| !v.trim().is_empty())
+                    .with_context(|| format!("missing secret env `{var}`"))?;
+                req = req.header("Authorization", format!("Bearer {}", token.trim()));
+            }
+            if let Some(var) = hmac_secret_env {
+                let secret = env
+                    .get(var)
+                    .filter(|v| !v.trim().is_empty())
+                    .with_context(|| format!("missing secret env `{var}`"))?;
+                let sig = sign_webhook_payload(secret.as_bytes(), timestamp, &payload);
+                req = req.header("X-Horon-Signature-256", format!("sha256={sig}"));
+            }
+            req = apply_env_headers(req, headers_env, env)?;
+            let resp = req
+                .body(payload)
+                .send()
+                .await
+                .map_err(|_| anyhow!("webhook endpoint request failed"))?;
+            let status = resp.status();
+            let bytes = read_bounded_http_response(resp, "webhook").await?;
+            if reply_mode == ReplyMode::Notify {
+                return Ok(BotOutcome::Notified);
+            }
+            if status.as_u16() == 204 || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                return Ok(BotOutcome::Ignore);
+            }
+            let parsed: Value = serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow!("webhook returned non-JSON body"))?;
+            if parsed["ignore"] == true {
+                return Ok(BotOutcome::Ignore);
+            }
+            if status.as_u16() == 202 && parsed["accepted"] == true && parsed.get("reply").is_none()
+            {
+                return Ok(BotOutcome::Notified);
+            }
+            if let Some(text) = parsed["reply"].as_str().or_else(|| parsed["text"].as_str()) {
+                return Ok(BotOutcome::Reply(text.to_owned()));
+            }
+            bail!("webhook response missing `reply` string or `ignore: true`")
+        }
+        BotDriver::Inbox {
+            path,
+            wake_command,
+            wake_args,
+            wake_env,
+        } => {
+            let line = append_inbox_event(path, event)?;
+            if let Some(cmd_path) = wake_command {
+                let workdir =
+                    tempfile::tempdir().context("cannot create wake working directory")?;
+                let cmd =
+                    build_subprocess_command(cmd_path, wake_args, wake_env, workdir.path(), env);
+                let output = execute(cmd, line.as_bytes()).await?;
+                ensure!(
+                    output.status.success(),
+                    "inbox wake command failed: {}",
+                    output.status
+                );
+            }
+            Ok(BotOutcome::Notified)
+        }
+    }
+}
+
+/// Computes RFC 2104 HMAC-SHA256 over `"{timestamp}.{body}"` as lowercase hex.
+#[must_use]
+pub fn sign_webhook_payload(secret: &[u8], timestamp: u64, body: &[u8]) -> String {
+    let mut key_block = Zeroizing::new([0u8; 64]);
+    if secret.len() > 64 {
+        let digest = Sha256::digest(secret);
+        key_block[..32].copy_from_slice(&digest);
+    } else {
+        key_block[..secret.len()].copy_from_slice(secret);
+    }
+    let mut ipad = Zeroizing::new([0x36u8; 64]);
+    let mut opad = Zeroizing::new([0x5cu8; 64]);
+    for i in 0..64 {
+        ipad[i] ^= key_block[i];
+        opad[i] ^= key_block[i];
+    }
+    let ts_prefix = format!("{timestamp}.");
+    let mut inner = Sha256::new();
+    inner.update(*ipad);
+    inner.update(ts_prefix.as_bytes());
+    inner.update(body);
+    let inner_hash = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(*opad);
+    outer.update(inner_hash);
+    hex::encode(outer.finalize())
+}
+
+fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        if !parent.exists() {
+            let mut builder = fs::DirBuilder::new();
+            builder.recursive(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            builder
+                .create(parent)
+                .with_context(|| format!("cannot create inbox dir {}", parent.display()))?;
+        }
+        let parent_meta = fs::symlink_metadata(parent)?;
+        ensure!(
+            !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
+            "inbox parent must be a real directory, not a symlink"
+        );
+    }
+    match fs::symlink_metadata(path) {
+        Ok(meta) => ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "inbox path must be a regular non-symlink file"
+        ),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err.into()),
+    }
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .with_context(|| format!("cannot open inbox {}", path.display()))?;
+    let mut line = serde_json::to_string(&json!({
+        "protocol": 1,
+        "event": "message",
+        "bot_name": event.bot_name,
+        "bot_actor": event.bot_actor,
+        "room": event.room,
+        "seq": event.seq,
+        "thread": event.thread,
+        "parent": event.parent,
+        "actor": event.sender,
+        "text": event.text,
+        "time": event.time,
+        "e2ee": event.e2ee,
+        "system_prompt": event.system_prompt,
+        "history": event.history,
+    }))?;
+    line.push('\n');
+    file.write_all(line.as_bytes())?;
+    file.sync_data()?;
+    Ok(line)
+}
+
+fn format_text_prompt(event: &BotEvent) -> String {
+    let mut out = String::new();
+    if let Some(sys) = &event.system_prompt {
+        out.push_str("System instructions:\n");
+        out.push_str(sys.trim());
+        out.push_str("\n\n");
+    }
+    if !event.history.is_empty() {
+        out.push_str("Recent room context:\n");
+        for item in &event.history {
+            out.push_str(&format!(
+                "- [{} #{}]: {}\n",
+                item.actor, item.seq, item.text
+            ));
+        }
+        out.push('\n');
+    }
+    out.push_str(&format!(
+        "Room: {}\nSender: {}\nMessage #{}:\n{}",
+        event.room, event.sender, event.seq, event.text
+    ));
+    out
+}
+
+fn build_subprocess_command(
+    program: &Path,
+    args: &[String],
+    env_names: &[String],
+    workdir: &Path,
+    env: &SecretEnv,
+) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(args).current_dir(workdir).env_clear();
+    for base in BASE_SUBPROCESS_ENV {
+        if let Some(val) = std::env::var_os(base) {
+            cmd.env(base, val);
+        }
+    }
+    for name in env_names {
+        if !is_blocked_env(name)
+            && let Some(val) = env.get(name)
+        {
+            cmd.env(name, &*val);
+        }
+    }
+    cmd
+}
+
+fn apply_env_headers(
+    mut req: reqwest::RequestBuilder,
+    headers_env: &BTreeMap<String, String>,
+    env: &SecretEnv,
+) -> Result<reqwest::RequestBuilder> {
+    for (header_name, env_name) in headers_env {
+        let val = env
+            .get(env_name)
+            .filter(|v| !v.trim().is_empty())
+            .with_context(|| format!("missing header secret env `{env_name}`"))?;
+        req = req.header(header_name.as_str(), val.trim());
+    }
+    Ok(req)
+}
+
+async fn read_bounded_http_response(mut resp: reqwest::Response, label: &str) -> Result<Vec<u8>> {
+    let status = resp.status();
+    if status.is_redirection() {
+        bail!("{label} endpoint attempted an HTTP redirect ({status}), which is refused");
+    }
+    if !status.is_success() {
+        bail!("{label} endpoint returned HTTP {}", status.as_u16());
+    }
+    if let Some(len) = resp.content_length() {
+        ensure!(
+            len <= MAX_RESPONSE_BYTES as u64,
+            "{label} response exceeds {MAX_RESPONSE_BYTES} bytes"
+        );
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|_| anyhow!("failed reading {label} response body"))?
+    {
+        ensure!(
+            buf.len() + chunk.len() <= MAX_RESPONSE_BYTES,
+            "{label} response exceeds {MAX_RESPONSE_BYTES} bytes"
+        );
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+fn extract_openai_text(parsed: &Value) -> Option<String> {
+    if let Some(content) = parsed["choices"][0]["message"]["content"].as_str() {
+        return Some(content.to_owned());
+    }
+    if let Some(parts) = parsed["choices"][0]["message"]["content"].as_array() {
+        let joined: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+        if !joined.is_empty() {
+            return Some(joined);
+        }
+    }
+    if let Some(output_text) = parsed["output_text"].as_str() {
+        return Some(output_text.to_owned());
+    }
+    None
+}
+
+fn validate_identifier(id: &str, label: &str) -> Result<()> {
+    ensure!(
+        !id.is_empty()
+            && id.len() <= 64
+            && !id.starts_with('-')
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid {label}"
+    );
+    Ok(())
+}
+
+fn validate_room_name(room: &str) -> Result<()> {
+    ensure!(
+        !room.is_empty()
+            && room.len() <= 140
+            && !room.starts_with('-')
+            && room
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')),
+        "invalid room name in bot config"
+    );
+    Ok(())
+}
+
+fn validate_command_path(command: &Path, bot_name: &str) -> Result<()> {
+    ensure!(
+        command.is_absolute(),
+        "bot `{bot_name}` command must be an absolute path"
+    );
+    ensure!(
+        !command.to_string_lossy().chars().any(char::is_control),
+        "bot `{bot_name}` command contains control characters"
+    );
+    ensure!(
+        !command.extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
+        }),
+        "bot `{bot_name}` command must not be a batch file"
+    );
+    Ok(())
+}
+
+fn validate_env_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && !name.contains(['=', '\0'])
+            && !name.chars().any(char::is_control)
+            && !name.chars().any(char::is_whitespace),
+        "environment variable entry must be a variable name, not a value"
+    );
+    Ok(())
+}
+
+fn validate_subprocess_env_name(name: &str, bot_name: &str) -> Result<()> {
+    validate_env_name(name)?;
+    ensure!(
+        !is_blocked_env(name),
+        "bot `{bot_name}` cannot forward protected Horon environment variable `{name}`"
+    );
+    Ok(())
+}
+
+fn is_blocked_env(name: &str) -> bool {
+    [
+        "HORON_NETWORK_",
+        "HORON_RELAY_",
+        "HORON_RELEASE_",
+        "HORON_STORE_",
+        "HORON_ADMIN_",
+        "HORON_BACKUP_",
+    ]
+    .iter()
+    .any(|prefix| {
+        name.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "lowercase")]
+enum NdjsonEvent {
+    Delta { text: String },
+    Done { text: Option<String> },
+    Error {},
+}
+
+fn parse_ndjson_events(stdout: &str) -> Result<String> {
+    let mut reply = String::new();
+    let mut lines = stdout.lines().filter(|line| !line.trim().is_empty());
+    while let Some(line) = lines.next() {
+        let event: NdjsonEvent = serde_json::from_str(line)
+            .map_err(|_| anyhow!("plugin emitted an invalid NDJSON event"))?;
+        match event {
+            NdjsonEvent::Delta { text } => {
+                ensure!(
+                    reply.len() + text.len() <= MAX_RESPONSE_BYTES,
+                    "reply exceeds {MAX_RESPONSE_BYTES} bytes"
+                );
+                reply.push_str(&text);
+            }
+            NdjsonEvent::Done { text } => {
+                ensure!(lines.next().is_none(), "plugin wrote after `done`");
+                return Ok(text.unwrap_or(reply));
+            }
+            NdjsonEvent::Error {} => bail!("plugin reported an error"),
+        }
+    }
+    bail!("plugin output ended without `done`")
+}
+
+fn validate_header_name(name: &str) -> Result<()> {
+    ensure!(
+        !name.is_empty()
+            && name.len() <= 128
+            && name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+        "invalid HTTP header name"
+    );
+    Ok(())
+}
+
+fn is_loopback_host(host: &str) -> bool {
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_http_endpoint(raw: &str, label: &str) -> Result<()> {
+    ensure!(
+        !raw.trim().is_empty() && !raw.contains('\\') && !raw.chars().any(char::is_control),
+        "{label} must be a single-line URL without backslashes"
+    );
+    let parsed = reqwest::Url::parse(raw).map_err(|_| anyhow!("invalid {label}"))?;
+    let host = parsed
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .with_context(|| format!("{label} missing host"))?;
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "{label} must not embed credentials in the URL"
+    );
+    ensure!(
+        parsed.fragment().is_none(),
+        "{label} must not include a URL fragment"
+    );
+    match parsed.scheme() {
+        "https" => Ok(()),
+        "http" if is_loopback_host(host) => Ok(()),
+        "http" => bail!("{label} must use https:// for non-loopback hosts"),
+        other => bail!("{label} uses unsupported scheme `{other}`"),
+    }
+}

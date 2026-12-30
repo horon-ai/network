@@ -63,6 +63,7 @@
 //! decision to trust that program.
 
 mod agents;
+pub mod bot;
 mod plugin;
 mod process;
 mod skill;
