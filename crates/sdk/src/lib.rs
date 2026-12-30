@@ -170,6 +170,7 @@ pub struct Client {
     identity: Identity,
     transport: Transport,
     e2ee: Mutex<E2eeCache>,
+    sync_lock: Mutex<()>,
 }
 impl Client {
     /// Clears cached unavailable past epochs for `room` so newly backfilled keys can be synced.
@@ -316,6 +317,7 @@ impl Client {
             identity,
             transport,
             e2ee: Mutex::new(E2eeCache::default()),
+            sync_lock: Mutex::new(()),
         })
     }
 
@@ -327,6 +329,7 @@ impl Client {
     ///   (such as right after creation, member removal, or rekey) and wraps it with X-Wing +
     ///   ML-DSA-65 for every active member whose verified public key is available.
     pub async fn sync_room_keys(&self, room: &str) -> Result<Value> {
+        let _sync_guard = self.sync_lock.lock().await;
         let info = self
             .raw_call(Action::Keys {
                 room: room.to_owned(),

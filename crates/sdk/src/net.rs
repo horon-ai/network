@@ -79,32 +79,64 @@ pub struct ProxyEnv {
     pub no_proxy: Option<String>,
 }
 
-fn redact_proxy_url(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty()
-        || trimmed.chars().any(char::is_control)
-        || trimmed.contains('\\')
-        || (!trimmed.contains("://") && trimmed.contains(":/"))
-    {
-        return "[invalid-proxy-url]".to_owned();
-    }
-    let normalized = if trimmed.contains("://") {
-        None
-    } else {
-        Some(Zeroizing::new(format!("http://{trimmed}")))
+fn is_valid_rfc3986_scheme(scheme: &str) -> bool {
+    let mut bytes = scheme.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
     };
-    let candidate = normalized.as_deref().map_or(trimmed, String::as_str);
-    match reqwest::Url::parse(candidate) {
+    first.is_ascii_alphabetic()
+        && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+}
+
+fn parse_proxy_url_any_scheme(raw: &str) -> Result<reqwest::Url> {
+    let trimmed = raw.trim();
+    ensure!(
+        !trimmed.is_empty() && !trimmed.chars().any(char::is_control) && !trimmed.contains('\\'),
+        "proxy URL must not be empty or contain control characters or backslashes"
+    );
+    let (has_scheme, after_scheme) = if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
+        ensure!(is_valid_rfc3986_scheme(scheme_raw), "invalid proxy URL");
+        (true, rest)
+    } else {
+        ensure!(!trimmed.contains(":/"), "invalid proxy URL");
+        (false, trimmed)
+    };
+    ensure!(
+        !after_scheme.is_empty()
+            && !after_scheme.starts_with('/')
+            && !after_scheme.contains(['?', '#'])
+            && after_scheme
+                .find('/')
+                .is_none_or(|idx| idx + 1 == after_scheme.len()),
+        "proxy URL must not contain a path, query, or fragment"
+    );
+    let parsed = if has_scheme {
+        reqwest::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
+    } else {
+        let with_scheme = Zeroizing::new(format!("http://{trimmed}"));
+        reqwest::Url::parse(&with_scheme).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
+    };
+    ensure!(
+        !parsed.cannot_be_a_base() && parsed.host_str().is_some_and(|h| !h.is_empty()),
+        "proxy URL must include a host"
+    );
+    ensure!(
+        matches!(parsed.path(), "" | "/")
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "proxy URL must not contain a path, query, or fragment"
+    );
+    ensure!(parsed.port() != Some(0), "proxy URL must not use port 0");
+    Ok(parsed)
+}
+
+fn redact_proxy_url(raw: &str) -> String {
+    match parse_proxy_url_any_scheme(raw) {
         Ok(parsed) => {
             let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
                 return "[invalid-proxy-url]".to_owned();
             };
-            if parsed.cannot_be_a_base()
-                || !matches!(parsed.path(), "" | "/")
-                || parsed.query().is_some()
-                || parsed.fragment().is_some()
-                || parsed.scheme() == "file"
-            {
+            if parsed.scheme() == "file" {
                 return "[invalid-proxy-url]".to_owned();
             }
             let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
@@ -599,32 +631,11 @@ pub fn matches_no_proxy(target: &reqwest::Url, no_proxy: &str) -> bool {
 }
 
 fn parse_proxy_url(raw: &str) -> Result<reqwest::Url> {
-    let trimmed = raw.trim();
-    ensure!(
-        !trimmed.chars().any(char::is_control) && !trimmed.contains('\\'),
-        "proxy URL must not contain control characters or backslashes"
-    );
-    let parsed = if trimmed.contains("://") {
-        reqwest::Url::parse(trimmed).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
-    } else {
-        ensure!(!trimmed.contains(":/"), "invalid proxy URL");
-        let with_scheme = Zeroizing::new(format!("http://{trimmed}"));
-        reqwest::Url::parse(&with_scheme).map_err(|_| anyhow::anyhow!("invalid proxy URL"))?
-    };
+    let parsed = parse_proxy_url_any_scheme(raw)?;
     ensure!(
         matches!(parsed.scheme(), "http" | "https"),
         "unsupported proxy scheme `{}` (only http:// and https:// proxies are supported)",
         parsed.scheme()
-    );
-    ensure!(
-        parsed.host_str().is_some_and(|h| !h.is_empty()),
-        "proxy URL must include a host"
-    );
-    ensure!(
-        matches!(parsed.path(), "" | "/")
-            && parsed.query().is_none()
-            && parsed.fragment().is_none(),
-        "proxy URL must not contain a path, query, or fragment"
     );
     Ok(parsed)
 }

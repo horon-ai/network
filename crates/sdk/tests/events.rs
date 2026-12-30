@@ -1848,9 +1848,9 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         !edge_dbg.contains("socks-secret") && !edge_dbg.contains("carol"),
         "socks5:// credentials leaked: {edge_dbg}"
     );
-    // R15A-1: single-slash scheme typos, backslashes, and proxy path tokens must NEVER leak
-    // secrets in Debug output and MUST fail closed in `resolve_proxy` instead of downgrading to
-    // plaintext `http://https` or `http://socks5`.
+    // R15A-1 + R16A-2: single-slash scheme typos, backslashes, leading/triple slashes,
+    // dot-segment paths, `://`-in-path tricks, port 0, and proxy path tokens must NEVER leak
+    // secrets in Debug output and MUST fail closed in `resolve_proxy`.
     let relay_target = reqwest::Url::parse("https://relay.example.com").unwrap();
     for bad_proxy in [
         "https:/alice:s3cr3t@proxy.corp:8443",
@@ -1858,6 +1858,15 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         "https:/",
         r"http:\\alice:s3cr3t@proxy.corp:8080",
         "http://proxy.corp:8080/token/s3cr3t",
+        "/secret-file",
+        "//proxy.corp:8080",
+        "http:///proxy.corp:8080",
+        "http://proxy.corp:8080/secret-token/..",
+        "http://proxy.corp:8080/.",
+        "https:/proxy.corp:8443/x://../..",
+        "https:proxy.corp:8443/x://../..",
+        "http://proxy.corp:0",
+        "proxy.corp:0",
     ] {
         let p = ProxyEnv {
             http_proxy: None,
@@ -1867,7 +1876,7 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         };
         let p_dbg = format!("{p:?}");
         assert!(
-            !p_dbg.contains("s3cr3t") && !p_dbg.contains("alice"),
+            !p_dbg.contains("s3cr3t") && !p_dbg.contains("alice") && !p_dbg.contains("secret-file"),
             "malformed proxy leaked secret in Debug ({bad_proxy}): {p_dbg}"
         );
         assert!(
@@ -1877,6 +1886,30 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         assert!(
             net::resolve_proxy(&relay_target, &p).is_err(),
             "malformed proxy must fail closed in resolve_proxy ({bad_proxy})"
+        );
+    }
+    for valid_proxy in [
+        "http://proxy.corp:8080/",
+        "user:s3cr3t@[2001:db8::1]:8080/",
+        "user:@proxy.corp:8080",
+        ":s3cr3t@proxy.corp:8080",
+    ] {
+        let p = ProxyEnv {
+            http_proxy: None,
+            https_proxy: Some(valid_proxy.into()),
+            all_proxy: None,
+            no_proxy: None,
+        };
+        assert!(
+            net::resolve_proxy(&relay_target, &p)
+                .expect("valid curl-compatible proxy must resolve")
+                .is_some(),
+            "valid proxy should resolve: {valid_proxy}"
+        );
+        let p_dbg = format!("{p:?}");
+        assert!(
+            !p_dbg.contains("s3cr3t") && !p_dbg.contains("user:"),
+            "valid proxy must redact credentials in Debug ({valid_proxy}): {p_dbg}"
         );
     }
 
@@ -3021,4 +3054,143 @@ async fn round14_ws_decode_error_discards_cached_socket() {
 
     drop(shared_client);
     let _ = tokio::time::timeout(Duration::from_secs(2), server2).await;
+}
+
+#[tokio::test]
+async fn round16_concurrent_owner_e2ee_sync_prevents_split_brain() {
+    let relay = TestRelay::start().await;
+    let admin = Arc::new(
+        Client::new_direct(
+            relay.endpoint(),
+            "admin".into(),
+            clone_identity(&relay.admin_id),
+        )
+        .unwrap(),
+    );
+    let bob_id = Identity::generate();
+    let carol_id = Identity::generate();
+    let temp_id = Identity::generate();
+    for (id, ident) in [("bob", &bob_id), ("carol", &carol_id), ("temp", &temp_id)] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: ident.public().fingerprint(),
+                human: false,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+    let bob = Client::new_direct(relay.endpoint(), "bob".into(), bob_id).unwrap();
+    let carol = Client::new_direct(relay.endpoint(), "carol".into(), carol_id).unwrap();
+    let temp = Client::new_direct(relay.endpoint(), "temp".into(), temp_id).unwrap();
+
+    // Create E2EE room (epoch 1) and add bob + carol + temp; have temp join so Revoke temp
+    // rotates the room to epoch 2 with NO published owner key on the relay yet.
+    admin
+        .call(Action::Create {
+            room: "r16e2ee".into(),
+            e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    for peer in ["bob", "carol", "temp"] {
+        admin
+            .call(Action::Invite {
+                room: "r16e2ee".into(),
+                peer: peer.into(),
+            })
+            .await
+            .unwrap();
+    }
+    bob.call(Action::Join {
+        room: "r16e2ee".into(),
+    })
+    .await
+    .unwrap();
+    carol
+        .call(Action::Join {
+            room: "r16e2ee".into(),
+        })
+        .await
+        .unwrap();
+    temp.call(Action::Join {
+        room: "r16e2ee".into(),
+    })
+    .await
+    .unwrap();
+    // Revoke temp -> advances room to epoch 2 without publishing epoch 2 key.
+    admin
+        .call(Action::Revoke { id: "temp".into() })
+        .await
+        .unwrap();
+
+    // Run 4 concurrent owner `sync_room_keys("r16e2ee")` calls over HTTP (parallel RPCs) so any
+    // missing serialization immediately triggers conflicting random epoch keys + duplicate PublishKey.
+    let (r1, r2, r3, r4) = tokio::join!(
+        admin.sync_room_keys("r16e2ee"),
+        admin.sync_room_keys("r16e2ee"),
+        admin.sync_room_keys("r16e2ee"),
+        admin.sync_room_keys("r16e2ee"),
+    );
+    let results: Vec<_> = [r1, r2, r3, r4].into_iter().map(|r| r.unwrap()).collect();
+    assert!(
+        results.iter().all(|v| v["epoch"].as_i64() == Some(2)),
+        "expected epoch 2 after revoking joined member temp: {results:?}"
+    );
+    let total_published: u64 = results
+        .iter()
+        .map(|v| v["published"].as_u64().unwrap())
+        .sum();
+    assert_eq!(
+        total_published, 3,
+        "concurrent owner sync_room_keys must serialize and publish exactly 3 keys (owner + bob + carol), never overwriting owner epoch key"
+    );
+
+    // Owner sends a sealed E2EE message on epoch 2; BOTH bob and carol must decrypt it cleanly.
+    admin
+        .call(Action::Send {
+            room: "r16e2ee".into(),
+            text: "single-epoch-key-ok".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    for (name, peer) in [("bob", &bob), ("carol", &carol)] {
+        let hist = peer
+            .call(Action::History {
+                room: "r16e2ee".into(),
+                after: 0,
+                thread: None,
+            })
+            .await
+            .unwrap();
+        let rows = hist.as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["decrypted"], true, "{name} row: {rows:?}");
+        assert_eq!(
+            rows[0]["untrusted"]["text"].as_str(),
+            Some("single-epoch-key-ok"),
+            "{name} must decrypt owner's E2EE message without split-brain: {rows:?}"
+        );
+        assert!(rows[0].get("decrypt_error").is_none());
+    }
+
+    relay.shutdown().await;
 }

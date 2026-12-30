@@ -267,23 +267,24 @@ where
             continue;
         }
         if PROXY_ENV_VARS.contains(&key) {
-            let safe_proxy = val.split_once("://").is_some_and(|(_, rest)| {
-                !rest
-                    .split(['/', '?', '#'])
-                    .next()
-                    .unwrap_or(rest)
-                    .contains('@')
-            }) && reqwest::Url::parse(val).is_ok_and(|u| {
-                matches!(u.scheme(), "http" | "https")
-                    && u.host_str().is_some_and(|h| !h.is_empty())
-                    && u.username().is_empty()
-                    && u.password().is_none()
-                    && u.query().is_none()
-                    && u.fragment().is_none()
-            });
+            let probe_target = reqwest::Url::parse("https://proxy-check.invalid")
+                .expect("static probe URL must parse");
+            let probe_env = horon_network_sdk::net::ProxyEnv {
+                http_proxy: None,
+                https_proxy: Some(val.to_owned()),
+                all_proxy: None,
+                no_proxy: None,
+            };
+            let safe_proxy = val
+                .split_once("://")
+                .is_some_and(|(_, rest)| !rest.contains('@'))
+                && horon_network_sdk::net::resolve_proxy(&probe_target, &probe_env)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|u| u.username().is_empty() && u.password().is_none());
             if !safe_proxy {
                 warnings.push(format!(
-                    "omitted `{key}` from OS service manifest because it uses an unsupported scheme, query/fragment, or credentials; keep proxy credentials in private 0600 bot.env instead"
+                    "omitted `{key}` from OS service manifest because it uses an unsupported scheme, path/query/fragment, backslash, port 0, or credentials; keep proxy credentials in private 0600 bot.env instead"
                 ));
             } else {
                 allowed.insert(key.to_owned(), val.to_owned());
@@ -1201,12 +1202,17 @@ mod tests {
         let exe = tmp.path().join("horon-network");
         fs::write(&exe, b"bin").unwrap();
 
-        // Proxy env filter keeps credential-free proxies & custom CA, strips userinfo `@` creds.
+        // Proxy env filter keeps credential-free proxies & custom CA, strips userinfo `@` creds,
+        // path tokens, backslashes, triple slashes, and port 0 (matching sdk `parse_proxy_url`).
         let (safe_env, warnings) = filter_safe_service_env([
             ("PATH", "/usr/local/bin:/usr/bin"),
             ("SSL_CERT_FILE", "/etc/ssl/custom-ca.pem"),
             ("HTTPS_PROXY", "http://user:s3cr3t@proxy.corp:8080"),
             ("HTTP_PROXY", "http://127.0.0.1:8888"),
+            ("ALL_PROXY", "http://proxy.corp:8080/secret-token"),
+            ("all_proxy", r"http://proxy.corp:8080\secret-token"),
+            ("https_proxy", "http://proxy.corp:0"),
+            ("http_proxy", "http:///proxy.corp:8080"),
             ("XAI_API_KEY", "xai-never-in-plist"),
             ("ANTHROPIC_API_KEY", "ant-never-in-plist"),
         ]);
@@ -1219,9 +1225,13 @@ mod tests {
             Some("http://127.0.0.1:8888")
         );
         assert!(!safe_env.contains_key("HTTPS_PROXY"));
+        assert!(!safe_env.contains_key("ALL_PROXY"));
+        assert!(!safe_env.contains_key("all_proxy"));
+        assert!(!safe_env.contains_key("https_proxy"));
+        assert!(!safe_env.contains_key("http_proxy"));
         assert!(!safe_env.contains_key("XAI_API_KEY"));
         assert!(!safe_env.contains_key("ANTHROPIC_API_KEY"));
-        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings.len(), 5);
         assert!(warnings[0].contains("HTTPS_PROXY"));
 
         // macOS LaunchAgent plist generation in isolated service_dir.

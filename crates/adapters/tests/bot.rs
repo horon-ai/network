@@ -1,7 +1,9 @@
+#[cfg(unix)]
+use horon_network_adapters::bot::load_bots_config;
 use horon_network_adapters::bot::{
     BotConfigFile, BotDriver, BotEvent, BotOutcome, BotSpec, CommandInputFormat, ContextMessage,
-    ReplyMode, SecretEnv, StartMode, TriggerMode, invoke_bot, load_bots_config, preset_bot,
-    preset_names, required_env_vars, sign_webhook_payload, validate_bot_spec, validate_bots_config,
+    ReplyMode, SecretEnv, StartMode, TriggerMode, invoke_bot, preset_bot, preset_names,
+    required_env_vars, sign_webhook_payload, validate_bot_spec, validate_bots_config,
     validate_invocation,
 };
 use serde_json::{Value, json};
