@@ -106,6 +106,8 @@ pub fn parse_store_key(raw: &str) -> Result<Zeroizing<[u8; 32]>> {
 struct NormalizedText {
     chars: Vec<char>,
     grams: Option<HashSet<[char; 3]>>,
+    scratch_chars: Vec<char>,
+    scratch_grams: HashSet<[char; 3]>,
 }
 
 impl NormalizedText {
@@ -117,26 +119,36 @@ impl NormalizedText {
             .collect();
         let grams =
             (chars.len() >= 10).then(|| chars.windows(3).map(|w| [w[0], w[1], w[2]]).collect());
-        Self { chars, grams }
+        Self {
+            chars,
+            grams,
+            scratch_chars: Vec::new(),
+            scratch_grams: HashSet::new(),
+        }
     }
 
-    fn matches(&self, other: &str) -> bool {
-        let y: Vec<char> = other
-            .chars()
-            .filter(|c| c.is_alphanumeric())
-            .flat_map(char::to_lowercase)
-            .collect();
-        if self.chars == y {
+    fn matches(&mut self, other: &str) -> bool {
+        self.scratch_chars.clear();
+        self.scratch_chars.extend(
+            other
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase),
+        );
+        if self.chars == self.scratch_chars {
             return true;
         }
         let Some(x_grams) = &self.grams else {
             return false;
         };
-        if y.len() < 10 {
+        if self.scratch_chars.len() < 10 {
             return false;
         }
-        let y_grams: HashSet<[char; 3]> = y.windows(3).map(|w| [w[0], w[1], w[2]]).collect();
-        10 * x_grams.intersection(&y_grams).count() >= 4 * (x_grams.len() + y_grams.len())
+        self.scratch_grams.clear();
+        self.scratch_grams
+            .extend(self.scratch_chars.windows(3).map(|w| [w[0], w[1], w[2]]));
+        10 * x_grams.intersection(&self.scratch_grams).count()
+            >= 4 * (x_grams.len() + self.scratch_grams.len())
     }
 }
 
@@ -1380,7 +1392,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                         .as_bool()?;
                     ensure!(ok, "expired or invalid reply reservation");
                     if !room_e2ee {
-                        let candidate = NormalizedText::new(&text);
+                        let mut candidate = NormalizedText::new(&text);
                         let recent = self
                             .db
                             .exec(
