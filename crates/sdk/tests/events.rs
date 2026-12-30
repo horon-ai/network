@@ -2349,3 +2349,259 @@ async fn round8_rpc_cap_busy_bot_ws_session_init_cleanup_and_e2ee_future_epoch_d
 
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn round11_revoke_clears_actor_filters_and_sqlite_busy_handshakes_defer() {
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    let alice_id = Identity::generate();
+    let bob_id = Identity::generate();
+    let carol_id = Identity::generate();
+
+    for (id, ident) in [("alice", &alice_id), ("bob", &bob_id), ("carol", &carol_id)] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: ident.public().fingerprint(),
+                human: true,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let alice =
+        Client::new_direct(relay.endpoint(), "alice".into(), clone_identity(&alice_id)).unwrap();
+    let bob = Client::new_direct(relay.endpoint(), "bob".into(), clone_identity(&bob_id)).unwrap();
+    let carol =
+        Client::new_direct(relay.endpoint(), "carol".into(), clone_identity(&carol_id)).unwrap();
+
+    // R11A-1: `alice` blocks `bob`, while `carol` mutes `alice`.
+    alice
+        .call(Action::Filter {
+            peer: "bob".into(),
+            mode: "block".into(),
+        })
+        .await
+        .unwrap();
+    carol
+        .call(Action::Filter {
+            peer: "alice".into(),
+            mode: "mute".into(),
+        })
+        .await
+        .unwrap();
+
+    // Revoking `alice` deletes `filters WHERE actor='alice'` in SQLite while preserving
+    // `carol`'s filter targeting `alice`. Rekeying `alice` and joining a room must align
+    // live Axum `/v1/events` filtering with SQLite without a relay restart.
+    admin
+        .call(Action::Revoke { id: "alice".into() })
+        .await
+        .unwrap();
+    let alice_new_id = Identity::generate();
+    admin
+        .call(Action::Rekey {
+            id: "alice".into(),
+            fingerprint: alice_new_id.public().fingerprint(),
+        })
+        .await
+        .unwrap();
+    let alice_new = Client::new_direct(
+        relay.endpoint(),
+        "alice".into(),
+        clone_identity(&alice_new_id),
+    )
+    .unwrap();
+
+    admin
+        .call(Action::Create {
+            room: "r11filt".into(),
+            e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    for (peer, client) in [("alice", &alice_new), ("bob", &bob), ("carol", &carol)] {
+        admin
+            .call(Action::Invite {
+                room: "r11filt".into(),
+                peer: peer.into(),
+            })
+            .await
+            .unwrap();
+        client
+            .call(Action::Join {
+                room: "r11filt".into(),
+            })
+            .await
+            .unwrap();
+    }
+
+    let (_, mut alice_ev) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "alice",
+        &alice_new_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+    let (_, mut bob_ev) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "bob",
+        &bob_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+    let (_, mut carol_ev) = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "carol",
+        &carol_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .unwrap();
+
+    let s1 = alice_new
+        .call(Action::Send {
+            room: "r11filt".into(),
+            text: "hello after rekey".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let bob_push = tokio::time::timeout(
+        Duration::from_secs(3),
+        bob_ev.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        bob_push,
+        RelayPushEvent::Message {
+            room: "r11filt".into(),
+            seq: s1,
+            actor: "alice".into(),
+        },
+        "bob must receive alice's push after alice's stale block filter was cleared on Revoke"
+    );
+    assert!(
+        tokio::time::timeout(
+            Duration::from_millis(250),
+            carol_ev.next_event(Duration::from_secs(10)),
+        )
+        .await
+        .is_err(),
+        "carol's own mute against alice must remain intact after alice's Revoke"
+    );
+
+    let s2 = bob
+        .call(Action::Send {
+            room: "r11filt".into(),
+            text: "reply from bob".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    // Drain alice's own send echo if any, then verify bob's push arrives.
+    let mut got_bob_msg = false;
+    for _ in 0..3 {
+        let ev = tokio::time::timeout(
+            Duration::from_secs(3),
+            alice_ev.next_event(Duration::from_secs(10)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        if ev
+            == (RelayPushEvent::Message {
+                room: "r11filt".into(),
+                seq: s2,
+                actor: "bob".into(),
+            })
+        {
+            got_bob_msg = true;
+            break;
+        }
+    }
+    assert!(
+        got_bob_msg,
+        "alice must receive bob's push after Revoke cleared alice's own block filter"
+    );
+    alice_ev.close().await;
+    bob_ev.close().await;
+    carol_ev.close().await;
+
+    // R11A-3: Hold an EXCLUSIVE SQLite write lock across BUSY_TIMEOUT (5s) while a valid actor
+    // connects to `/v1/events`; the relay must classify `DatabaseBusy` as retryable `1013`
+    // (`EventStreamError::Closed`), NEVER `4003 Unauthorized`.
+    let db_path = relay._dir.path().join("relay.db");
+    let (lock_held_tx, lock_held_rx) = tokio::sync::oneshot::channel::<()>();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    let lock_holder = tokio::task::spawn_blocking(move || {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+        let _ = lock_held_tx.send(());
+        let _ = release_rx.blocking_recv();
+        let _ = conn.execute_batch("ROLLBACK;");
+    });
+    lock_held_rx.await.unwrap();
+    let busy_res = EventStream::connect_with_env(
+        &relay.endpoint(),
+        "bob",
+        &bob_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await;
+    let _ = release_tx.send(());
+    lock_holder.await.unwrap();
+    match busy_res {
+        Err(EventStreamError::Closed(_)) => {}
+        Err(EventStreamError::Unauthorized(reason)) => {
+            panic!("transient SQLite BUSY must NOT be classified as Unauthorized: {reason}");
+        }
+        Err(other) => {
+            panic!("expected retryable EventStreamError::Closed on SQLite BUSY, got: {other:?}");
+        }
+        Ok(_) => panic!("expected handshake to fail while DB is exclusively locked"),
+    }
+
+    relay.shutdown().await;
+}

@@ -1570,10 +1570,12 @@ struct PendingRequiredTurn {
 struct PendingRequiredSnapshot {
     turns: BTreeMap<i64, PendingRequiredTurn>,
     /// Message sequences where this actor currently holds an open `claimed` required turn lease
-    /// (preserves `Ignore` suppressions across transient `Finish` failures).
-    claimed_seqs: HashSet<i64>,
+    /// mapped to the remaining wait duration until lease expiry (preserves `Ignore` suppressions
+    /// AND re-arms lease-expiry wake timers across subsequent messages, `RoomsChanged`,
+    /// `reconcile_due`, async `202` worker crashes, and daemon restarts).
+    claimed_waits: BTreeMap<i64, Duration>,
     /// Populated when `Action::RequiredStatus { room }` returned a saturated 50-row page so
-    /// `TriggerMode::Mention` and `already_done` can probe older messages (`seq < min_seq`).
+    /// forward sync can probe older messages (`seq < min_seq`).
     truncated_min_seq: Option<i64>,
 }
 
@@ -1672,12 +1674,47 @@ fn required_task_claimed_wait(task: &Value, actor: &str, relay_now: i64) -> Opti
     Some(Duration::from_secs(wait_secs))
 }
 
+fn parse_claimed_required_task_for_actor(task: &Value, actor: &str) -> Option<PendingRequiredTurn> {
+    if matches!(
+        task["status"].as_str(),
+        Some("completed" | "expired" | "stopped")
+    ) {
+        return None;
+    }
+    if !task["completed_at"].is_null() || !task["closed_reason"].is_null() {
+        return None;
+    }
+    let target_seq = task["target_seq"].as_i64()?;
+    if target_seq <= 0 || target_seq == i64::MAX {
+        return None;
+    }
+    let max_retries = task["max_retries"].as_i64()?;
+    let deadline = task["deadline"].as_i64().unwrap_or(0);
+    for turn in task["turns"].as_array()? {
+        if turn["actor"].as_str() == Some(actor)
+            && turn["status"].as_str() == Some("claimed")
+            && let Some(attempts) = turn["attempts"].as_i64()
+            && attempts < max_retries
+        {
+            return Some(PendingRequiredTurn {
+                target_seq,
+                attempts,
+                max_retries,
+                deadline,
+                has_last_error: true,
+            });
+        }
+    }
+    None
+}
+
 fn parse_required_turns_and_claimed(
     val: &Value,
     actor: &str,
-) -> (BTreeMap<i64, PendingRequiredTurn>, HashSet<i64>) {
+    relay_now: i64,
+) -> (BTreeMap<i64, PendingRequiredTurn>, BTreeMap<i64, Duration>) {
     let mut turns = BTreeMap::new();
-    let mut claimed = HashSet::new();
+    let mut claimed = BTreeMap::new();
     let Some(rows) = val.as_array() else {
         return (turns, claimed);
     };
@@ -1687,9 +1724,12 @@ fn parse_required_turns_and_claimed(
         } else if let Some(seq) = task["target_seq"].as_i64()
             && seq > 0
             && seq < i64::MAX
-            && required_task_claimed_wait(task, actor, 0).is_some()
+            && let Some(wait) = required_task_claimed_wait(task, actor, relay_now)
         {
-            claimed.insert(seq);
+            claimed
+                .entry(seq)
+                .and_modify(|cur: &mut Duration| *cur = (*cur).min(wait))
+                .or_insert(wait);
         }
     }
     (turns, claimed)
@@ -1720,9 +1760,13 @@ struct ActorContext {
     supports_required_status: bool,
     /// Active joined rooms (`role == "writer" || role == "reader"`), mapping room -> role.
     room_roles: HashMap<String, String>,
-    /// Becomes `true` once the initial room snapshot at startup has been synced; dynamically
-    /// joined rooms/DMs discovered afterwards preserve messages arriving on/after join time.
-    initial_rooms_seeded: bool,
+    /// Tracks whether the initial startup room snapshot has been captured. Rooms present at
+    /// startup live in `startup_rooms` until seeded (so `StartMode::Latest` fast-forwards their
+    /// full pre-existing history), while rooms discovered/re-invited/promoted later are never in
+    /// `startup_rooms` and preserve fresh messages arriving on/after join time even if a sibling
+    /// startup room's initial sync failed and is waiting to retry.
+    startup_snapshot_taken: bool,
+    startup_rooms: HashSet<String>,
     /// Records when this actor joined or was promoted to `writer` in each room so `StartMode::Latest`
     /// never replays hours of historical messages upon late joins, re-invites, or promotions.
     room_joined_at: HashMap<String, i64>,
@@ -1775,7 +1819,8 @@ impl ActorContext {
             bots,
             supports_required_status,
             room_roles: HashMap::new(),
-            initial_rooms_seeded: false,
+            startup_snapshot_taken: false,
+            startup_rooms: HashSet::new(),
             room_joined_at: HashMap::new(),
             left_rooms_at: HashMap::new(),
             agents_human: HashMap::new(),
@@ -1897,6 +1942,10 @@ impl ActorContext {
             }
         }
         let ts_now = self.relay_now();
+        if !self.startup_snapshot_taken {
+            self.startup_snapshot_taken = true;
+            self.startup_rooms = next.keys().cloned().collect();
+        }
         let mut promoted_rooms = Vec::new();
         for (room, role) in &next {
             match self.room_roles.get(room) {
@@ -1905,6 +1954,7 @@ impl ActorContext {
                 }
                 Some(prev) if prev == "reader" && role == "writer" => {
                     self.room_joined_at.insert(room.clone(), ts_now);
+                    self.startup_rooms.remove(room);
                     promoted_rooms.push(room.clone());
                 }
                 _ => {}
@@ -1913,6 +1963,7 @@ impl ActorContext {
         let mut removed_rooms = Vec::new();
         for prev_room in self.room_roles.keys() {
             if !next.contains_key(prev_room) {
+                self.startup_rooms.remove(prev_room);
                 removed_rooms.push(prev_room.clone());
             }
         }
@@ -2245,9 +2296,6 @@ async fn run_actor_supervisor(
                             wait_or_shutdown(&mut shutdown_rx, Duration::from_secs(30)).await;
                             continue;
                         }
-                        if res.all_cursors_seeded {
-                            ctx.initial_rooms_seeded = true;
-                        }
                         res
                     }
                     Err(err) if is_auth_rejection(&err) => {
@@ -2264,17 +2312,21 @@ async fn run_actor_supervisor(
                     }
                     Err(err) => {
                         // Back off cleanly instead of cascading `R` History RPCs into an already
-                        // failing or rate-limited relay.
+                        // failing or rate-limited relay, and never clamp backoff down to a short
+                        // `poll_interval` (e.g. 250ms/1000ms).
                         let backoff_secs =
                             if format!("{err:#}").to_ascii_lowercase().contains("rate") {
                                 10
                             } else {
                                 5
                             };
-                        SyncAllResult {
-                            retry_after: Some(Instant::now() + Duration::from_secs(backoff_secs)),
-                            ..SyncAllResult::default()
+                        let backoff = shared.poll_interval.max(Duration::from_secs(backoff_secs));
+                        wait_or_shutdown(&mut shutdown_rx, backoff).await;
+                        if !endpoint.url.starts_with("unix:") && Instant::now() >= recheck_push_at {
+                            polling_only = false;
+                            break;
                         }
+                        continue;
                     }
                 };
                 // Periodically re-probe /v1/events on non-unix relays in case the relay was upgraded.
@@ -2512,9 +2564,6 @@ async fn run_actor_supervisor(
                         guard.rooms.insert(r);
                     }
                 }
-                if init_sync.all_cursors_seeded {
-                    ctx.initial_rooms_seeded = true;
-                }
                 if ctx.auth_revoked {
                     non_human_verified = false;
                     ctx.auth_revoked = false;
@@ -2673,9 +2722,6 @@ async fn run_actor_supervisor(
                                             .and_modify(|cur| *cur = (*cur).min(due_at))
                                             .or_insert(due_at);
                                     }
-                                }
-                                if sync_res.all_cursors_seeded {
-                                    ctx.initial_rooms_seeded = true;
                                 }
                                 sync_res.more_pending
                             }
@@ -2965,7 +3011,6 @@ struct SyncAllResult {
     retry_after: Option<Instant>,
     retry_rooms: Vec<(String, Instant)>,
     more_pending: Vec<String>,
-    all_cursors_seeded: bool,
 }
 
 async fn wait_or_shutdown(shutdown_rx: &mut watch::Receiver<bool>, dur: Duration) {
@@ -3041,7 +3086,6 @@ async fn sync_all_rooms(
             retry_after: None,
             retry_rooms: Vec::new(),
             more_pending: Vec::new(),
-            all_cursors_seeded: true,
         };
     }
     let rot = ctx.room_rr_offset % rooms.len();
@@ -3051,20 +3095,15 @@ async fn sync_all_rooms(
     let mut pending = rooms;
     let mut earliest_retry: Option<Instant> = None;
     let mut retry_rooms: Vec<(String, Instant)> = Vec::new();
-    let mut any_unseeded = false;
     while !pending.is_empty() && !*shutdown_rx.borrow() && !ctx.auth_revoked {
         let mut next_round = Vec::new();
         for room in pending {
             if *shutdown_rx.borrow() || ctx.auth_revoked {
-                any_unseeded = true;
                 break;
             }
             let st = sync_single_room(shared, ctx, &room, shutdown_rx, drain_fully).await;
             if st.more_pending {
                 next_round.push(room.clone());
-            }
-            if st.unseeded {
-                any_unseeded = true;
             }
             if let Some(dur) = st.retry_after {
                 let due = Instant::now() + dur;
@@ -3077,7 +3116,6 @@ async fn sync_all_rooms(
                 retry_after: earliest_retry,
                 retry_rooms,
                 more_pending: next_round,
-                all_cursors_seeded: !any_unseeded && !*shutdown_rx.borrow() && !ctx.auth_revoked,
             };
         }
         pending = next_round;
@@ -3086,7 +3124,6 @@ async fn sync_all_rooms(
         retry_after: earliest_retry,
         retry_rooms,
         more_pending: Vec::new(),
-        all_cursors_seeded: !any_unseeded && !*shutdown_rx.borrow() && !ctx.auth_revoked,
     }
 }
 
@@ -3278,7 +3315,9 @@ async fn fetch_pending_required_turns(
         }
     };
 
-    let (mut turns, mut claimed_seqs) = parse_required_turns_and_claimed(&val, &ctx.actor);
+    let relay_now = ctx.relay_now();
+    let (mut turns, mut claimed_waits) =
+        parse_required_turns_and_claimed(&val, &ctx.actor, relay_now);
     let mut truncated_min_seq = None;
 
     // Relay caps room-wide `Action::RequiredStatus` at 50 rows (newest first). When saturated,
@@ -3327,10 +3366,16 @@ async fn fetch_pending_required_turns(
                             .await
                         {
                             Ok(th_val) => {
-                                let (th_turns, th_claimed) =
-                                    parse_required_turns_and_claimed(&th_val, &ctx.actor);
+                                let (th_turns, th_claimed) = parse_required_turns_and_claimed(
+                                    &th_val, &ctx.actor, relay_now,
+                                );
                                 turns.extend(th_turns);
-                                claimed_seqs.extend(th_claimed);
+                                for (seq, wait) in th_claimed {
+                                    claimed_waits
+                                        .entry(seq)
+                                        .and_modify(|cur| *cur = (*cur).min(wait))
+                                        .or_insert(wait);
+                                }
                             }
                             Err(err) if is_auth_rejection(&err) => {
                                 ctx.auth_revoked = true;
@@ -3353,7 +3398,7 @@ async fn fetch_pending_required_turns(
 
     Ok(PendingRequiredSnapshot {
         turns,
-        claimed_seqs,
+        claimed_waits,
         truncated_min_seq,
     })
 }
@@ -3534,53 +3579,32 @@ async fn sync_single_room(
     }
 
     if active_bots.is_empty() {
+        if !has_unseeded_bot && role == "writer" {
+            ctx.startup_rooms.remove(room);
+        }
         return agg;
     }
 
-    let need_required_status = active_bots
-        .iter()
-        .any(|(_, spec)| !has_reply_bot || spec.effective_reply_mode() == ReplyMode::Reply);
-    let pending_required = if need_required_status {
-        match fetch_pending_required_turns(shared, ctx, room).await {
-            Ok(snap) => snap,
-            Err(retry_after) => {
-                agg.unseeded |= has_unseeded_bot;
-                agg.retry_after = match (agg.retry_after, retry_after) {
-                    (Some(a), Some(b)) => Some(a.min(b)),
-                    (Some(a), None) => Some(a),
-                    (None, Some(b)) => Some(b),
-                    (None, None) => None,
-                };
-                return agg;
-            }
-        }
-    } else {
-        PendingRequiredSnapshot::default()
-    };
-    let empty_required = PendingRequiredSnapshot::default();
-
+    let mut all_bots_looped = true;
     for (bot_name, spec) in active_bots {
         if *shutdown_rx.borrow() || ctx.auth_revoked {
+            all_bots_looped = false;
             break;
         }
         // When a `Reply` bot shares this actor and room with an auxiliary `Notify` bot (e.g.
         // audit webhook/inbox), scope required-turn retries strictly to the `Reply` bot so the
         // `Notify` observer never receives duplicate notifications per retry or stale snapshots.
-        let bot_required = if has_reply_bot && spec.effective_reply_mode() == ReplyMode::Notify {
-            &empty_required
-        } else {
-            &pending_required
-        };
-        let st = sync_bot_room(
+        let use_required_status = !has_reply_bot || spec.effective_reply_mode() == ReplyMode::Reply;
+        let st = Box::pin(sync_bot_room(
             shared,
             ctx,
             &bot_name,
             &spec,
             room,
-            bot_required,
+            use_required_status,
             shutdown_rx,
             drain_fully,
-        )
+        ))
         .await;
         agg.more_pending |= st.more_pending;
         agg.unseeded |= st.unseeded;
@@ -3591,7 +3615,27 @@ async fn sync_single_room(
             (None, None) => None,
         };
     }
+    if all_bots_looped && !agg.unseeded {
+        ctx.startup_rooms.remove(room);
+    }
     agg
+}
+
+fn fold_claimed_waits(
+    deferred_retry_after: &mut Option<Duration>,
+    claimed_waits: &BTreeMap<i64, Duration>,
+    suppressed: &HashMap<(String, String, i64), SuppressedTurnKey>,
+    bot_name: &str,
+    room: &str,
+) {
+    for (&claimed_seq, &wait) in claimed_waits {
+        if !suppressed.contains_key(&(bot_name.to_owned(), room.to_owned(), claimed_seq)) {
+            *deferred_retry_after = match *deferred_retry_after {
+                Some(cur) => Some(cur.min(wait)),
+                None => Some(wait),
+            };
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -3601,7 +3645,7 @@ async fn sync_bot_room(
     bot_name: &str,
     spec: &BotSpec,
     room: &str,
-    pending_required: &PendingRequiredSnapshot,
+    use_required_status: bool,
     shutdown_rx: &mut watch::Receiver<bool>,
     drain_fully: bool,
 ) -> RoomSyncStatus {
@@ -3616,7 +3660,9 @@ async fn sync_bot_room(
         None => {
             let init_cursor = match spec.start_mode {
                 StartMode::Latest => {
-                    let cutoff_time = if ctx.initial_rooms_seeded {
+                    let cutoff_time = if ctx.startup_rooms.contains(room) {
+                        None
+                    } else {
                         let joined = ctx
                             .room_joined_at
                             .get(room)
@@ -3624,8 +3670,6 @@ async fn sync_bot_room(
                             .unwrap_or_else(|| ctx.relay_now());
                         let left = ctx.left_rooms_at.get(room).copied().unwrap_or(0);
                         Some(joined.saturating_sub(2).max(left))
-                    } else {
-                        None
                     };
                     match fast_forward_room_tail(
                         shared,
@@ -3669,6 +3713,69 @@ async fn sync_bot_room(
         }
     };
 
+    if *shutdown_rx.borrow() || ctx.auth_revoked {
+        return RoomSyncStatus::default();
+    }
+
+    // Fetch page 1 of `Action::History` BEFORE `Action::RequiredStatus` so every message visible
+    // on page 1 is already committed when `RequiredStatus` runs — eliminating the race window
+    // where a newly sent `--require` message appears in `History` with `required_turn == None`.
+    let first_page = {
+        let Ok(client) = ctx.client_ref() else {
+            return RoomSyncStatus::default();
+        };
+        match client
+            .call(Action::History {
+                room: room.to_owned(),
+                after: cursor,
+                thread: None,
+            })
+            .await
+        {
+            Ok(p) => p,
+            Err(err) if is_auth_rejection(&err) => {
+                ctx.auth_revoked = true;
+                pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                return RoomSyncStatus::default();
+            }
+            Err(err) => {
+                if err.is::<Rejected>() {
+                    shared.logger.log(
+                        "warn",
+                        "history_rejected",
+                        Some(bot_name),
+                        Some(&spec.actor),
+                        Some(room),
+                        None,
+                        Some("rejected"),
+                        None,
+                        Some(&format!("{err:#}")),
+                    );
+                }
+                return RoomSyncStatus {
+                    more_pending: false,
+                    retry_after: Some(Duration::from_secs(5)),
+                    unseeded: false,
+                };
+            }
+        }
+    };
+
+    let mut pending_required = if use_required_status {
+        match fetch_pending_required_turns(shared, ctx, room).await {
+            Ok(snap) => snap,
+            Err(retry_after) => {
+                return RoomSyncStatus {
+                    more_pending: false,
+                    retry_after,
+                    unseeded: false,
+                };
+            }
+        }
+    } else {
+        PendingRequiredSnapshot::default()
+    };
+
     let mut handled_in_slice: usize = 0;
     let mut deferred_retry_after: Option<Duration> = None;
 
@@ -3679,11 +3786,21 @@ async fn sync_bot_room(
         b != bot_name
             || r != room
             || pending_required.turns.contains_key(seq)
-            || pending_required.claimed_seqs.contains(seq)
+            || pending_required.claimed_waits.contains_key(seq)
             || pending_required
                 .truncated_min_seq
                 .is_some_and(|min_seq| *seq < min_seq)
     });
+
+    if spec.effective_reply_mode() == ReplyMode::Reply {
+        fold_claimed_waits(
+            &mut deferred_retry_after,
+            &pending_required.claimed_waits,
+            &ctx.suppressed_required_turns,
+            bot_name,
+            room,
+        );
+    }
 
     // Process pending required turns at or below `cursor` (e.g., `Action::RetryRequired`,
     // retroactive `Action::SetPolicy --require/--require-all`, or `StartMode::Latest` fast-forward
@@ -3717,9 +3834,13 @@ async fn sync_bot_room(
             && let Some(&until) = ctx.bot_cooldown_until.get(bot_name)
             && let Some(rem) = until.checked_duration_since(Instant::now())
         {
+            let retry_after = match deferred_retry_after {
+                Some(a) => Some(a.min(rem)),
+                None => Some(rem),
+            };
             return RoomSyncStatus {
                 more_pending: false,
-                retry_after: Some(rem),
+                retry_after,
                 unseeded: false,
             };
         }
@@ -3866,12 +3987,21 @@ async fn sync_bot_room(
             system_prompt: spec.system_prompt.clone(),
             history: ctx.recent_context(bot_name, room, turn.target_seq, spec.context_messages),
         };
-        let res = process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
+        let res = Box::pin(process_bot_event(
+            shared,
+            ctx,
+            bot_name,
+            spec,
+            &event,
+            shutdown_rx,
+        ))
+        .await;
         match res.action {
             EventAction::Advance => {
                 if let RequiredTurnSuppression::Suppress {
                     attempts_override,
                     expect_last_error,
+                    ..
                 } = res.suppression
                 {
                     ctx.record_suppressed_required_turn(
@@ -3919,46 +4049,81 @@ async fn sync_bot_room(
         }
     }
 
+    let mut prefetched_page = Some(first_page);
     loop {
         if *shutdown_rx.borrow() || ctx.auth_revoked {
             return RoomSyncStatus::default();
         }
-        let Ok(client) = ctx.client_ref() else {
-            return RoomSyncStatus::default();
-        };
-        let page = match client
-            .call(Action::History {
-                room: room.to_owned(),
-                after: cursor,
-                thread: None,
-            })
-            .await
-        {
-            Ok(p) => p,
-            Err(err) if is_auth_rejection(&err) => {
-                ctx.auth_revoked = true;
-                pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
-                return RoomSyncStatus::default();
-            }
-            Err(err) => {
-                if err.is::<Rejected>() {
-                    shared.logger.log(
-                        "warn",
-                        "history_rejected",
-                        Some(bot_name),
-                        Some(&spec.actor),
-                        Some(room),
-                        None,
-                        Some("rejected"),
-                        None,
-                        Some(&format!("{err:#}")),
-                    );
-                }
-                return RoomSyncStatus {
-                    more_pending: false,
-                    retry_after: Some(Duration::from_secs(5)),
-                    unseeded: false,
+        let page = match prefetched_page.take() {
+            Some(p) => p,
+            None => {
+                let Ok(client) = ctx.client_ref() else {
+                    return RoomSyncStatus::default();
                 };
+                let fetched = match client
+                    .call(Action::History {
+                        room: room.to_owned(),
+                        after: cursor,
+                        thread: None,
+                    })
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(err) if is_auth_rejection(&err) => {
+                        ctx.auth_revoked = true;
+                        pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                        return RoomSyncStatus::default();
+                    }
+                    Err(err) => {
+                        if err.is::<Rejected>() {
+                            shared.logger.log(
+                                "warn",
+                                "history_rejected",
+                                Some(bot_name),
+                                Some(&spec.actor),
+                                Some(room),
+                                None,
+                                Some("rejected"),
+                                None,
+                                Some(&format!("{err:#}")),
+                            );
+                        }
+                        return RoomSyncStatus {
+                            more_pending: false,
+                            retry_after: Some(Duration::from_secs(5)),
+                            unseeded: false,
+                        };
+                    }
+                };
+                // Refresh `pending_required` AFTER fetching page 2+ so any `--require` message
+                // committed while page 1 was being processed is visible with exact metadata.
+                if use_required_status
+                    && ctx.supports_required_status
+                    && fetched.as_array().is_some_and(|rows| !rows.is_empty())
+                {
+                    match fetch_pending_required_turns(shared, ctx, room).await {
+                        Ok(snap) => {
+                            pending_required = snap;
+                            if spec.effective_reply_mode() == ReplyMode::Reply {
+                                fold_claimed_waits(
+                                    &mut deferred_retry_after,
+                                    &pending_required.claimed_waits,
+                                    &ctx.suppressed_required_turns,
+                                    bot_name,
+                                    room,
+                                );
+                            }
+                        }
+                        Err(retry_after) => {
+                            return RoomSyncStatus {
+                                more_pending: false,
+                                retry_after,
+                                unseeded: false,
+                            };
+                        }
+                    }
+                }
+                fetched
             }
         };
         let Some(rows) = page.as_array() else {
@@ -3994,7 +4159,9 @@ async fn sync_bot_room(
             }
             let ledger_key = format!("{room}:{seq}");
             let mut required_turn = pending_required.turns.get(&seq).copied();
+            let mut probed_required = false;
             if required_turn.is_none()
+                && use_required_status
                 && ctx.supports_required_status
                 && pending_required
                     .truncated_min_seq
@@ -4007,6 +4174,7 @@ async fn sync_bot_room(
             {
                 // Room-wide `RequiredStatus` was truncated at 50 rows; probe before letting a
                 // prior `processed`/`exhausted` entry skip a reopened `RetryRequired` turn.
+                probed_required = true;
                 let Ok(client) = ctx.client_ref() else {
                     return RoomSyncStatus::default();
                 };
@@ -4179,13 +4347,16 @@ async fn sync_bot_room(
                 TriggerMode::Mention => {
                     if matches_mention(&text, bot_name, &spec.actor) || required_turn.is_some() {
                         true
-                    } else if ctx.supports_required_status
+                    } else if !probed_required
+                        && use_required_status
+                        && ctx.supports_required_status
                         && pending_required
                             .truncated_min_seq
                             .is_some_and(|min_seq| seq < min_seq)
                     {
                         // Room-wide `RequiredStatus` was truncated at 50 rows; probe this older
                         // message directly before skipping an unmentioned `--require` turn.
+                        probed_required = true;
                         let Ok(client) = ctx.client_ref() else {
                             return RoomSyncStatus::default();
                         };
@@ -4235,6 +4406,75 @@ async fn sync_bot_room(
                 continue;
             }
 
+            // When room-wide `RequiredStatus` was truncated at 50 rows, probe older triggered
+            // messages (`Human`/`All`/mentioned) so `retry_epoch` and suppression stay exact.
+            if required_turn.is_none()
+                && !probed_required
+                && use_required_status
+                && ctx.supports_required_status
+                && pending_required
+                    .truncated_min_seq
+                    .is_some_and(|min_seq| seq < min_seq)
+            {
+                let Ok(client) = ctx.client_ref() else {
+                    return RoomSyncStatus::default();
+                };
+                match client
+                    .call(Action::RequiredStatus {
+                        room: room.to_owned(),
+                        thread: None,
+                        message: Some(seq),
+                    })
+                    .await
+                {
+                    Ok(task) => {
+                        required_turn = parse_single_required_task_for_actor(&task, &ctx.actor);
+                    }
+                    Err(err) if is_auth_rejection(&err) => {
+                        if dirty_cursor {
+                            shared.persist_state_and_status();
+                        }
+                        ctx.auth_revoked = true;
+                        pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                        return RoomSyncStatus::default();
+                    }
+                    Err(err) if err.is::<Rejected>() => {}
+                    Err(_) => {
+                        if dirty_cursor {
+                            shared.persist_state_and_status();
+                        }
+                        return RoomSyncStatus {
+                            more_pending: false,
+                            retry_after: Some(Duration::from_secs(5)),
+                            unseeded: false,
+                        };
+                    }
+                }
+            }
+
+            // If this actor already holds an open `claimed` required-turn lease on `seq` (e.g.,
+            // crash after `Claim` or async `202` worker holding the lease), advance forward cursor
+            // without calling a doomed `Claim` and keep the lease-expiry wake timer armed.
+            if required_turn.is_none()
+                && spec.effective_reply_mode() == ReplyMode::Reply
+                && let Some(&lease_wait) = pending_required.claimed_waits.get(&seq)
+            {
+                if !ctx.suppressed_required_turns.contains_key(&(
+                    bot_name.to_owned(),
+                    room.to_owned(),
+                    seq,
+                )) {
+                    deferred_retry_after = match deferred_retry_after {
+                        Some(cur) => Some(cur.min(lease_wait)),
+                        None => Some(lease_wait),
+                    };
+                }
+                advance_cursor_mem(shared, bot_name, room, seq);
+                cursor = seq;
+                dirty_cursor = true;
+                continue;
+            }
+
             // Flush any batched skipped cursors before taking action on a triggered event.
             if dirty_cursor {
                 if !shared.persist_state_and_status() {
@@ -4263,9 +4503,13 @@ async fn sync_bot_room(
                 && let Some(&until) = ctx.bot_cooldown_until.get(bot_name)
                 && let Some(rem) = until.checked_duration_since(Instant::now())
             {
+                let retry_after = match deferred_retry_after {
+                    Some(a) => Some(a.min(rem)),
+                    None => Some(rem),
+                };
                 return RoomSyncStatus {
                     more_pending: false,
-                    retry_after: Some(rem),
+                    retry_after,
                     unseeded: false,
                 };
             }
@@ -4319,27 +4563,92 @@ async fn sync_bot_room(
                 history: ctx.recent_context(bot_name, room, seq, spec.context_messages),
             };
 
-            let res = process_bot_event(shared, ctx, bot_name, spec, &event, shutdown_rx).await;
+            let res = Box::pin(process_bot_event(
+                shared,
+                ctx,
+                bot_name,
+                spec,
+                &event,
+                shutdown_rx,
+            ))
+            .await;
             match res.action {
                 EventAction::Advance => {
-                    if let Some(turn) = required_turn
-                        && let RequiredTurnSuppression::Suppress {
-                            attempts_override,
-                            expect_last_error,
-                        } = res.suppression
+                    if let RequiredTurnSuppression::Suppress {
+                        attempts_override,
+                        expect_last_error,
+                        probe_if_missing,
+                    } = res.suppression
                     {
-                        ctx.record_suppressed_required_turn(
-                            bot_name,
-                            room,
-                            seq,
-                            SuppressedTurnKey {
-                                attempts: attempts_override.unwrap_or(turn.attempts),
-                                max_retries: turn.max_retries,
-                                deadline: turn.deadline,
-                                has_last_error: expect_last_error.unwrap_or(turn.has_last_error),
-                                reason: SuppressionReason::Standard,
-                            },
-                        );
+                        if let Some(turn) = required_turn {
+                            ctx.record_suppressed_required_turn(
+                                bot_name,
+                                room,
+                                seq,
+                                SuppressedTurnKey {
+                                    attempts: attempts_override.unwrap_or(turn.attempts),
+                                    max_retries: turn.max_retries,
+                                    deadline: turn.deadline,
+                                    has_last_error: expect_last_error
+                                        .unwrap_or(turn.has_last_error),
+                                    reason: SuppressionReason::Standard,
+                                },
+                            );
+                        } else if use_required_status
+                            && ctx.supports_required_status
+                            && (attempts_override.is_some() || probe_if_missing)
+                            && let Ok(client) = ctx.client_ref()
+                        {
+                            // A retroactive `SetPolicy --require` may have turned `seq` into a
+                            // required turn after `RequiredStatus` ran; probe once so `Ignore` /
+                            // `Claim` rejection / `PermanentInputError` suppresses the exact turn.
+                            match client
+                                .call(Action::RequiredStatus {
+                                    room: room.to_owned(),
+                                    thread: None,
+                                    message: Some(seq),
+                                })
+                                .await
+                            {
+                                Ok(task) => {
+                                    if let Some(fresh) =
+                                        parse_single_required_task_for_actor(&task, &ctx.actor)
+                                    {
+                                        ctx.record_suppressed_required_turn(
+                                            bot_name,
+                                            room,
+                                            seq,
+                                            SuppressedTurnKey::from_turn(
+                                                fresh,
+                                                SuppressionReason::Standard,
+                                            ),
+                                        );
+                                    } else if let Some(claimed) =
+                                        parse_claimed_required_task_for_actor(&task, &ctx.actor)
+                                    {
+                                        ctx.record_suppressed_required_turn(
+                                            bot_name,
+                                            room,
+                                            seq,
+                                            SuppressedTurnKey {
+                                                attempts: attempts_override
+                                                    .unwrap_or(claimed.attempts),
+                                                max_retries: claimed.max_retries,
+                                                deadline: claimed.deadline,
+                                                has_last_error: expect_last_error.unwrap_or(true),
+                                                reason: SuppressionReason::Standard,
+                                            },
+                                        );
+                                    }
+                                }
+                                Err(err) if is_auth_rejection(&err) => {
+                                    ctx.auth_revoked = true;
+                                    pause_actor_bots(shared, &ctx.bots, &format!("{err:#}"), true);
+                                    return RoomSyncStatus::default();
+                                }
+                                Err(_) => {}
+                            }
+                        }
                     }
                     let persisted = advance_cursor(shared, bot_name, room, seq);
                     cursor = seq;
@@ -4479,6 +4788,7 @@ enum RequiredTurnSuppression {
     Suppress {
         attempts_override: Option<i64>,
         expect_last_error: Option<bool>,
+        probe_if_missing: bool,
     },
 }
 
@@ -4495,12 +4805,17 @@ impl ProcessResult {
         }
     }
 
-    fn advance_suppressed(attempts_override: Option<i64>, expect_last_error: Option<bool>) -> Self {
+    fn advance_suppressed(
+        attempts_override: Option<i64>,
+        expect_last_error: Option<bool>,
+        probe_if_missing: bool,
+    ) -> Self {
         Self {
             action: EventAction::Advance,
             suppression: RequiredTurnSuppression::Suppress {
                 attempts_override,
                 expect_last_error,
+                probe_if_missing,
             },
         }
     }
@@ -4555,7 +4870,7 @@ async fn process_bot_event(
                 Some(started.elapsed().as_millis() as u64),
                 Some(&msg),
             );
-            return ProcessResult::advance_suppressed(None, None);
+            return ProcessResult::advance_suppressed(None, None, true);
         }
         let paused = record_adapter_failure(shared, bot_name, spec, &msg);
         shared.logger.log(
@@ -4621,7 +4936,7 @@ async fn process_bot_event(
                             Instant::now() + Duration::from_secs(spec.cooldown_secs),
                         );
                     }
-                    return ProcessResult::advance_suppressed(None, None);
+                    return ProcessResult::advance_suppressed(None, None, false);
                 }
                 Err(err) => {
                     last_err = format!("{err:#}");
@@ -4797,7 +5112,7 @@ async fn process_bot_event(
                     Some(started.elapsed().as_millis() as u64),
                     Some(&err_str),
                 );
-                return ProcessResult::advance_suppressed(None, None);
+                return ProcessResult::advance_suppressed(None, None, true);
             }
             Err(err) => {
                 // Transient transport error before Claim succeeded -> hold cursor and retry soon.
@@ -5191,7 +5506,11 @@ async fn process_bot_event(
             // Relay records `last_error = "closed without reply; retry available"` when Finish
             // closes a required turn without reply; `RetryRequired` clears `last_error` to NULL,
             // which breaks suppression even when `--extend-deadline` is omitted.
-            ProcessResult::advance_suppressed(claimed_attempt, Some(true))
+            ProcessResult::advance_suppressed(
+                claimed_attempt,
+                Some(true),
+                claimed_attempt.is_some(),
+            )
         }
         None => {
             // Release permit promptly on failure or shutdown; on clean shutdown use `failed: false`
@@ -8443,6 +8762,747 @@ mod tests {
             "RetryRequired with extended deadline must append a new inbox record"
         );
         assert_ne!(after_retry[0]["delivery_id"], after_retry[1]["delivery_id"]);
+
+        relay.shutdown().await;
+    }
+
+    fn test_shared_runtime(home: &Home) -> Arc<SharedRuntime> {
+        Arc::new(SharedRuntime {
+            home: home.clone(),
+            secret_env: SecretEnv::default(),
+            ca_env: CaEnv::default(),
+            proxy_env: ProxyEnv::default(),
+            url_override: None,
+            http: net::http_client_builder_for_adapters(&CaEnv::default(), &ProxyEnv::default())
+                .unwrap()
+                .redirect(reqwest::redirect::Policy::none())
+                .build()
+                .unwrap(),
+            persist_lock: Mutex::new(()),
+            state_persist_failed: AtomicBool::new(false),
+            state: Mutex::new(BotDaemonState::default()),
+            status: Mutex::new(BotDaemonStatus {
+                running: true,
+                pid: std::process::id(),
+                started_at: now(),
+                updated_at: now(),
+                mode: "test".into(),
+                relay_url: String::new(),
+                bots: BTreeMap::new(),
+            }),
+            logger: DaemonLogger::new(home).unwrap(),
+            poll_interval: Duration::from_secs(1),
+            reconcile_interval: Duration::from_secs(30),
+        })
+    }
+
+    #[tokio::test]
+    async fn round11_startup_rooms_and_page2_required_ignore() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+
+        // --- R11B-1: Startup room `room-a` remains unseeded in `startup_rooms`, while a newly
+        // opened DM after the initial snapshot is NOT in `startup_rooms` and preserves `seq=1`.
+        admin
+            .call(Action::Create {
+                room: "room-a".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "room-a".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join {
+                room: "room-a".into(),
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Send {
+                room: "room-a".into(),
+                text: "old startup history".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+
+        let dm_wh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let dm_wh_hits_c = dm_wh_hits.clone();
+        let dm_wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dm_wh_url = format!("http://{}/dm", dm_wh_listener.local_addr().unwrap());
+        let dm_wh_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = dm_wh_listener.accept().await {
+                dm_wh_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"reply":"dm-ok"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut cfg = BotConfigFile::default();
+        cfg.bots.insert(
+            "latest-bot".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: Vec::new(),
+                exclude_rooms: vec![],
+                driver: BotDriver::Webhook {
+                    url: dm_wh_url,
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Latest,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 5,
+            },
+        );
+        let shared = test_shared_runtime(&relay.home);
+        let mut ctx = ActorContext::new(
+            "bot".into(),
+            Some(relay.home.local_client("bot").unwrap()),
+            vec![("latest-bot".into(), cfg.bots["latest-bot"].clone())],
+            None,
+            true,
+        );
+        ctx.refresh_relay_clock().await;
+        ctx.refresh_agents(true).await;
+        // Initial startup room snapshot captures `room-a` into `startup_rooms`, WITHOUT seeding it.
+        ctx.refresh_rooms(&shared).await.unwrap();
+        assert!(ctx.startup_rooms.contains("room-a"));
+
+        // Human opens a brand-new DM and sends `seq=1` while `room-a` is still unseeded!
+        let dm_room = admin
+            .call(Action::Dm {
+                peer: "bot".into(),
+                e2ee: false,
+            })
+            .await
+            .unwrap()["room"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        admin
+            .call(Action::Send {
+                room: dm_room.clone(),
+                text: "fresh first DM message".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        ctx.refresh_rooms(&shared).await.unwrap();
+        assert!(
+            ctx.startup_rooms.contains("room-a") && !ctx.startup_rooms.contains(&dm_room),
+            "new DM discovered after startup snapshot must NOT inherit startup fast-forward"
+        );
+        let (_s_tx, mut s_rx) = watch::channel(false);
+        let _ = sync_single_room(&shared, &mut ctx, &dm_room, &mut s_rx, true).await;
+        assert_eq!(
+            dm_wh_hits.load(Ordering::SeqCst),
+            1,
+            "StartMode::Latest must reply to new DM seq=1 even while sibling room-a is unseeded"
+        );
+        // Meanwhile seeding `room-a` still skips its pre-existing startup history and removes it.
+        let _ = sync_single_room(&shared, &mut ctx, "room-a", &mut s_rx, true).await;
+        assert_eq!(
+            dm_wh_hits.load(Ordering::SeqCst),
+            1,
+            "startup room-a pre-existing history must still be fast-forwarded"
+        );
+        assert!(!ctx.startup_rooms.contains("room-a"));
+        dm_wh_srv.abort();
+
+        // --- R11B-2: Page-2 `--require` message arriving DURING page-1 processing must be
+        // seen with exact `required_turn` (no duplicate Ignore re-claim).
+        admin
+            .call(Action::Create {
+                room: "r11p2".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "r11p2".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join {
+                room: "r11p2".into(),
+            })
+            .await
+            .unwrap();
+        // Seed exactly 32 messages on page 1: seq=1 mentions `@p2-reply` (triggering webhook which
+        // sends unmentioned `--require bot` seq=33 mid-page-1!) followed by 31 unmentioned human
+        // messages (seq=2..32).
+        let trigger_seq = admin
+            .call(Action::Send {
+                room: "r11p2".into(),
+                text: "@p2-reply trigger page 1".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        for i in 0..31 {
+            admin
+                .call(Action::Send {
+                    room: "r11p2".into(),
+                    text: format!("pad {i}"),
+                    parent: None,
+                    id: None,
+                    permit: None,
+                    link: None,
+                    attachment: None,
+                    ciphertext: None,
+                    epoch: None,
+                    responders: None,
+                    require_all: false,
+                    require: None,
+                    no_require: false,
+                    deadline: None,
+                    max_retries: None,
+                })
+                .await
+                .unwrap();
+        }
+
+        let seq33_holder = Arc::new(std::sync::Mutex::new(None::<i64>));
+        let seq33_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p2_wh_url = format!("http://{}/hook", wh_listener.local_addr().unwrap());
+        let admin_for_wh = relay.home.local_client("admin").unwrap();
+        let seq33_holder_c = seq33_holder.clone();
+        let seq33_hits_c = seq33_hits.clone();
+        let p2_wh_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = wh_listener.accept().await {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total = None;
+                loop {
+                    let n = stream.read(&mut chunk).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if expected_total.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        let head = String::from_utf8_lossy(&buf[..pos]);
+                        let cl = head
+                            .lines()
+                            .find_map(|l| {
+                                let (k, v) = l.split_once(':')?;
+                                k.eq_ignore_ascii_case("content-length")
+                                    .then(|| v.trim().parse::<usize>().ok())
+                                    .flatten()
+                            })
+                            .unwrap_or(0);
+                        expected_total = Some(pos + 4 + cl);
+                    }
+                    if let Some(t) = expected_total
+                        && buf.len() >= t
+                    {
+                        break;
+                    }
+                }
+                let body = buf
+                    .windows(4)
+                    .position(|w| w == b"\r\n\r\n")
+                    .map(|p| &buf[p + 4..])
+                    .unwrap_or(&[]);
+                let ev: Value = serde_json::from_slice(body).unwrap_or(Value::Null);
+                let seq = ev["seq"].as_i64().unwrap_or(0);
+                if seq == trigger_seq {
+                    let sent = admin_for_wh
+                        .call(Action::Send {
+                            room: "r11p2".into(),
+                            text: "page 2 required ignore".into(),
+                            parent: None,
+                            id: None,
+                            permit: None,
+                            link: None,
+                            attachment: None,
+                            ciphertext: None,
+                            epoch: None,
+                            responders: None,
+                            require_all: false,
+                            require: Some(vec!["bot".into()]),
+                            no_require: false,
+                            deadline: Some(300),
+                            max_retries: Some(3),
+                        })
+                        .await
+                        .unwrap();
+                    *seq33_holder_c.lock().unwrap() = sent["seq"].as_i64();
+                } else {
+                    seq33_hits_c.fetch_add(1, Ordering::SeqCst);
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut p2_cfg = BotConfigFile::default();
+        p2_cfg.bots.insert(
+            "p2-reply".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["r11p2".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Webhook {
+                    url: p2_wh_url,
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Mention,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 5,
+            },
+        );
+        let p2_shared = test_shared_runtime(&relay.home);
+        let mut p2_ctx = ActorContext::new(
+            "bot".into(),
+            Some(relay.home.local_client("bot").unwrap()),
+            vec![("p2-reply".into(), p2_cfg.bots["p2-reply"].clone())],
+            None,
+            true,
+        );
+        p2_ctx.refresh_relay_clock().await;
+        p2_ctx.refresh_agents(true).await;
+        p2_ctx.refresh_rooms(&p2_shared).await.unwrap();
+        let _ = sync_single_room(&p2_shared, &mut p2_ctx, "r11p2", &mut s_rx, true).await;
+        // Second sync (simulating incoming Message push / reconcile) must NOT re-claim seq=33!
+        let _ = sync_single_room(&p2_shared, &mut p2_ctx, "r11p2", &mut s_rx, true).await;
+        assert!(seq33_holder.lock().unwrap().is_some());
+        assert_eq!(
+            seq33_hits.load(Ordering::SeqCst),
+            1,
+            "page-2 required Ignore must be suppressed on first pass without consuming attempt 2"
+        );
+        p2_wh_srv.abort();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn round11_claimed_lease_timer_and_polling_backoff() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+        let (_s_tx, mut s_rx) = watch::channel(false);
+
+        // --- R11B-3: `ClaimedLeasePending` retry timer survives subsequent room messages!
+        admin
+            .call(Action::Create {
+                room: "r11lease".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Invite {
+                room: "r11lease".into(),
+                peer: "bot".into(),
+            })
+            .await
+            .unwrap();
+        bot_client
+            .call(Action::Join {
+                room: "r11lease".into(),
+            })
+            .await
+            .unwrap();
+        let seq_claimed = admin
+            .call(Action::Send {
+                room: "r11lease".into(),
+                text: "claimed lease turn".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: Some(vec!["bot".into()]),
+                no_require: false,
+                deadline: Some(300),
+                max_retries: Some(3),
+            })
+            .await
+            .unwrap()["seq"]
+            .as_i64()
+            .unwrap();
+        let _lease = bot_client
+            .call(Action::Claim {
+                room: "r11lease".into(),
+                parent: seq_claimed,
+                kind: "reply".into(),
+            })
+            .await
+            .unwrap();
+        admin
+            .call(Action::Send {
+                room: "r11lease".into(),
+                text: "later normal message".into(),
+                parent: None,
+                id: None,
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        let lease_wh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let lease_wh_hits_c = lease_wh_hits.clone();
+        let lease_wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let lease_wh_url = format!("http://{}/lease", lease_wh_listener.local_addr().unwrap());
+        let lease_wh_srv = tokio::spawn(async move {
+            while let Ok((mut s, _)) = lease_wh_listener.accept().await {
+                lease_wh_hits_c.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 8192];
+                let _ = s.read(&mut buf).await;
+                let body = r#"{"reply":"replied-normal"}"#;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = s.write_all(resp.as_bytes()).await;
+            }
+        });
+        let mut lease_cfg = BotConfigFile::default();
+        lease_cfg.bots.insert(
+            "lease-bot".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: vec!["r11lease".into()],
+                exclude_rooms: vec![],
+                driver: BotDriver::Webhook {
+                    url: lease_wh_url,
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: BTreeMap::new(),
+                },
+                reply_mode: Some(ReplyMode::Reply),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Beginning,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 5,
+            },
+        );
+        let lease_shared = test_shared_runtime(&relay.home);
+        let mut lease_ctx = ActorContext::new(
+            "bot".into(),
+            Some(relay.home.local_client("bot").unwrap()),
+            vec![("lease-bot".into(), lease_cfg.bots["lease-bot"].clone())],
+            None,
+            true,
+        );
+        lease_ctx.refresh_relay_clock().await;
+        lease_ctx.refresh_agents(true).await;
+        lease_ctx.refresh_rooms(&lease_shared).await.unwrap();
+        let lease_st =
+            sync_single_room(&lease_shared, &mut lease_ctx, "r11lease", &mut s_rx, true).await;
+        assert_eq!(
+            lease_wh_hits.load(Ordering::SeqCst),
+            1,
+            "normal subsequent message must still be replied to without calling doomed Claim on claimed seq"
+        );
+        assert!(
+            lease_st
+                .retry_after
+                .is_some_and(|d| d >= Duration::from_secs(5) && d <= Duration::from_secs(125)),
+            "claimed lease wake timer must remain armed across subsequent room messages, got {:?}",
+            lease_st.retry_after
+        );
+        assert!(
+            !lease_ctx.suppressed_required_turns.contains_key(&(
+                "lease-bot".into(),
+                "r11lease".into(),
+                seq_claimed
+            )),
+            "open claimed lease must NOT be falsely suppressed"
+        );
+        lease_wh_srv.abort();
+
+        // --- R11B-4: `polling_only` error/rate-limit backoff must NOT clamp down to `poll_interval_ms`!
+        let mock_dir = tempfile::tempdir().unwrap();
+        let mock_home = Home(mock_dir.path().join("home"));
+        mock_home.prepare().unwrap();
+        let mock_relay_id = Identity::generate();
+        let mock_bot_id = Identity::generate();
+        let mock_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = mock_listener.local_addr().unwrap();
+        home::save(
+            &mock_home.path("endpoint.json"),
+            &serde_json::to_vec(&Endpoint {
+                url: format!("http://{mock_addr}"),
+                relay: mock_relay_id.public(),
+            })
+            .unwrap(),
+            true,
+        )
+        .unwrap();
+        home::save(
+            &mock_home.identity_path("bot").unwrap(),
+            &serde_json::to_vec(&mock_bot_id).unwrap(),
+            true,
+        )
+        .unwrap();
+        let rooms_attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let rooms_attempts_c = rooms_attempts.clone();
+        let mock_relay_bytes = serde_json::to_vec(&mock_relay_id).unwrap();
+        let mock_srv = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = mock_listener.accept().await {
+                let rooms_attempts_conn = rooms_attempts_c.clone();
+                let relay_id_conn: Identity = serde_json::from_slice(&mock_relay_bytes).unwrap();
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut expected_total = None;
+                    loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                        if expected_total.is_none()
+                            && let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n")
+                        {
+                            let head = String::from_utf8_lossy(&raw[..pos]);
+                            let cl = head
+                                .lines()
+                                .find_map(|l| {
+                                    let (k, v) = l.split_once(':')?;
+                                    k.eq_ignore_ascii_case("content-length")
+                                        .then(|| v.trim().parse::<usize>().ok())
+                                        .flatten()
+                                })
+                                .unwrap_or(0);
+                            expected_total = Some(pos + 4 + cl);
+                        }
+                        if let Some(t) = expected_total
+                            && raw.len() >= t
+                        {
+                            break;
+                        }
+                    }
+                    if raw.is_empty() {
+                        return;
+                    }
+                    let header_end = raw
+                        .windows(4)
+                        .position(|w| w == b"\r\n\r\n")
+                        .map(|p| p + 4)
+                        .unwrap_or(raw.len());
+                    let head = String::from_utf8_lossy(&raw[..header_end]);
+                    if head.starts_with("GET /v1/events") || head.starts_with("GET /v1/ws") {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    }
+                    let body = &raw[header_end..];
+                    let Ok(pkt) = serde_json::from_slice::<horon_network_crypto::Packet>(body)
+                    else {
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                            .await;
+                        return;
+                    };
+                    let Ok((_, plain, session)) = horon_network_crypto::accept(&relay_id_conn, pkt)
+                    else {
+                        return;
+                    };
+                    let req: horon_network_core::Request = serde_json::from_slice(&plain).unwrap();
+                    let resp_json = match req.action {
+                        Action::Status { .. } => {
+                            serde_json::json!({"result": {"human": false, "time": now(), "schema_version": 4}})
+                        }
+                        Action::Agents { .. } => {
+                            serde_json::json!({"result": [{"id": "bot", "human": false}]})
+                        }
+                        Action::Rooms => {
+                            rooms_attempts_conn.fetch_add(1, Ordering::SeqCst);
+                            serde_json::json!({"error": "rate limit exceeded", "retryable": false})
+                        }
+                        _ => serde_json::json!({"result": []}),
+                    };
+                    let reply = session
+                        .reply(&serde_json::to_vec(&resp_json).unwrap())
+                        .unwrap();
+                    let hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        reply.len()
+                    );
+                    let _ = stream.write_all(hdr.as_bytes()).await;
+                    let _ = stream.write_all(&reply).await;
+                });
+            }
+        });
+        let mut poll_cfg = BotConfigFile {
+            poll_interval_ms: Some(250),
+            ..BotConfigFile::default()
+        };
+        poll_cfg.bots.insert(
+            "poll-bot".into(),
+            BotSpec {
+                enabled: true,
+                actor: "bot".into(),
+                rooms: Vec::new(),
+                exclude_rooms: vec![],
+                driver: BotDriver::Inbox {
+                    path: mock_home.path("inbox").join("poll.jsonl"),
+                    wake_command: None,
+                    wake_args: vec![],
+                    wake_env: vec![],
+                },
+                reply_mode: Some(ReplyMode::Notify),
+                trigger: TriggerMode::Human,
+                start_mode: StartMode::Latest,
+                system_prompt: None,
+                context_messages: 4,
+                timeout_secs: 5,
+                max_retries: 0,
+                retry_backoff_secs: 1,
+                cooldown_secs: 0,
+                max_consecutive_failures: 5,
+            },
+        );
+        home::save(
+            &mock_home.path("bots.json"),
+            &serde_json::to_vec_pretty(&poll_cfg).unwrap(),
+            true,
+        )
+        .unwrap();
+        let (poll_tx, poll_rx) = watch::channel(false);
+        let poll_home_c = mock_home.clone();
+        let poll_daemon = tokio::spawn(async move {
+            run_daemon_with_shutdown(
+                &poll_home_c,
+                RunOptions {
+                    config_path: None,
+                    once: false,
+                },
+                poll_rx,
+            )
+            .await
+        });
+        for _ in 0..100 {
+            if rooms_attempts.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(
+            rooms_attempts.load(Ordering::SeqCst),
+            1,
+            "polling_only daemon must reach initial Action::Rooms attempt"
+        );
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        poll_tx.send_replace(true);
+        poll_daemon.await.unwrap().unwrap();
+        mock_srv.abort();
+        let attempts = rooms_attempts.load(Ordering::SeqCst);
+        assert_eq!(
+            attempts, 1,
+            "polling_only rate-limit backoff must wait 10s instead of clamping to 250ms poll_interval (saw {attempts} Rooms attempts in 1.2s)"
+        );
 
         relay.shutdown().await;
     }

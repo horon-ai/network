@@ -232,6 +232,33 @@ impl RpcSocketAttachment {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SweepAlarmDecision {
+    /// Existing alarm is in the future and already fires on or before `target_ms`.
+    Keep,
+    /// No alarm exists, or existing alarm is further in the future than `target_ms`.
+    SetDelay(u64),
+    /// Existing alarm is overdue (`ts <= now_ms`) waiting for DO dispatch jitter; sweep
+    /// immediately and reschedule for the minimum of remaining socket TTLs and `delay_secs`.
+    SweepNowAndReschedule,
+}
+
+#[must_use]
+pub fn plan_sweep_alarm_update(
+    existing_ms: Option<i64>,
+    now_ms: i64,
+    requested_delay_secs: u64,
+) -> SweepAlarmDecision {
+    let delay_secs = requested_delay_secs.max(1);
+    let target_ms = now_ms.saturating_add((delay_secs as i64).saturating_mul(1000));
+    match existing_ms {
+        None => SweepAlarmDecision::SetDelay(delay_secs),
+        Some(ts) if ts <= now_ms => SweepAlarmDecision::SweepNowAndReschedule,
+        Some(ts) if ts > target_ms => SweepAlarmDecision::SetDelay(delay_secs),
+        Some(_) => SweepAlarmDecision::Keep,
+    }
+}
+
 /// Computes the earliest remaining alarm delay (in seconds) needed to sweep surviving
 /// unauthenticated `/v1/events` or any surviving `/v1/ws` sockets. Authenticated `/v1/events`
 /// sockets hibernate indefinitely and never require an alarm.
@@ -1506,6 +1533,30 @@ mod tests {
         assert_eq!(
             next_sweep_alarm_delay_secs(&mixed_ev, &authed_rpc, now + 10),
             Some((UNAUTH_SOCKET_TTL_SECS + 1 - 5) as u64)
+        );
+
+        // R11A-2: Overdue alarm (`ts <= now_ms` during DO alarm dispatch jitter) must sweep now
+        // and reschedule instead of silently overwriting with a +181s delay.
+        let now_ms = 1_700_001_016_200i64;
+        assert_eq!(
+            plan_sweep_alarm_update(Some(1_700_001_016_000), now_ms, 181),
+            SweepAlarmDecision::SweepNowAndReschedule
+        );
+        assert_eq!(
+            plan_sweep_alarm_update(Some(now_ms), now_ms, 181),
+            SweepAlarmDecision::SweepNowAndReschedule
+        );
+        assert_eq!(
+            plan_sweep_alarm_update(Some(now_ms + 5_000), now_ms, 181),
+            SweepAlarmDecision::Keep
+        );
+        assert_eq!(
+            plan_sweep_alarm_update(Some(now_ms + 181_000), now_ms, 16),
+            SweepAlarmDecision::SetDelay(16)
+        );
+        assert_eq!(
+            plan_sweep_alarm_update(None, now_ms, 181),
+            SweepAlarmDecision::SetDelay(181)
         );
     }
 }

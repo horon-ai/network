@@ -300,7 +300,10 @@ fn emit_post_events(
             }
         }
         PostAction::Revoke { id } => {
-            // Preserve persisted SQLite filters so a later Rekey keeps mute/block rules aligned.
+            // Match SQLite `DELETE FROM filters WHERE actor=?1` while preserving filters set by peers.
+            if let Ok(mut map) = filters.lock() {
+                map.retain(|(a, _), _| a != &id);
+            }
             let _ = tx.send(RelayEvent::ActorKeyChanged {
                 actor: id,
                 reason: "revoked",
@@ -564,7 +567,7 @@ async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCo
             Ok(v) if v.get("error").is_some() => (json!({"error": v}), Some(req_actor), false),
             Ok(v) => (json!({"result": v}), Some(req_actor), false),
             Err(e) => {
-                let retry = e.is::<horon_network_core::Deferred>();
+                let retry = is_retryable_store_error(&e);
                 let msg = e.to_string();
                 let is_sqlite_err = e.chain().any(|cause| cause.is::<rusqlite::Error>());
                 let auth_ok = pre_auth_valid
@@ -771,7 +774,7 @@ async fn authenticate_event_handshake(
                 )
             }
             Err(e) => {
-                let retryable = e.is::<horon_network_core::Deferred>();
+                let retryable = is_retryable_store_error(&e);
                 (
                     json!({"error": e.to_string(), "retryable": retryable}),
                     if retryable { Some(Err(())) } else { None },
@@ -789,6 +792,23 @@ async fn authenticate_event_handshake(
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
     .map_err(|_| StatusCode::BAD_REQUEST)
+}
+
+fn is_retryable_store_error(err: &anyhow::Error) -> bool {
+    err.is::<horon_network_core::Deferred>()
+        || err.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(
+                    rusqlite::ffi::Error {
+                        code: rusqlite::ErrorCode::DatabaseBusy
+                            | rusqlite::ErrorCode::DatabaseLocked,
+                        ..
+                    },
+                    _
+                ))
+            )
+        })
 }
 
 fn seal_push_event(key: &[u8; 32], event: &RelayPushEvent) -> Result<Vec<u8>> {

@@ -16,11 +16,11 @@ use crate::{
     events_wire::{
         EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_WS_TAG, EventHandshakeOutcome,
         EventSocketAttachment, MAX_EVENT_SOCKETS_PER_ACTOR, MAX_RPC_SOCKETS_PER_ACTOR, RPC_WS_TAG,
-        RpcPushHint, RpcSocketAttachment, SocketDirective, UNAUTH_SOCKET_TTL_SECS,
-        WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED, authenticate_event_packet,
-        evaluate_event_admission, evaluate_rpc_admission, handle_rpc_packet_with_push,
-        plan_event_directives, plan_rpc_revocation_closes, select_excess_actor_sockets,
-        select_excess_rpc_actor_sockets,
+        RpcPushHint, RpcSocketAttachment, SocketDirective, SweepAlarmDecision,
+        UNAUTH_SOCKET_TTL_SECS, WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED,
+        authenticate_event_packet, evaluate_event_admission, evaluate_rpc_admission,
+        handle_rpc_packet_with_push, plan_event_directives, plan_rpc_revocation_closes,
+        plan_sweep_alarm_update, select_excess_actor_sockets, select_excess_rpc_actor_sockets,
     },
     protocol::{AuditEvent, MAX_PACKET},
     sql_db::DoSqlDb,
@@ -329,13 +329,26 @@ impl RelayObject {
 
     async fn ensure_sweep_alarm(&self, delay_secs: u64) {
         let storage = self.state.storage();
-        let now_ms = now_secs().saturating_mul(1000);
+        let now = now_secs();
+        let now_ms = now.saturating_mul(1000);
         let delay_secs = delay_secs.max(1);
-        let target_ms = now_ms.saturating_add((delay_secs as i64).saturating_mul(1000));
         let existing = storage.get_alarm().await.ok().flatten();
-        if existing.is_none_or(|ts| ts <= now_ms || ts > target_ms) {
-            let delay = std::time::Duration::from_secs(delay_secs);
-            let _ = storage.set_alarm(delay).await;
+        match plan_sweep_alarm_update(existing, now_ms, delay_secs) {
+            SweepAlarmDecision::Keep => {}
+            SweepAlarmDecision::SetDelay(secs) => {
+                let _ = storage
+                    .set_alarm(std::time::Duration::from_secs(secs))
+                    .await;
+            }
+            SweepAlarmDecision::SweepNowAndReschedule => {
+                let next_delay = self.sweep_expired_sockets(now);
+                let final_delay = next_delay
+                    .map_or(delay_secs, |rem| rem.min(delay_secs))
+                    .max(1);
+                let _ = storage
+                    .set_alarm(std::time::Duration::from_secs(final_delay))
+                    .await;
+            }
         }
     }
 
