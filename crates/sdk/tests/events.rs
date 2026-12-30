@@ -1890,3 +1890,371 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
 
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn round8_rpc_cap_busy_bot_ws_session_init_cleanup_and_e2ee_future_epoch_dup() {
+    use futures_util::{SinkExt, StreamExt};
+    use horon_network_crypto::request;
+    use horon_network_sdk::{Request, ServeOptions, serve_with_options};
+    use tokio_tungstenite::{connect_async, tungstenite::Message};
+
+    // R8B-4: serve_with_options init failure after binding control_bind must clean up control
+    // listener immediately instead of leaking a zombie server bound to the port.
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("init-fail.db");
+        let relay_id = Identity::generate();
+        let admin_id = Identity::generate();
+        let store = Store::init(&db_path, [5u8; 32], &admin_id.public().fingerprint()).unwrap();
+
+        let main_probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let main_addr = main_probe.local_addr().unwrap();
+        drop(main_probe);
+        let ctrl_probe = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl_addr = ctrl_probe.local_addr().unwrap();
+        drop(ctrl_probe);
+
+        // Point ready_file at an existing directory so write_ready_file fails AFTER control_bind
+        // has already been bound and spawned.
+        let bad_ready = dir.path().join("ready-is-dir");
+        std::fs::create_dir(&bad_ready).unwrap();
+
+        let mut opts = ServeOptions::new(main_addr);
+        opts.control_bind = Some(ctrl_addr);
+        opts.ready_file = Some(bad_ready);
+        opts.db_path = Some(db_path);
+        assert!(
+            serve_with_options(store, relay_id, opts).await.is_err(),
+            "serve_with_options must fail when ready_file is a directory"
+        );
+        // Yield briefly so the aborted control task drops its TcpListener.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            StdTcpListener::bind(ctrl_addr).is_ok(),
+            "control_bind port must be freed immediately on init failure (no zombie task)"
+        );
+    }
+
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    let busy_id = Identity::generate();
+    let other_id = Identity::generate();
+    for (name, id) in [("busy-bot", &busy_id), ("other-bot", &other_id)] {
+        admin
+            .call(Action::Register {
+                id: name.into(),
+                fingerprint: id.public().fingerprint(),
+                human: false,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+    for room in ["restricted", "open"] {
+        admin
+            .call(Action::Create {
+                room: room.into(),
+                e2ee: false,
+                responders: if room == "restricted" {
+                    Some(vec!["other-bot".into()])
+                } else {
+                    None
+                },
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            })
+            .await
+            .unwrap();
+        for peer in ["busy-bot", "other-bot"] {
+            admin
+                .call(Action::Invite {
+                    room: room.into(),
+                    peer: peer.into(),
+                })
+                .await
+                .unwrap();
+        }
+    }
+    let clone_id = |id: &Identity| -> Identity {
+        serde_json::from_slice(&serde_json::to_vec(id).unwrap()).unwrap()
+    };
+    let http_ep = Endpoint {
+        url: format!("http://{}", relay.addr),
+        relay: relay.relay_pub.clone(),
+    };
+    let busy_ws_ep = Endpoint {
+        url: format!("ws://{}", relay.addr),
+        relay: relay.relay_pub.clone(),
+    };
+    let busy_ws = Client::new(busy_ws_ep.clone(), "busy-bot".into(), clone_id(&busy_id)).unwrap();
+    let other_http = Client::new(http_ep, "other-bot".into(), clone_id(&other_id)).unwrap();
+    for room in ["restricted", "open"] {
+        busy_ws
+            .call(Action::Join { room: room.into() })
+            .await
+            .unwrap();
+        other_http
+            .call(Action::Join { room: room.into() })
+            .await
+            .unwrap();
+    }
+
+    let denied_seq = admin
+        .call(Action::Send {
+            room: "restricted".into(),
+            text: "only other-bot allowed".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let open_seq = admin
+        .call(Action::Send {
+            room: "open".into(),
+            text: "anyone allowed".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // R8A-5: Fresh ws:// Client for `busy-bot` hitting reply-policy denial on its VERY FIRST RPC
+    // must NOT be classified as unauthenticated (`Close 4003`); the immediately following
+    // non-idempotent `Action::Claim` on the same cached socket must succeed.
+    let fresh_busy_ws = Client::new(busy_ws_ep, "busy-bot".into(), clone_id(&busy_id)).unwrap();
+    let policy_err = fresh_busy_ws
+        .call(Action::Claim {
+            room: "restricted".into(),
+            parent: denied_seq,
+            kind: "reply".into(),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        policy_err.to_string().contains("busy-bot"),
+        "expected reply-policy denial naming busy-bot, got: {policy_err}"
+    );
+    let open_lease = fresh_busy_ws
+        .call(Action::Claim {
+            room: "open".into(),
+            parent: open_seq,
+            kind: "reply".into(),
+        })
+        .await
+        .expect("busy-bot reply-policy denial must not close /v1/ws with 4003");
+    assert!(open_lease["permit"].as_str().is_some());
+    drop(fresh_busy_ws);
+    drop(busy_ws);
+
+    // R8B-5: Local relay /v1/ws enforces per-actor cap (8 sockets); 9th socket receives its first
+    // RPC reply and is then closed with 1013 while another actor can still connect.
+    let ws_url = format!("ws://{}/v1/ws", relay.addr);
+    let mut held_sockets = Vec::new();
+    for i in 0..8usize {
+        let (mut ws, _) = connect_async(&ws_url).await.unwrap();
+        let req_bytes = serde_json::to_vec(&Request {
+            actor: "busy-bot".into(),
+            nonce: format!("{:064x}", 9000 + i),
+            time: horon_network_sdk::now(),
+            action: Action::Status { room: None },
+        })
+        .unwrap();
+        let (pkt, _) = request(&busy_id, &relay.relay_pub, &req_bytes).unwrap();
+        ws.send(Message::Binary(serde_json::to_vec(&pkt).unwrap().into()))
+            .await
+            .unwrap();
+        let reply = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(reply, Message::Binary(_)));
+        held_sockets.push(ws);
+    }
+    let (mut ninth_ws, _) = connect_async(&ws_url).await.unwrap();
+    let req9 = serde_json::to_vec(&Request {
+        actor: "busy-bot".into(),
+        nonce: format!("{:064x}", 9099usize),
+        time: horon_network_sdk::now(),
+        action: Action::Status { room: None },
+    })
+    .unwrap();
+    let (pkt9, _) = request(&busy_id, &relay.relay_pub, &req9).unwrap();
+    ninth_ws
+        .send(Message::Binary(serde_json::to_vec(&pkt9).unwrap().into()))
+        .await
+        .unwrap();
+    // First frame is the sealed reply for the executed RPC; second frame MUST be Close(1013).
+    let ninth_reply = tokio::time::timeout(Duration::from_secs(2), ninth_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(ninth_reply, Message::Binary(_)));
+    let ninth_close = tokio::time::timeout(Duration::from_secs(2), ninth_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(ninth_close, Message::Close(Some(ref cf)) if u16::from(cf.code) == 1013),
+        "9th /v1/ws socket for same actor must close with 1013, got: {ninth_close:?}"
+    );
+    // Sibling actor `other-bot` is unaffected and can still authenticate over /v1/ws.
+    let (mut other_ws, _) = connect_async(&ws_url).await.unwrap();
+    let req_other = serde_json::to_vec(&Request {
+        actor: "other-bot".into(),
+        nonce: format!("{:064x}", 9100usize),
+        time: horon_network_sdk::now(),
+        action: Action::Status { room: None },
+    })
+    .unwrap();
+    let (pkt_other, _) = request(&other_id, &relay.relay_pub, &req_other).unwrap();
+    other_ws
+        .send(Message::Binary(
+            serde_json::to_vec(&pkt_other).unwrap().into(),
+        ))
+        .await
+        .unwrap();
+    let other_reply = tokio::time::timeout(Duration::from_secs(2), other_ws.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(matches!(other_reply, Message::Binary(_)));
+    drop(held_sockets);
+    drop(other_ws);
+
+    // R8A-6: E2EE cross-epoch duplicate hint when `old_epoch > send_epoch` (stale client cached
+    // epoch 1, another client committed same `id` at epoch 2, stale client retries same `id`).
+    admin
+        .call(Action::Create {
+            room: "r8e2ee".into(),
+            e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "r8e2ee".into(),
+            peer: "other-bot".into(),
+        })
+        .await
+        .unwrap();
+    other_http
+        .call(Action::Join {
+            room: "r8e2ee".into(),
+        })
+        .await
+        .unwrap();
+    admin.sync_room_keys("r8e2ee").await.unwrap();
+    // Stale client A caches epoch 1 key by sending an initial message.
+    let stale_admin = relay.admin_client();
+    stale_admin
+        .call(Action::Send {
+            room: "r8e2ee".into(),
+            text: "warmup epoch 1".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    // Remove other-bot -> bumps room epoch to 2; fresh admin syncs keys and commits `dup_ep2_id`.
+    admin
+        .call(Action::Role {
+            room: "r8e2ee".into(),
+            peer: "other-bot".into(),
+            role: "remove".into(),
+        })
+        .await
+        .unwrap();
+    admin.sync_room_keys("r8e2ee").await.unwrap();
+    let committed = admin
+        .call(Action::Send {
+            room: "r8e2ee".into(),
+            text: "cross epoch body".into(),
+            parent: None,
+            id: Some("dup_ep2_id".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    // Stale client (still holding epoch 1 cached) retries same `id` + text -> must resolve as
+    // duplicate at epoch 2 (`old_epoch > send_epoch`) instead of failing with Rejected!
+    let retried = stale_admin
+        .call(Action::Send {
+            room: "r8e2ee".into(),
+            text: "cross epoch body".into(),
+            parent: None,
+            id: Some("dup_ep2_id".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .expect("stale epoch-1 client must resolve duplicate committed at epoch 2");
+    assert_eq!(retried["seq"], committed["seq"]);
+    assert_eq!(retried["duplicate"], true);
+
+    relay.shutdown().await;
+}

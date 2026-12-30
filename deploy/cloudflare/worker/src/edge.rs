@@ -281,8 +281,8 @@ impl RelayObject {
             .any(|tag| tag == EVENTS_WS_TAG)
     }
 
-    fn sweep_stale_unauth_sockets(&self, now: i64) -> bool {
-        let mut has_fresh_unauth = false;
+    fn sweep_expired_sockets(&self, now: i64) -> Option<u64> {
+        let mut next_delay: Option<u64> = None;
         for ws in self.state.get_websockets() {
             if self.is_events_socket(&ws) {
                 match ws
@@ -296,10 +296,11 @@ impl RelayObject {
                     Some(att) if att.is_stale_unauthenticated(now) => {
                         let _ = ws.close(Some(1008), Some("authentication timeout"));
                     }
-                    Some(att) if !att.authenticated => {
-                        has_fresh_unauth = true;
+                    Some(att) => {
+                        if let Some(rem) = att.remaining_unauth_secs(now) {
+                            next_delay = Some(next_delay.map_or(rem, |cur| cur.min(rem)));
+                        }
                     }
-                    Some(_) => {}
                 }
             } else {
                 match ws
@@ -316,20 +317,20 @@ impl RelayObject {
                     Some(att) if att.is_idle_expired(now) => {
                         let _ = ws.close(Some(1000), Some("idle timeout"));
                     }
-                    Some(att) if !att.authenticated => {
-                        has_fresh_unauth = true;
+                    Some(att) => {
+                        let rem = att.remaining_ttl_secs(now);
+                        next_delay = Some(next_delay.map_or(rem, |cur| cur.min(rem)));
                     }
-                    Some(_) => {}
                 }
             }
         }
-        has_fresh_unauth
+        next_delay
     }
 
-    async fn ensure_unauth_sweep_alarm(&self) {
+    async fn ensure_sweep_alarm(&self, delay_secs: u64) {
         let storage = self.state.storage();
         let now_ms = now_secs().saturating_mul(1000);
-        let delay_secs = UNAUTH_SOCKET_TTL_SECS as u64 + 1;
+        let delay_secs = delay_secs.max(1);
         let target_ms = now_ms.saturating_add((delay_secs as i64).saturating_mul(1000));
         let existing = storage.get_alarm().await.ok().flatten();
         if existing.is_none_or(|ts| ts <= now_ms || ts > target_ms) {
@@ -482,7 +483,8 @@ impl DurableObject for RelayObject {
                         500,
                     )?);
                 }
-                self.ensure_unauth_sweep_alarm().await;
+                self.ensure_sweep_alarm(UNAUTH_SOCKET_TTL_SECS as u64 + 1)
+                    .await;
                 Response::from_websocket(pair.client)
             }
             (Method::Get, "/v1/events") => {
@@ -532,7 +534,8 @@ impl DurableObject for RelayObject {
                         500,
                     )?);
                 }
-                self.ensure_unauth_sweep_alarm().await;
+                self.ensure_sweep_alarm(UNAUTH_SOCKET_TTL_SECS as u64 + 1)
+                    .await;
                 Response::from_websocket(pair.client)
             }
             (Method::Post, INTERNAL_MAINTENANCE_PATH) => {
@@ -540,7 +543,9 @@ impl DurableObject for RelayObject {
                     return with_security_headers(Response::error("forbidden", 403)?);
                 }
                 let now = now_secs();
-                let _ = self.sweep_stale_unauth_sockets(now);
+                if let Some(delay_secs) = self.sweep_expired_sockets(now) {
+                    self.ensure_sweep_alarm(delay_secs).await;
+                }
                 let secrets = match self.ensure_ready() {
                     Ok(s) => s,
                     Err(_) => {
@@ -706,6 +711,10 @@ impl DurableObject for RelayObject {
             let _ = ws.close(Some(1008), Some("authentication timeout"));
             return Ok(());
         }
+        if rpc_att.is_idle_expired(now) {
+            let _ = ws.close(Some(1000), Some("idle timeout"));
+            return Ok(());
+        }
         let bytes = match message {
             WebSocketIncomingMessage::Binary(b) => b,
             WebSocketIncomingMessage::String(_) => {
@@ -720,6 +729,7 @@ impl DurableObject for RelayObject {
         match self.process_packet(&bytes) {
             Ok((reply, event, push_hint)) => {
                 let mut actor_mismatch = false;
+                let mut schedule_rpc_idle_alarm = false;
                 if let Some(ref ev) = event {
                     if rpc_att.authenticated {
                         if rpc_att.actor.as_deref() != Some(ev.actor.as_str()) {
@@ -728,6 +738,7 @@ impl DurableObject for RelayObject {
                             let mut refreshed = rpc_att.clone();
                             refreshed.last_active_at = now;
                             let _ = ws.serialize_attachment(refreshed);
+                            schedule_rpc_idle_alarm = true;
                         }
                     } else {
                         let existing_rpc: Vec<WebSocket> = self
@@ -756,15 +767,22 @@ impl DurableObject for RelayObject {
                             ev.actor.clone(),
                             now,
                         ));
+                        schedule_rpc_idle_alarm = true;
                     }
                 }
-                self.notify_event_subscribers(&push_hint);
                 if ws.send_with_bytes(&reply).is_err() {
                     let _ = ws.close(Some(1011), Some("reply delivery failed"));
                 } else if actor_mismatch {
                     let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("actor mismatch"));
                 } else if !rpc_att.authenticated && event.is_none() {
                     let _ = ws.close(Some(WS_CLOSE_UNAUTHORIZED), Some("unauthorized"));
+                }
+                // Notify/revoke subscribers AFTER delivering this RPC's own reply so self-Rekey
+                // or self-Revoke does not close the caller's socket before sending the response.
+                self.notify_event_subscribers(&push_hint);
+                if schedule_rpc_idle_alarm {
+                    self.ensure_sweep_alarm(crate::events_wire::RPC_IDLE_TTL_SECS as u64 + 1)
+                        .await;
                 }
                 emit_audit_event(&self.env, event).await;
             }
@@ -777,8 +795,8 @@ impl DurableObject for RelayObject {
 
     async fn alarm(&self) -> Result<Response> {
         let now = now_secs();
-        if self.sweep_stale_unauth_sockets(now) {
-            let delay = std::time::Duration::from_secs(UNAUTH_SOCKET_TTL_SECS as u64 + 1);
+        if let Some(delay_secs) = self.sweep_expired_sockets(now) {
+            let delay = std::time::Duration::from_secs(delay_secs);
             let _ = self.state.storage().set_alarm(delay).await;
         }
         Response::ok("ok")

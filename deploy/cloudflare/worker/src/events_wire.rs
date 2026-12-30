@@ -45,6 +45,8 @@ pub const MAX_RPC_SOCKETS_PER_ACTOR: usize = 8;
 pub const RPC_IDLE_TTL_SECS: i64 = 180;
 /// Unauthenticated sockets older than this many seconds are evicted (including via DO alarm).
 pub const UNAUTH_SOCKET_TTL_SECS: i64 = 15;
+/// Stay strictly below Cloudflare Durable Object SQLite's 100 bind-parameter per-query cap.
+const SQLITE_MAX_BIND_PARAMS: usize = 96;
 
 /// Metadata-only push notification matching `horon_network_sdk::RelayPushEvent`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -131,6 +133,15 @@ impl EventSocketAttachment {
         !self.authenticated && now_secs.saturating_sub(self.connected_at) > UNAUTH_SOCKET_TTL_SECS
     }
 
+    #[must_use]
+    pub fn remaining_unauth_secs(&self, now_secs: i64) -> Option<u64> {
+        if self.authenticated {
+            return None;
+        }
+        let expires_at = self.connected_at.saturating_add(UNAUTH_SOCKET_TTL_SECS + 1);
+        Some(expires_at.saturating_sub(now_secs).max(1) as u64)
+    }
+
     pub fn decode_push_key(&self) -> Result<Zeroizing<[u8; 32]>> {
         ensure!(self.authenticated, "socket is not authenticated");
         let raw_hex = self
@@ -185,6 +196,15 @@ impl RpcSocketAttachment {
     }
 
     #[must_use]
+    pub fn remaining_unauth_secs(&self, now_secs: i64) -> Option<u64> {
+        if self.authenticated {
+            return None;
+        }
+        let expires_at = self.connected_at.saturating_add(UNAUTH_SOCKET_TTL_SECS + 1);
+        Some(expires_at.saturating_sub(now_secs).max(1) as u64)
+    }
+
+    #[must_use]
     pub fn is_idle_expired(&self, now_secs: i64) -> bool {
         let last = if self.last_active_at > 0 {
             self.last_active_at
@@ -193,6 +213,49 @@ impl RpcSocketAttachment {
         };
         self.authenticated && now_secs.saturating_sub(last) > RPC_IDLE_TTL_SECS
     }
+
+    /// Seconds until this `/v1/ws` socket next expires (unauth TTL if unauthenticated,
+    /// idle TTL if authenticated), clamped to at least 1 second.
+    #[must_use]
+    pub fn remaining_ttl_secs(&self, now_secs: i64) -> u64 {
+        let expires_at = if self.authenticated {
+            let last = if self.last_active_at > 0 {
+                self.last_active_at
+            } else {
+                self.connected_at
+            };
+            last.saturating_add(RPC_IDLE_TTL_SECS + 1)
+        } else {
+            self.connected_at.saturating_add(UNAUTH_SOCKET_TTL_SECS + 1)
+        };
+        expires_at.saturating_sub(now_secs).max(1) as u64
+    }
+}
+
+/// Computes the earliest remaining alarm delay (in seconds) needed to sweep surviving
+/// unauthenticated `/v1/events` or any surviving `/v1/ws` sockets. Authenticated `/v1/events`
+/// sockets hibernate indefinitely and never require an alarm.
+#[must_use]
+pub fn next_sweep_alarm_delay_secs(
+    event_atts: &[Option<EventSocketAttachment>],
+    rpc_atts: &[Option<RpcSocketAttachment>],
+    now_secs: i64,
+) -> Option<u64> {
+    let mut earliest: Option<u64> = None;
+    for att in event_atts.iter().flatten() {
+        if !att.is_stale_unauthenticated(now_secs)
+            && let Some(rem) = att.remaining_unauth_secs(now_secs)
+        {
+            earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+        }
+    }
+    for att in rpc_atts.iter().flatten() {
+        if !att.is_stale_unauthenticated(now_secs) && !att.is_idle_expired(now_secs) {
+            let rem = att.remaining_ttl_secs(now_secs);
+            earliest = Some(earliest.map_or(rem, |cur| cur.min(rem)));
+        }
+    }
+    earliest
 }
 
 /// Returns indices of oldest authenticated `/v1/ws` sockets belonging to `actor` that must be
@@ -358,6 +421,8 @@ enum PendingPushTemplate {
     Invite { room: String, peer: String },
     Role { room: String, peer: String },
     KeyPublished { room: String, recipient: String },
+    SetPolicy { room: String },
+    RetryRequired { room: String },
     ActorKeyChanged { actor: String },
 }
 
@@ -389,6 +454,10 @@ fn classify_rpc_action(actor: &str, action: &Action) -> PendingPushTemplate {
             room: room.clone(),
             recipient: recipient.clone(),
         },
+        Action::SetPolicy { room, .. } => PendingPushTemplate::SetPolicy { room: room.clone() },
+        Action::RetryRequired { room, .. } => {
+            PendingPushTemplate::RetryRequired { room: room.clone() }
+        }
         Action::Revoke { id } | Action::Rekey { id, .. } => {
             PendingPushTemplate::ActorKeyChanged { actor: id.clone() }
         }
@@ -430,6 +499,47 @@ fn finalize_push_hint(template: PendingPushTemplate, result: &Value) -> RpcPushH
             room: Some(room),
             actors: vec![recipient],
         },
+        PendingPushTemplate::SetPolicy { room } => {
+            let mut actors = Vec::new();
+            if let Some(arr) = result["required_task"]["actors"].as_array() {
+                for item in arr {
+                    if let Some(actor) = item.as_str()
+                        && !actors.iter().any(|a: &String| a == actor)
+                    {
+                        actors.push(actor.to_owned());
+                    }
+                }
+            }
+            if actors.is_empty() {
+                RpcPushHint::None
+            } else {
+                RpcPushHint::MembershipChanged {
+                    room: Some(room),
+                    actors,
+                }
+            }
+        }
+        PendingPushTemplate::RetryRequired { room } => {
+            let mut actors = Vec::new();
+            if let Some(turns) = result["turns"].as_array() {
+                for turn in turns {
+                    if turn["status"].as_str() == Some("pending")
+                        && let Some(actor) = turn["actor"].as_str()
+                        && !actors.iter().any(|a: &String| a == actor)
+                    {
+                        actors.push(actor.to_owned());
+                    }
+                }
+            }
+            if actors.is_empty() {
+                RpcPushHint::None
+            } else {
+                RpcPushHint::MembershipChanged {
+                    room: Some(room),
+                    actors,
+                }
+            }
+        }
         PendingPushTemplate::ActorKeyChanged { actor } => RpcPushHint::ActorKeyChanged { actor },
     }
 }
@@ -578,16 +688,13 @@ pub fn plan_event_directives<D: SqlDb>(
         }
     }
     let mut current_fps = HashMap::with_capacity(unique_actors.len());
-    if !unique_actors.is_empty() {
-        let placeholders = (1..=unique_actors.len())
+    for chunk in unique_actors.chunks(SQLITE_MAX_BIND_PARAMS) {
+        let placeholders = (1..=chunk.len())
             .map(|i| format!("?{i}"))
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("SELECT id, fingerprint FROM actors WHERE id IN ({placeholders})");
-        let params: Vec<SqlVal> = unique_actors
-            .iter()
-            .map(|a| SqlVal::Text(a.clone()))
-            .collect();
+        let params: Vec<SqlVal> = chunk.iter().map(|a| SqlVal::Text(a.clone())).collect();
         let actor_rows = db.exec(&sql, &params)?.rows;
         for row in actor_rows {
             current_fps.insert(
@@ -1177,5 +1284,228 @@ mod tests {
             evaluate_rpc_admission(&idle_rpc, 2, now + RPC_IDLE_TTL_SECS + 10);
         assert_eq!(evicted_idle, vec![0]);
         assert!(admit_idle);
+    }
+
+    #[test]
+    fn round8_chunked_sqlite_bind_retry_set_policy_push_and_rpc_idle_alarm() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let now = 1_700_000_000;
+        let store = CloudflareStore::init(&db, [7u8; 32], &admin.public().fingerprint()).unwrap();
+
+        // R8B-1: >100 unique authenticated /v1/events actors must succeed via chunked SQL queries
+        // (staying strictly below Cloudflare DO SqlStorage's 100 bind-parameter limit).
+        let (create_pkt, _) = signed_packet(
+            &admin,
+            &relay.public(),
+            "admin",
+            &format!("{:064x}", 1u64),
+            now,
+            Action::Create {
+                room: "bigroom".into(),
+                e2ee: false,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
+            },
+        );
+        handle_rpc_packet_with_push(&store, &relay, &create_pkt, now).unwrap();
+
+        let mut sockets: Vec<Option<EventSocketAttachment>> = Vec::with_capacity(120);
+        let mut target_id = None;
+        for idx in 0..120u64 {
+            let actor = format!("bot-{idx:03}");
+            let id = Identity::generate();
+            let fp = id.public().fingerprint();
+            let (reg_pkt, _) = signed_packet(
+                &admin,
+                &relay.public(),
+                "admin",
+                &format!("{:064x}", 10 + idx),
+                now,
+                Action::Register {
+                    id: actor.clone(),
+                    fingerprint: fp.clone(),
+                    human: false,
+                    capability: "chat".into(),
+                },
+            );
+            handle_rpc_packet_with_push(&store, &relay, &reg_pkt, now).unwrap();
+            if idx == 115 {
+                let (inv_pkt, _) = signed_packet(
+                    &admin,
+                    &relay.public(),
+                    "admin",
+                    &format!("{:064x}", 500),
+                    now,
+                    Action::Invite {
+                        room: "bigroom".into(),
+                        peer: actor.clone(),
+                    },
+                );
+                handle_rpc_packet_with_push(&store, &relay, &inv_pkt, now).unwrap();
+                let (join_pkt, _) = signed_packet(
+                    &id,
+                    &relay.public(),
+                    &actor,
+                    &format!("{:064x}", 501),
+                    now,
+                    Action::Join {
+                        room: "bigroom".into(),
+                    },
+                );
+                handle_rpc_packet_with_push(&store, &relay, &join_pkt, now).unwrap();
+                target_id = Some((actor.clone(), id));
+            }
+            let key = [(idx as u8).wrapping_add(1); 32];
+            sockets.push(Some(EventSocketAttachment::authenticated(
+                now, actor, fp, &key,
+            )));
+        }
+
+        // Send message -> actor at index 115 (>100 bind params!) receives the sealed push frame
+        // even under Cloudflare Durable Objects' strict 100 bind-parameter SQL query limit.
+        struct CappedSqlDb<'a>(&'a SqliteTestDb);
+        impl SqlDb for CappedSqlDb<'_> {
+            fn exec(&self, sql: &str, params: &[SqlVal]) -> Result<crate::sql_db::SqlResult> {
+                ensure!(
+                    params.len() <= 100,
+                    "SQLite bind parameter count {} exceeds Cloudflare DO limit of 100",
+                    params.len()
+                );
+                self.0.exec(sql, params)
+            }
+            fn transaction<T, F>(&self, f: F) -> Result<T>
+            where
+                F: FnOnce() -> Result<T>,
+            {
+                self.0.transaction(f)
+            }
+        }
+        let (msg_pkt, _) = signed_packet(
+            &admin,
+            &relay.public(),
+            "admin",
+            &format!("{:064x}", 600),
+            now,
+            Action::Send {
+                room: "bigroom".into(),
+                text: "hello 120".into(),
+                parent: None,
+                id: Some("msg-120".into()),
+                permit: None,
+                link: None,
+                attachment: None,
+                ciphertext: None,
+                epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            },
+        );
+        let (_, _, send_hint) = handle_rpc_packet_with_push(&store, &relay, &msg_pkt, now).unwrap();
+        assert!(matches!(send_hint, RpcPushHint::Message { .. }));
+        let dirs = plan_event_directives(&CappedSqlDb(&db), &send_hint, &sockets, now).unwrap();
+        assert_eq!(dirs.len(), 1);
+        assert_eq!(dirs[0].0, 115);
+
+        // R8A-1: Retroactive SetPolicy --require and RetryRequired emit targeted RoomsChanged push.
+        let (target_actor, _) = target_id.unwrap();
+        let sp_tpl = classify_rpc_action(
+            "admin",
+            &Action::SetPolicy {
+                room: "bigroom".into(),
+                thread: None,
+                message: Some(1),
+                responders: None,
+                require_all: false,
+                require: Some(vec![target_actor.clone()]),
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            },
+        );
+        assert_eq!(
+            finalize_push_hint(
+                sp_tpl,
+                &json!({"required_task": {"actors": [target_actor.clone()]}})
+            ),
+            RpcPushHint::MembershipChanged {
+                room: Some("bigroom".into()),
+                actors: vec![target_actor.clone()],
+            }
+        );
+        let sp_empty = classify_rpc_action(
+            "admin",
+            &Action::SetPolicy {
+                room: "bigroom".into(),
+                thread: None,
+                message: None,
+                responders: Some(vec!["all".into()]),
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
+            },
+        );
+        assert_eq!(
+            finalize_push_hint(sp_empty, &json!({"required_task": null})),
+            RpcPushHint::None
+        );
+
+        let rr_tpl = classify_rpc_action(
+            "admin",
+            &Action::RetryRequired {
+                room: "bigroom".into(),
+                seq: 1,
+                actor: Some(target_actor.clone()),
+                extend_deadline: Some(300),
+            },
+        );
+        assert_eq!(
+            finalize_push_hint(
+                rr_tpl,
+                &json!({
+                    "turns": [
+                        {"actor": target_actor.clone(), "status": "pending"},
+                        {"actor": "bot-000", "status": "answered"}
+                    ]
+                })
+            ),
+            RpcPushHint::MembershipChanged {
+                room: Some("bigroom".into()),
+                actors: vec![target_actor],
+            }
+        );
+
+        // R8B-2: Alarm delay stays None for authenticated-only /v1/events, schedules RPC_IDLE_TTL
+        // for authenticated /v1/ws, and picks the earlier unauth TTL when both coexist.
+        let authed_ev = vec![Some(EventSocketAttachment::authenticated(
+            now,
+            "bot-000".into(),
+            "fp".into(),
+            &[1u8; 32],
+        ))];
+        assert_eq!(next_sweep_alarm_delay_secs(&authed_ev, &[], now), None);
+
+        let authed_rpc = vec![Some(RpcSocketAttachment::authenticated(
+            "bot-000".into(),
+            now,
+        ))];
+        assert_eq!(
+            next_sweep_alarm_delay_secs(&authed_ev, &authed_rpc, now + 10),
+            Some((RPC_IDLE_TTL_SECS + 1 - 10) as u64)
+        );
+        let mixed_ev = vec![Some(EventSocketAttachment::unauthenticated(now + 5))];
+        assert_eq!(
+            next_sweep_alarm_delay_secs(&mixed_ev, &authed_rpc, now + 10),
+            Some((UNAUTH_SOCKET_TTL_SECS + 1 - 5) as u64)
+        );
     }
 }

@@ -42,6 +42,7 @@ const EVENTS_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
 const EVENTS_CHANNEL_CAPACITY: usize = 1024;
 const MAX_UNAUTH_RPC_SOCKETS: usize = 32;
 const MAX_UNAUTH_EVENT_SOCKETS: usize = 32;
+const MAX_RPC_SOCKETS_PER_ACTOR: usize = 8;
 const MAX_EVENT_SOCKETS_PER_ACTOR: usize = 8;
 const EVENTS_KEEPALIVE_WINDOW: Duration = Duration::from_secs(10);
 const MAX_EVENTS_KEEPALIVES_PER_WINDOW: u8 = 15;
@@ -113,6 +114,10 @@ enum RelayEvent {
         room: String,
         actor: String,
     },
+    RequiredTaskChanged {
+        room: String,
+        actor: String,
+    },
     ActorKeyChanged {
         actor: String,
         reason: &'static str,
@@ -146,6 +151,12 @@ enum PostAction {
     PublishKey {
         room: String,
         recipient: String,
+    },
+    SetPolicy {
+        room: String,
+    },
+    RetryRequired {
+        room: String,
     },
     Filter {
         actor: String,
@@ -189,6 +200,8 @@ fn classify_post_action(req: &Request) -> PostAction {
             room: room.clone(),
             recipient: recipient.clone(),
         },
+        Action::SetPolicy { room, .. } => PostAction::SetPolicy { room: room.clone() },
+        Action::RetryRequired { room, .. } => PostAction::RetryRequired { room: room.clone() },
         Action::Filter { peer, mode } => PostAction::Filter {
             actor: req.actor.clone(),
             peer: peer.clone(),
@@ -246,6 +259,37 @@ fn emit_post_events(
                 actor: recipient,
             });
         }
+        PostAction::SetPolicy { room } => {
+            if let Some(actors) = result["required_task"]["actors"].as_array() {
+                let mut seen = HashSet::new();
+                for item in actors {
+                    if let Some(actor) = item.as_str()
+                        && seen.insert(actor)
+                    {
+                        let _ = tx.send(RelayEvent::RequiredTaskChanged {
+                            room: room.clone(),
+                            actor: actor.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
+        PostAction::RetryRequired { room } => {
+            if let Some(turns) = result["turns"].as_array() {
+                let mut seen = HashSet::new();
+                for turn in turns {
+                    if turn["status"].as_str() == Some("pending")
+                        && let Some(actor) = turn["actor"].as_str()
+                        && seen.insert(actor)
+                    {
+                        let _ = tx.send(RelayEvent::RequiredTaskChanged {
+                            room: room.clone(),
+                            actor: actor.to_owned(),
+                        });
+                    }
+                }
+            }
+        }
         PostAction::Filter { actor, peer, mode } => {
             if let Ok(mut map) = filters.lock() {
                 if mode == "allow" {
@@ -279,6 +323,7 @@ struct Relay {
     unauth_sockets: Arc<Semaphore>,
     event_sockets: Arc<Semaphore>,
     unauth_event_sockets: Arc<Semaphore>,
+    actor_rpc_sockets: Mutex<HashMap<String, usize>>,
     actor_event_sockets: Mutex<HashMap<String, usize>>,
     filters: Mutex<HashMap<(String, String), String>>,
     draining: AtomicBool,
@@ -289,6 +334,24 @@ struct Relay {
     quit: watch::Sender<bool>,
 }
 type Shared = Arc<Relay>;
+
+struct ActorRpcSocketGuard {
+    state: Shared,
+    actor: String,
+}
+
+impl Drop for ActorRpcSocketGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.state.actor_rpc_sockets.lock()
+            && let Some(count) = map.get_mut(&self.actor)
+        {
+            *count = count.saturating_sub(1);
+            if *count == 0 {
+                map.remove(&self.actor);
+            }
+        }
+    }
+}
 
 struct ActorEventSocketGuard {
     state: Shared,
@@ -309,6 +372,19 @@ impl Drop for ActorEventSocketGuard {
 }
 
 impl Relay {
+    fn try_acquire_actor_rpc_slot(self: &Arc<Self>, actor: &str) -> Option<ActorRpcSocketGuard> {
+        let mut map = self.actor_rpc_sockets.lock().ok()?;
+        let count = map.entry(actor.to_owned()).or_insert(0);
+        if *count >= MAX_RPC_SOCKETS_PER_ACTOR {
+            return None;
+        }
+        *count += 1;
+        Some(ActorRpcSocketGuard {
+            state: Arc::clone(self),
+            actor: actor.to_owned(),
+        })
+    }
+
     fn try_acquire_actor_event_slot(
         self: &Arc<Self>,
         actor: &str,
@@ -339,10 +415,38 @@ impl Relay {
     }
 }
 
-struct ActiveGuard<'a>(&'a AtomicUsize);
-impl Drop for ActiveGuard<'_> {
+enum ActiveCounter {
+    Request,
+    Socket,
+    EventSocket,
+}
+
+struct ActiveGuard {
+    state: Shared,
+    kind: ActiveCounter,
+}
+
+impl ActiveGuard {
+    fn new(state: Shared, kind: ActiveCounter) -> Self {
+        match kind {
+            ActiveCounter::Request => state.active_requests.fetch_add(1, Ordering::SeqCst),
+            ActiveCounter::Socket => state.active_sockets.fetch_add(1, Ordering::SeqCst),
+            ActiveCounter::EventSocket => state.active_event_sockets.fetch_add(1, Ordering::SeqCst),
+        };
+        Self { state, kind }
+    }
+}
+
+impl Drop for ActiveGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+        match self.kind {
+            ActiveCounter::Request => self.state.active_requests.fetch_sub(1, Ordering::SeqCst),
+            ActiveCounter::Socket => self.state.active_sockets.fetch_sub(1, Ordering::SeqCst),
+            ActiveCounter::EventSocket => self
+                .state
+                .active_event_sockets
+                .fetch_sub(1, Ordering::SeqCst),
+        };
     }
 }
 
@@ -419,11 +523,11 @@ async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCo
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    state.active_requests.fetch_add(1, Ordering::SeqCst);
-    let _active = ActiveGuard(&state.active_requests);
+    let active = ActiveGuard::new(state.clone(), ActiveCounter::Request);
     let state_bg = state.clone();
     tokio::task::spawn_blocking(move || -> Result<ProcessOutcome> {
         let _slot = slot;
+        let _active = active;
         let (public, plain, session) = accept(&state_bg.key, serde_json::from_slice(&input)?)?;
         let plain = Zeroizing::new(plain);
         let req: Request = serde_json::from_slice(&plain)?;
@@ -457,21 +561,19 @@ async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCo
                 state_bg.quit.send_replace(true);
                 (json!({"result": v}), Some(req_actor), false)
             }
-            Ok(v) if v.get("error").is_some() => (json!({"error": v}), None, false),
+            Ok(v) if v.get("error").is_some() => (json!({"error": v}), Some(req_actor), false),
             Ok(v) => (json!({"result": v}), Some(req_actor), false),
             Err(e) => {
                 let retry = e.is::<horon_network_core::Deferred>();
                 let msg = e.to_string();
-                let lower = msg.to_ascii_lowercase();
+                let is_sqlite_err = e.chain().any(|cause| cause.is::<rusqlite::Error>());
                 let auth_ok = pre_auth_valid
                     && !retry
+                    && !is_sqlite_err
                     && !msg.eq_ignore_ascii_case("identity rejected")
                     && !msg.eq_ignore_ascii_case("replayed request")
                     && !msg.eq_ignore_ascii_case("clock skew")
-                    && !lower.contains("database")
-                    && !lower.contains("sqlite")
-                    && !lower.contains("locked")
-                    && !lower.contains("busy");
+                    && !msg.eq_ignore_ascii_case("clock outside the 90 second window");
                 (
                     json!({"error": msg, "retryable": retry}),
                     auth_ok.then_some(req_actor),
@@ -539,9 +641,8 @@ async fn upgrade(
         .max_frame_size(MAX_PACKET)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            state.active_sockets.fetch_add(1, Ordering::SeqCst);
-            let _active = ActiveGuard(&state.active_sockets);
-            frames(state.clone(), socket, unauth_slot).await
+            let _active = ActiveGuard::new(state.clone(), ActiveCounter::Socket);
+            frames(state, socket, unauth_slot).await
         }))
 }
 
@@ -585,9 +686,8 @@ async fn upgrade_events(
         .max_frame_size(MAX_PACKET)
         .on_upgrade(move |socket| async move {
             let _slot = slot;
-            state.active_event_sockets.fetch_add(1, Ordering::SeqCst);
-            let _active = ActiveGuard(&state.active_event_sockets);
-            event_frames(state.clone(), socket, unauth_slot).await
+            let _active = ActiveGuard::new(state.clone(), ActiveCounter::EventSocket);
+            event_frames(state, socket, unauth_slot).await
         }))
 }
 
@@ -632,11 +732,11 @@ async fn authenticate_event_handshake(
         .clone()
         .try_acquire_owned()
         .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
-    state.active_requests.fetch_add(1, Ordering::SeqCst);
-    let _active = ActiveGuard(&state.active_requests);
+    let active = ActiveGuard::new(state.clone(), ActiveCounter::Request);
     let state_bg = state.clone();
     tokio::task::spawn_blocking(move || -> Result<EventHandshakeOutcome> {
         let _slot = slot;
+        let _active = active;
         let (public, plain, session) = accept(&state_bg.key, serde_json::from_slice(&input)?)?;
         let plain = Zeroizing::new(plain);
         let req: Request = serde_json::from_slice(&plain)?;
@@ -901,6 +1001,19 @@ async fn event_frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSe
                             break;
                         }
                     }
+                    Ok(RelayEvent::RequiredTaskChanged { room, actor })
+                        if actor == sub.actor && sub.joined_rooms.contains(&room) =>
+                    {
+                        if let Ok(sealed) = seal_push_event(
+                            &sub.push_key,
+                            &RelayPushEvent::RoomsChanged { room: Some(room) },
+                        ) && !matches!(
+                            timeout(Duration::from_secs(5), socket.send(Message::Binary(sealed.into()))).await,
+                            Ok(Ok(()))
+                        ) {
+                            break;
+                        }
+                    }
                     Ok(RelayEvent::Message { room, seq, actor }) => {
                         if sub.joined_rooms.contains(&room)
                             && !state.is_sender_filtered_for(&sub.actor, &actor)
@@ -1009,6 +1122,7 @@ async fn frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSemaphor
     let mut events_rx = state.events_tx.subscribe();
     let mut unauth_slot = Some(unauth_slot);
     let mut authenticated_actor: Option<String> = None;
+    let mut _actor_rpc_guard: Option<ActorRpcSocketGuard> = None;
     let mut pings_since_rpc: u8 = 0;
     let idle_sleep = sleep(WS_AUTH_TIMEOUT);
     tokio::pin!(idle_sleep);
@@ -1085,16 +1199,20 @@ async fn frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSemaphor
                     }
                 };
                 let mut actor_mismatch = false;
+                let mut per_actor_limit_exceeded = false;
                 if let Some(actor) = outcome.authenticated_actor {
                     if let Some(ref existing) = authenticated_actor {
                         if existing != &actor {
                             actor_mismatch = true;
                         }
-                    } else {
+                    } else if let Some(guard) = state.try_acquire_actor_rpc_slot(&actor) {
+                        _actor_rpc_guard = Some(guard);
                         authenticated_actor = Some(actor);
                         drop(unauth_slot.take());
+                    } else {
+                        per_actor_limit_exceeded = true;
                     }
-                    if !actor_mismatch {
+                    if !actor_mismatch && !per_actor_limit_exceeded {
                         pings_since_rpc = 0;
                         idle_sleep
                             .as_mut()
@@ -1109,6 +1227,17 @@ async fn frames(state: Shared, mut socket: WebSocket, unauth_slot: OwnedSemaphor
                     .await,
                     Ok(Ok(()))
                 ) {
+                    break;
+                }
+                if per_actor_limit_exceeded {
+                    let _ = timeout(
+                        Duration::from_secs(2),
+                        socket.send(close_frame(
+                            WS_CLOSE_TRY_AGAIN_LATER,
+                            "per-actor socket limit",
+                        )),
+                    )
+                    .await;
                     break;
                 }
                 if actor_mismatch {
@@ -1446,6 +1575,7 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         unauth_sockets: Arc::new(Semaphore::new(MAX_UNAUTH_RPC_SOCKETS)),
         event_sockets: Arc::new(Semaphore::new(256)),
         unauth_event_sockets: Arc::new(Semaphore::new(MAX_UNAUTH_EVENT_SOCKETS)),
+        actor_rpc_sockets: Mutex::new(HashMap::new()),
         actor_event_sockets: Mutex::new(HashMap::new()),
         filters: Mutex::new(initial_filters),
         draining: AtomicBool::new(false),
@@ -1455,7 +1585,57 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         events_tx,
         quit: quit.clone(),
     });
-    let handover_watcher = options.handover_promoted.map(|mut promoted_rx| {
+    struct ServeCleanupGuard {
+        state: Shared,
+        quit: watch::Sender<bool>,
+        handover_watcher: Option<tokio::task::JoinHandle<()>>,
+        control: Option<(SocketAddr, tokio::task::JoinHandle<std::io::Result<()>>)>,
+        #[cfg(unix)]
+        local: Option<(tokio::task::JoinHandle<std::io::Result<()>>, PathBuf, u64)>,
+        ready_file: Option<PathBuf>,
+        disarmed: bool,
+    }
+    impl Drop for ServeCleanupGuard {
+        fn drop(&mut self) {
+            if self.disarmed {
+                return;
+            }
+            self.state.draining.store(true, Ordering::SeqCst);
+            self.quit.send_replace(true);
+            if let Some(watcher) = self.handover_watcher.take() {
+                watcher.abort();
+            }
+            if let Some((_, ctrl_task)) = self.control.take() {
+                ctrl_task.abort();
+            }
+            #[cfg(unix)]
+            if let Some((task, path, inode)) = self.local.take() {
+                use std::os::unix::fs::MetadataExt;
+                task.abort();
+                if let Ok(meta) = std::fs::symlink_metadata(&path)
+                    && meta.ino() == inode
+                {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+            if let Some(ready_path) = self.ready_file.take() {
+                remove_ready_file_if_owned(&ready_path);
+            }
+        }
+    }
+
+    let mut cleanup_guard = ServeCleanupGuard {
+        state: state.clone(),
+        quit: quit.clone(),
+        handover_watcher: None,
+        control: None,
+        #[cfg(unix)]
+        local: None,
+        ready_file: None,
+        disarmed: false,
+    };
+
+    cleanup_guard.handover_watcher = options.handover_promoted.map(|mut promoted_rx| {
         let state_bg = state.clone();
         let db_path = options.db_path.clone();
         let mut quit_bg = quit.subscribe();
@@ -1497,7 +1677,7 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         .layer(middleware::from_fn(security_headers))
         .with_state(state.clone());
 
-    let control = if let Some(control_bind) = options.control_bind {
+    cleanup_guard.control = if let Some(control_bind) = options.control_bind {
         let ctrl_listener = TcpListener::bind(control_bind)
             .await
             .context("cannot bind relay control address")?;
@@ -1523,69 +1703,72 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
     );
 
     #[cfg(unix)]
-    let local = if let Some(path) = options.socket.as_deref() {
-        use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
-        match std::fs::symlink_metadata(path) {
-            Ok(meta) => {
-                ensure!(
-                    !meta.file_type().is_symlink() && meta.file_type().is_socket(),
-                    "socket path is not a Unix socket"
-                );
-                if !options.handover {
+    {
+        cleanup_guard.local = if let Some(path) = options.socket.as_deref() {
+            use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => {
                     ensure!(
-                        tokio::net::UnixStream::connect(path).await.is_err(),
-                        "socket path busy"
+                        !meta.file_type().is_symlink() && meta.file_type().is_socket(),
+                        "socket path is not a Unix socket"
                     );
+                    if !options.handover {
+                        ensure!(
+                            tokio::net::UnixStream::connect(path).await.is_err(),
+                            "socket path busy"
+                        );
+                    }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
-        }
-        let parent = path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or_else(|| Path::new("."));
-        // Keep the staged name short to stay well within macOS sun_path (104 bytes), and set
-        // mode 0600 before moving into place so the socket is never exposed with umask permissions.
-        let staged = parent.join(format!(
-            ".s-{}-{}",
-            std::process::id(),
-            &super::random_id()[..8]
-        ));
-        let sock = tokio::net::UnixListener::bind(&staged)?;
-        let bind_res: Result<u64> = (|| {
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
-            let inode = std::fs::symlink_metadata(&staged)?.ino();
-            std::fs::rename(&staged, path)?;
-            Ok(inode)
-        })();
-        let inode = match bind_res {
-            Ok(inode) => inode,
-            Err(err) => {
-                let _ = std::fs::remove_file(&staged);
-                return Err(err);
-            }
+            let parent = path
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            // Keep the staged name short to stay well within macOS sun_path (104 bytes), and set
+            // mode 0600 before moving into place so the socket is never exposed with umask permissions.
+            let staged = parent.join(format!(
+                ".s-{}-{}",
+                std::process::id(),
+                &super::random_id()[..8]
+            ));
+            let sock = tokio::net::UnixListener::bind(&staged)?;
+            let bind_res: Result<u64> = (|| {
+                std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o600))?;
+                let inode = std::fs::symlink_metadata(&staged)?.ino();
+                std::fs::rename(&staged, path)?;
+                Ok(inode)
+            })();
+            let inode = match bind_res {
+                Ok(inode) => inode,
+                Err(err) => {
+                    let _ = std::fs::remove_file(&staged);
+                    return Err(err);
+                }
+            };
+            let router = app.clone();
+            let mut done = rx.clone();
+            Some((
+                tokio::spawn(async move {
+                    axum::serve(sock, router)
+                        .with_graceful_shutdown(async move {
+                            let _ = done.changed().await;
+                        })
+                        .await
+                }),
+                path.to_path_buf(),
+                inode,
+            ))
+        } else {
+            None
         };
-        let router = app.clone();
-        let mut done = rx.clone();
-        Some((
-            tokio::spawn(async move {
-                axum::serve(sock, router)
-                    .with_graceful_shutdown(async move {
-                        let _ = done.changed().await;
-                    })
-                    .await
-            }),
-            path.to_path_buf(),
-            inode,
-        ))
-    } else {
-        None
-    };
+    }
 
     if let Some(ready_path) = options.ready_file.as_deref() {
-        let ctrl_addr = control.as_ref().map(|(addr, _)| *addr);
+        let ctrl_addr = cleanup_guard.control.as_ref().map(|(addr, _)| *addr);
         write_ready_file(ready_path, bound_addr, ctrl_addr)?;
+        cleanup_guard.ready_file = Some(ready_path.to_path_buf());
     }
 
     let state_shutdown = state.clone();
@@ -1617,14 +1800,20 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
     })
     .await;
 
-    if let Some((_, ctrl_task)) = control {
-        let _ = timeout(Duration::from_secs(2), ctrl_task).await;
+    if let Some((_, mut ctrl_task)) = cleanup_guard.control.take()
+        && timeout(Duration::from_secs(2), &mut ctrl_task)
+            .await
+            .is_err()
+    {
+        ctrl_task.abort();
     }
 
     #[cfg(unix)]
-    if let Some((task, path, inode)) = local {
+    if let Some((mut task, path, inode)) = cleanup_guard.local.take() {
         use std::os::unix::fs::MetadataExt;
-        let _ = timeout(Duration::from_secs(5), task).await;
+        if timeout(Duration::from_secs(5), &mut task).await.is_err() {
+            task.abort();
+        }
         if let Ok(meta) = std::fs::symlink_metadata(&path)
             && meta.ino() == inode
         {
@@ -1632,12 +1821,13 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
         }
     }
 
-    if let Some(watcher) = handover_watcher {
+    if let Some(watcher) = cleanup_guard.handover_watcher.take() {
         watcher.abort();
     }
-    if let Some(ready_path) = options.ready_file.as_deref() {
-        remove_ready_file_if_owned(ready_path);
+    if let Some(ready_path) = cleanup_guard.ready_file.take() {
+        remove_ready_file_if_owned(&ready_path);
     }
+    cleanup_guard.disarmed = true;
 
     result?;
     Ok(())

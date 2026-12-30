@@ -838,7 +838,7 @@ impl Client {
                             if let Some(old_epoch) = err
                                 .downcast_ref::<Rejected>()
                                 .and_then(|r| parse_committed_epoch_hint(&r.0))
-                                && old_epoch < send_epoch =>
+                                && old_epoch != send_epoch =>
                         {
                             self.e2ee.lock().await.sent_ciphertexts.remove(&cache_key);
                             let mut old_key = {

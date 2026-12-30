@@ -447,6 +447,7 @@ impl EventStream {
                             if self.control_window.elapsed() >= CLIENT_CONTROL_WINDOW {
                                 self.control_window = Instant::now();
                                 self.control_count = 0;
+                                self.replay_drops = 0;
                             }
                             self.control_count = self.control_count.saturating_add(1);
                             if self.control_count > MAX_CLIENT_CONTROL_FRAMES_PER_WINDOW {
@@ -468,6 +469,7 @@ impl EventStream {
                             if self.control_window.elapsed() >= CLIENT_CONTROL_WINDOW {
                                 self.control_window = Instant::now();
                                 self.control_count = 0;
+                                self.replay_drops = 0;
                             }
                             self.control_count = self.control_count.saturating_add(1);
                             if self.control_count > MAX_CLIENT_CONTROL_FRAMES_PER_WINDOW {
