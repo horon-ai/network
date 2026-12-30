@@ -13,7 +13,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     protocol::{Action, AuditEvent, MAX_PACKET, PROTOCOL_VERSION, Request},
-    skill::Skill,
+    skill::{Permission, Skill},
     sql_db::{SqlDb, SqlRow, SqlVal},
 };
 
@@ -1735,6 +1735,11 @@ impl<D: SqlDb> ContextOp<'_, D> {
             Share { room, manifest } => {
                 self.member(&room, true)?;
                 let s: Skill = serde_json::from_value(manifest)?;
+                ensure!(
+                    s.metadata.permission == Permission::None
+                        && s.metadata.required_tools.is_empty(),
+                    "relay execution profile only accepts skills with permission `none` and no required_tools"
+                );
                 let digest = s.digest()?;
                 let blob = seal(
                     self.key,
@@ -1837,6 +1842,11 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 input,
             } => {
                 let (skill, digest) = self.package(&room, &name, &version)?;
+                ensure!(
+                    skill.metadata.permission == Permission::None
+                        && skill.metadata.required_tools.is_empty(),
+                    "relay execution profile only accepts skills with permission `none` and no required_tools"
+                );
                 let approved = self
                     .db
                     .exec(
@@ -2231,6 +2241,22 @@ mod tests {
             "conditions": [],
             "steps": [{ "op": "trim" }, { "op": "uppercase" }]
         });
+        let mut privileged_manifest = manifest.clone();
+        privileged_manifest["metadata"]["permission"] = json!("execute");
+        privileged_manifest["metadata"]["required_tools"] = json!(["shell"]);
+        let (priv_denied, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Share {
+                room: "design".into(),
+                manifest: privileged_manifest,
+            },
+            now + 5,
+        );
+        assert!(priv_denied.get("error").is_some());
+
         let (shared, _) = sealed_call(
             &store,
             &relay,

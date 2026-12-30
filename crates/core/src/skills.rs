@@ -1,5 +1,5 @@
 use super::*;
-use horon_network_adapters::Skill;
+use horon_network_adapters::{Permission, Skill};
 impl ContextTx<'_> {
     fn package(&self, room: &str, name: &str, version: &str) -> Result<(Skill, String)> {
         self.member(room, false)?;
@@ -30,6 +30,11 @@ impl ContextTx<'_> {
             Share { room, manifest } => {
                 self.member(&room, true)?;
                 let s: Skill = serde_json::from_value(manifest)?;
+                ensure!(
+                    s.metadata.permission == Permission::None
+                        && s.metadata.required_tools.is_empty(),
+                    "relay execution profile only accepts skills with permission `none` and no required_tools"
+                );
                 let digest = s.digest()?;
                 let blob = seal(
                     self.key,
@@ -117,6 +122,11 @@ impl ContextTx<'_> {
                 input,
             } => {
                 let (skill, digest) = self.package(&room, &name, &version)?;
+                ensure!(
+                    skill.metadata.permission == Permission::None
+                        && skill.metadata.required_tools.is_empty(),
+                    "relay execution profile only accepts skills with permission `none` and no required_tools"
+                );
                 ensure!(
                     db.prepare_cached(
                         "SELECT EXISTS(SELECT 1 FROM installed WHERE actor=?1 AND digest=?2)",

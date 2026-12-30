@@ -168,6 +168,19 @@ fn replay_restart_and_restore_fail_closed() {
         .unwrap();
     assert_eq!(bot0_row["status"], "offline");
     assert_eq!(bot0_row["revoked"], true);
+    let mut privileged = horon_network_adapters::Skill::template("priv").unwrap();
+    privileged.metadata.permission = horon_network_adapters::Permission::Execute;
+    privileged.metadata.required_tools = vec!["shell".into()];
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            106,
+            json!({"op":"share","room":"r","manifest":privileged}),
+        )
+        .is_err(),
+        "relay execution profile must reject skills requesting elevated permission or tools"
+    );
     let shared = call(
         &mut db,
         "admin",
