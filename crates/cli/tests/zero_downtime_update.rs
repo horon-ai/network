@@ -1489,3 +1489,365 @@ async fn rejected_live_candidate_preserves_prior_previous_and_rollback_verifies_
     );
     assert_eq!(file_sha256(&installed_bin).unwrap(), sha_b);
 }
+
+#[test]
+fn live_daemon_metadata_requires_sha256_match_and_consecutive_offline_updates_preserve_state() {
+    let work = tempfile::tempdir().unwrap();
+    let signer_key = work.path().join("release.key");
+    write_secret_key(&signer_key, &Identity::generate());
+
+    // Scenario A: Home has a pre-v4 binary at `home/bin/horon-network` (`sha_v012`) with legacy
+    // `upgrade-state.json` (no `current_sha256`), while a live v4 daemon (`BIN`, `sha_v4 !=
+    // sha_v012`) is running. Updating must NOT attribute the live daemon's `schema_version: 4` to
+    // the unpinned v0.1.2 file on disk, and subsequent stopped/`--offline` rollback must fail
+    // closed.
+    {
+        let n = Node::new();
+        let setup = n.setup();
+        let installed_bin = PathBuf::from(setup["install"]["binary"].as_str().unwrap());
+        let state_path = n.home.join("setup/upgrade-state.json");
+        n.ok(&["shutdown"]);
+
+        let v012_bin = work.path().join("pre-v4-installed-bin");
+        fs::write(&v012_bin, b"pre-v4-horon-binary-on-disk").unwrap();
+        let sha_v012 = file_sha256(&v012_bin).unwrap();
+        horon_network_setup::update(&n.home, &v012_bin, &sha_v012).unwrap();
+        fs::write(
+            &state_path,
+            r#"{"status":"idle","current_version":"0.1.2"}"#,
+        )
+        .unwrap();
+
+        // Start the v4 test binary as the live daemon while `home/bin/horon-network` is v0.1.2.
+        n.ok(&["start"]);
+        let live_status = n.ok(&["update-status"]);
+        assert_eq!(live_status["daemon"]["schema_version"], 4);
+        assert_eq!(
+            live_status["daemon"]["binary_sha256"],
+            file_sha256(Path::new(BIN)).unwrap(),
+            "live daemon-state.json must record the running executable SHA-256"
+        );
+        assert_ne!(
+            live_status["daemon"]["binary_sha256"].as_str().unwrap(),
+            sha_v012
+        );
+
+        let v4_bin = work.path().join("v4-offline-replacement");
+        fs::write(&v4_bin, b"v4-offline-replacement-binary").unwrap();
+        let sha_v4_next = file_sha256(&v4_bin).unwrap();
+        let (v4_manifest, pub_key) = write_signed_manifest(
+            &n,
+            work.path(),
+            "0.2.0",
+            ProtocolRange::current(),
+            &v4_bin,
+            &signer_key,
+            "scenario-a-v4",
+        );
+
+        let up = n.ok(&[
+            "update",
+            "--offline",
+            "--manifest",
+            v4_manifest.to_str().unwrap(),
+            "--signer",
+            pub_key.to_str().unwrap(),
+            "--artifact",
+            v4_bin.to_str().unwrap(),
+        ]);
+        assert_eq!(up["updated"], true);
+        assert_eq!(file_sha256(&installed_bin).unwrap(), sha_v4_next);
+
+        let after_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(after_state["previous_sha256"], sha_v012);
+        assert!(
+            after_state.get("previous_schema_version").is_none(),
+            "mismatched live daemon schema_version must NOT be attributed to home/bin/horon-network: {after_state}"
+        );
+
+        let err_offline = n.deny(&["rollback", "--offline"]);
+        assert!(
+            err_offline["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot roll back schema v4 database offline"),
+            "expected fail-closed offline rollback, got: {err_offline}"
+        );
+        assert_eq!(file_sha256(&installed_bin).unwrap(), sha_v4_next);
+
+        n.ok(&["shutdown"]);
+        let err_stopped = n.deny(&["rollback"]);
+        assert!(
+            err_stopped["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot roll back schema v4 database offline"),
+            "expected fail-closed stopped rollback, got: {err_stopped}"
+        );
+        assert_eq!(file_sha256(&installed_bin).unwrap(), sha_v4_next);
+    }
+
+    // Scenario B: Two consecutive `update --manifest ... --offline` runs while a live daemon runs
+    // preserve SHA-pinned `state.current_version` and `state.current_schema_version` cleanly.
+    {
+        let n = Node::new();
+        let setup = n.setup();
+        let installed_bin = PathBuf::from(setup["install"]["binary"].as_str().unwrap());
+        let state_path = n.home.join("setup/upgrade-state.json");
+        let live_pid = n.ok(&["update-status"])["daemon"]["pid"].as_u64().unwrap();
+
+        let bin_1 = work.path().join("offline-v020-bin");
+        fs::write(&bin_1, b"offline-v020-binary-payload").unwrap();
+        let sha_1 = file_sha256(&bin_1).unwrap();
+        let (m1, pub_key) = write_signed_manifest(
+            &n,
+            work.path(),
+            "0.2.0",
+            ProtocolRange::current(),
+            &bin_1,
+            &signer_key,
+            "scenario-b-1",
+        );
+
+        let bin_2 = work.path().join("offline-v021-bin");
+        fs::write(&bin_2, b"offline-v021-binary-payload").unwrap();
+        let sha_2 = file_sha256(&bin_2).unwrap();
+        let (m2, _) = write_signed_manifest(
+            &n,
+            work.path(),
+            "0.2.1",
+            ProtocolRange::current(),
+            &bin_2,
+            &signer_key,
+            "scenario-b-2",
+        );
+
+        let up1 = n.ok(&[
+            "update",
+            "--offline",
+            "--manifest",
+            m1.to_str().unwrap(),
+            "--signer",
+            pub_key.to_str().unwrap(),
+            "--artifact",
+            bin_1.to_str().unwrap(),
+        ]);
+        assert_eq!(up1["updated"], true);
+
+        let up2 = n.ok(&[
+            "update",
+            "--offline",
+            "--manifest",
+            m2.to_str().unwrap(),
+            "--signer",
+            pub_key.to_str().unwrap(),
+            "--artifact",
+            bin_2.to_str().unwrap(),
+        ]);
+        assert_eq!(up2["updated"], true);
+        assert_eq!(file_sha256(&installed_bin).unwrap(), sha_2);
+        assert_eq!(
+            n.ok(&["update-status"])["daemon"]["pid"].as_u64().unwrap(),
+            live_pid,
+            "offline updates must leave the running daemon untouched"
+        );
+
+        let state_after_2: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+        assert_eq!(
+            state_after_2["previous_version"], "0.2.0",
+            "second offline update must preserve SHA-pinned current_version rather than live daemon version: {state_after_2}"
+        );
+        assert_eq!(state_after_2["previous_sha256"], sha_1);
+        assert_eq!(state_after_2["previous_schema_version"], 4);
+        assert_eq!(state_after_2["current_version"], "0.2.1");
+        assert_eq!(state_after_2["current_sha256"], sha_2);
+        assert_eq!(state_after_2["current_schema_version"], 4);
+
+        let rb = n.ok(&["rollback", "--offline"]);
+        assert_eq!(rb["updated"], true);
+        assert_eq!(file_sha256(&installed_bin).unwrap(), sha_1);
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unix_live_cutover_drain_timeout_terminates_candidate_and_restores_disk_state() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::AsyncWriteExt;
+
+    let n = Node::new();
+    let setup = n.setup();
+    let sha_a = setup["install"]["sha256"].as_str().unwrap().to_owned();
+    let installed_bin = PathBuf::from(setup["install"]["binary"].as_str().unwrap());
+    let previous_bin = n
+        .home
+        .join(format!("setup/previous{}", std::env::consts::EXE_SUFFIX));
+    let state_path = n.home.join("setup/upgrade-state.json");
+
+    let work = tempfile::tempdir().unwrap();
+    let signer_key = work.path().join("release.key");
+    write_secret_key(&signer_key, &Identity::generate());
+
+    // Build two distinct valid v4 wrapper binaries (`B` and `C`) that exec the real CLI.
+    let quoted_bin = BIN.replace('\'', r"'\''");
+    let bin_b = work.path().join("horon-v4-drain-b.sh");
+    fs::write(
+        &bin_b,
+        format!("#!/bin/sh\n# drain-b\nexec '{quoted_bin}' \"$@\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin_b, fs::Permissions::from_mode(0o755)).unwrap();
+    let sha_b = file_sha256(&bin_b).unwrap();
+
+    let bin_c = work.path().join("horon-v4-drain-c.sh");
+    fs::write(
+        &bin_c,
+        format!("#!/bin/sh\n# drain-c\nexec '{quoted_bin}' \"$@\"\n"),
+    )
+    .unwrap();
+    fs::set_permissions(&bin_c, fs::Permissions::from_mode(0o755)).unwrap();
+    let sha_c = file_sha256(&bin_c).unwrap();
+    assert_ne!(sha_a, sha_b);
+    assert_ne!(sha_b, sha_c);
+
+    // First upgrade `A -> B` so `bin/horon-network` = `B` and `setup/previous` = `A`.
+    let (m_b, pub_key) = write_signed_manifest(
+        &n,
+        work.path(),
+        "0.2.0",
+        ProtocolRange::current(),
+        &bin_b,
+        &signer_key,
+        "drain-b",
+    );
+    let home_dir = n.home.clone();
+    let m_b_s = m_b.to_str().unwrap().to_owned();
+    let pub_s = pub_key.to_str().unwrap().to_owned();
+    let bin_b_s = bin_b.to_str().unwrap().to_owned();
+    let up_b = tokio::task::spawn_blocking(move || {
+        decode(
+            Command::new(BIN)
+                .arg("--home")
+                .arg(&home_dir)
+                .arg("--json")
+                .env_remove("HORON_NETWORK_URL")
+                .env_remove("HORON_NETWORK_ACTOR")
+                .args([
+                    "update",
+                    "--manifest",
+                    &m_b_s,
+                    "--signer",
+                    &pub_s,
+                    "--artifact",
+                    &bin_b_s,
+                    "--drain-secs",
+                    "10",
+                    "--health-secs",
+                    "15",
+                ])
+                .output()
+                .unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+    assert_eq!(up_b["updated"], true);
+    assert_eq!(file_sha256(&installed_bin).unwrap(), sha_b);
+    assert_eq!(file_sha256(&previous_bin).unwrap(), sha_a);
+
+    // Hold an in-flight incomplete HTTP POST body on daemon `B` so `B` closes its control port
+    // immediately on `Action::Shutdown` yet continues draining and holding `daemon.lock` past
+    // `drain_secs + 5` (6s).
+    let mut stalled = tokio::net::TcpStream::connect(&n.addr).await.unwrap();
+    stalled
+        .write_all(b"POST /v1/rpc HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 128\r\n\r\n{")
+        .await
+        .unwrap();
+    stalled.flush().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Attempt live handover `B -> C` with `--drain-secs 1` (drain deadline = 6s < 10s body read
+    // timeout on `B`).
+    let (m_c, _) = write_signed_manifest(
+        &n,
+        work.path(),
+        "0.3.0",
+        ProtocolRange::current(),
+        &bin_c,
+        &signer_key,
+        "drain-c",
+    );
+    let home_dir = n.home.clone();
+    let m_c_s = m_c.to_str().unwrap().to_owned();
+    let pub_s = pub_key.to_str().unwrap().to_owned();
+    let bin_c_s = bin_c.to_str().unwrap().to_owned();
+    let err_c = tokio::task::spawn_blocking(move || {
+        let o = Command::new(BIN)
+            .arg("--home")
+            .arg(&home_dir)
+            .arg("--json")
+            .env_remove("HORON_NETWORK_URL")
+            .env_remove("HORON_NETWORK_ACTOR")
+            .args([
+                "update",
+                "--manifest",
+                &m_c_s,
+                "--signer",
+                &pub_s,
+                "--artifact",
+                &bin_c_s,
+                "--drain-secs",
+                "1",
+                "--health-secs",
+                "10",
+            ])
+            .output()
+            .unwrap();
+        assert!(!o.status.success(), "drain timeout handover must fail");
+        serde_json::from_slice::<Value>(&o.stderr).unwrap()
+    })
+    .await
+    .unwrap();
+
+    let err_msg = err_c["error"].as_str().unwrap();
+    assert!(
+        err_msg.contains("daemon.lock") && err_msg.contains("still holds daemon.lock"),
+        "expected drain timeout reporting daemon.lock held, got: {err_c}"
+    );
+
+    // Release the stalled request so daemon `B` finishes draining and exits cleanly.
+    drop(stalled);
+    for _ in 0..80 {
+        if n.ok(&["update-status"])["daemon_running"] == false {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // Because `live_cutover` terminated unpromoted candidate `C`, once `B` exits no daemon holds
+    // `daemon.lock` (candidate `C` did NOT survive to take over).
+    assert_eq!(
+        n.ok(&["update-status"])["daemon_running"],
+        false,
+        "unpromoted candidate C must have been killed before returning drain timeout"
+    );
+
+    // Disk binaries, setup manifest, and upgrade-state.json must match `B` installed + `A` in
+    // `setup/previous`, with zero trace of `C`.
+    assert_eq!(file_sha256(&installed_bin).unwrap(), sha_b);
+    assert_eq!(
+        file_sha256(&previous_bin).unwrap(),
+        sha_a,
+        "setup/previous must still preserve A after drain-timeout rollback"
+    );
+    let manifest_raw = fs::read_to_string(n.home.join("setup/manifest.json")).unwrap();
+    assert!(
+        !manifest_raw.contains(&sha_c),
+        "setup/manifest.json must contain zero trace of C after drain-timeout rollback"
+    );
+    let state_after: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(state_after["status"], "rolled_back");
+    assert_eq!(state_after["current_sha256"], sha_b);
+    assert_eq!(state_after["previous_sha256"], sha_a);
+    assert_eq!(state_after["previous_schema_version"], 4);
+}

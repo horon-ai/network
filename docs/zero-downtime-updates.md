@@ -41,7 +41,8 @@ horon-network upgrade \
   --signer ./release-signing-key.pub.json \
   --artifact ./horon-network-aarch64-apple-darwin
 
-# Legacy offline/local checksum replacement (still supported)
+# Positional local checksum update (live handover on schema v4+ DBs, or offline on pre-v4 DBs;
+# offline/stopped updates on schema v4+ DBs require a verified --manifest with min_schema_version >= 4)
 horon-network update ./horon-network <64-hex-sha256>
 ```
 
@@ -122,6 +123,7 @@ Every upgrade or rollback appends newline-delimited JSON records containing `tim
 
 - **Schema compatibility and v4 downgrade/rollback guard**: Forward-only additive SQLite migrations (`PRAGMA user_version`) keep older and newer binaries compatible during the overlap window. Breaking schema changes increment `min_schema_version` (schema v4 rebuilds `permits` with `attempt`/`required` columns and adds reply-policy/required-reply tables). On a v4+ database:
   - `update` (even with `--allow-downgrade`) fails closed before downloading or staging if a signed manifest declares `min_schema_version < db_schema`.
+  - Positional `update PATH SHA256` works for live zero-downtime handover (where the live probe verifies `schema_version`) and pre-v4 databases, whereas offline (`--offline`) or stopped-daemon updates on schema v4+ databases fail closed and require a verified `--manifest` (`min_schema_version >= 4`) to prevent accidental v4→v3 downgrades.
   - Live handover and live `rollback` verify `status["schema_version"] >= db_schema` from the candidate's signed `Action::Status` response before stopping the live v4 daemon, terminating any pre-v4 candidate while keeping the active daemon intact.
-  - Stopped or `--offline` `rollback` requires `UpgradeState.previous_schema_version >= db_schema` and fails closed before swapping binaries if the prior binary's schema support is unknown or `< 4`. To downgrade from schema v4 to v0.1.2 or earlier, restore from a pre-v4 backup offline.
+  - Stopped or `--offline` `rollback` requires `UpgradeState.previous_schema_version >= db_schema` (bound to the installed binary's SHA-256 digest) and fails closed before swapping binaries if the prior binary's schema support is unknown or `< 4`. To downgrade from schema v4 to v0.1.2 or earlier, restore from a pre-v4 backup offline.
 - **Supervisors (`systemd` / `launchd` / Docker)**: When running under an external supervisor that tracks the foreground PID of `serve`, use container rolling replacement or `--offline` plus supervisor reload rather than detaching a child daemon inside the same container PID namespace.

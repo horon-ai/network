@@ -8932,3 +8932,130 @@ fn round14_r14b4_e2ee_duplicate_send_across_epoch_rotation() {
         "expected outdated epoch rejection for new client_id, got: {err_new_stale}"
     );
 }
+
+#[test]
+fn e2ee_duplicate_send_omitting_epoch_deduplicates_and_rejects_mismatched_ciphertext() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = horon_network_crypto::Identity::generate();
+    let alice = horon_network_crypto::Identity::generate();
+    let bot0 = horon_network_crypto::Identity::generate();
+    let mut db = Store::init(
+        &dir.path().join("e2ee-dup-omit-epoch.db"),
+        [54; 32],
+        &admin.public().fingerprint(),
+    )
+    .unwrap();
+
+    let send_req = |store: &mut Store,
+                    who: &horon_network_crypto::Identity,
+                    id: &str,
+                    t: i64,
+                    action: Value| {
+        let r = Request {
+            actor: id.into(),
+            nonce: hex::encode(random_key()),
+            time: t,
+            action: serde_json::from_value(action).unwrap(),
+        };
+        store.apply_with_public(&who.public(), r, t)
+    };
+
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        100,
+        json!({"op":"create","room":"vault","e2ee":true}),
+    )
+    .unwrap();
+    for (id, ident, human) in [("alice", &alice, true), ("bot0", &bot0, false)] {
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":ident.public().fingerprint(),"human":human,"capability":"chat"}),
+        )
+        .unwrap();
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            100,
+            json!({"op":"invite","room":"vault","peer":id}),
+        )
+        .unwrap();
+        send_req(&mut db, ident, id, 100, json!({"op":"join","room":"vault"})).unwrap();
+    }
+
+    let key_e1 = random_key();
+    let ct_orig = horon_network_crypto::seal_e2ee_message(
+        &key_e1,
+        "vault",
+        1,
+        "alice",
+        "omit-epoch-1",
+        None,
+        br#"{"text":"secret without epoch"}"#,
+    )
+    .unwrap();
+    let ct_diff = horon_network_crypto::seal_e2ee_message(
+        &key_e1,
+        "vault",
+        1,
+        "alice",
+        "omit-epoch-1",
+        None,
+        br#"{"text":"different ciphertext"}"#,
+    )
+    .unwrap();
+
+    // 1. E2EE Send omitting optional `epoch` commits at room epoch 1.
+    let first = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        101,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_orig,"id":"omit-epoch-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap();
+    assert_eq!(first["seq"], 1);
+    assert_eq!(first["duplicate"], false);
+
+    let history = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        102,
+        json!({"op":"history","room":"vault","after":0}),
+    )
+    .unwrap();
+    assert_eq!(history[0]["epoch"], 1);
+
+    // 2. Retrying the identical request (still omitting `epoch`) deduplicates cleanly.
+    let dup = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        103,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_orig,"id":"omit-epoch-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap();
+    assert_eq!(dup["duplicate"], true);
+    assert_eq!(dup["seq"], 1);
+    assert_eq!(dup["required"], first["required"]);
+
+    // 3. Retrying with different ciphertext (still omitting `epoch`) fails closed.
+    let err_diff = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        104,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct_diff,"id":"omit-epoch-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err_diff.to_string(),
+        "message ID reused with different content"
+    );
+}

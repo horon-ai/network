@@ -743,40 +743,43 @@ async fn apply_and_handover(
     let existing_bin_sha = file_sha256(&installed_bin_path).ok();
     let mut state = UpgradeState::load(&home.0)?;
 
-    let (old_version, old_schema_version) =
-        if let (true, Some(s), Some(pid)) = (running, old_state.as_ref(), old_pid) {
-            let live_verified = if let Some(ctrl_raw) = old_ctrl.as_deref()
-                && let Ok(ctrl_addr) = parse_loopback_control_addr(ctrl_raw)
-                && let Ok(http) = local_probe_client()
-                && let Ok(resp) = http.get(format!("http://{ctrl_addr}/health")).send().await
-                && resp.status().is_success()
-                && let Ok(health) = read_bounded_health_json(resp).await
-            {
-                health["pid"].as_u64() == Some(u64::from(pid))
-            } else {
-                false
-            };
-            if live_verified {
-                (
-                    s["version"].as_str().map(str::to_owned),
-                    s["schema_version"]
-                        .as_u64()
-                        .and_then(|v| u32::try_from(v).ok()),
-                )
-            } else if existing_bin_sha.is_some()
-                && state.current_sha256.as_deref() == existing_bin_sha.as_deref()
-            {
-                (state.current_version.clone(), state.current_schema_version)
-            } else {
-                (None, None)
-            }
-        } else if existing_bin_sha.is_some()
-            && state.current_sha256.as_deref() == existing_bin_sha.as_deref()
+    let (old_version, old_schema_version) = if let Some(bin_sha) = existing_bin_sha.as_deref()
+        && state
+            .current_sha256
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(bin_sha))
+    {
+        (state.current_version.clone(), state.current_schema_version)
+    } else if let (true, Some(s), Some(pid)) = (running, old_state.as_ref(), old_pid)
+        && let Some(bin_sha) = existing_bin_sha.as_deref()
+        && s["binary_sha256"]
+            .as_str()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(bin_sha))
+    {
+        let live_verified = if let Some(ctrl_raw) = old_ctrl.as_deref()
+            && let Ok(ctrl_addr) = parse_loopback_control_addr(ctrl_raw)
+            && let Ok(http) = local_probe_client()
+            && let Ok(resp) = http.get(format!("http://{ctrl_addr}/health")).send().await
+            && resp.status().is_success()
+            && let Ok(health) = read_bounded_health_json(resp).await
         {
-            (state.current_version.clone(), state.current_schema_version)
+            health["pid"].as_u64() == Some(u64::from(pid))
+        } else {
+            false
+        };
+        if live_verified {
+            (
+                s["version"].as_str().map(str::to_owned),
+                s["schema_version"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok()),
+            )
         } else {
             (None, None)
-        };
+        }
+    } else {
+        (None, None)
+    };
 
     // Preserve any existing `setup/previous` rollback binary before staging overwrites it so an
     // automatic rollback of a rejected candidate never leaves the rejected candidate in
@@ -1304,8 +1307,17 @@ async fn live_cutover(
         );
     }
 
-    let drain_deadline = Instant::now() + Duration::from_secs(drain_secs + 5);
-    let http = local_probe_client()?;
+    let drain_deadline = Instant::now() + Duration::from_secs(drain_secs.saturating_add(5));
+    let http = match local_probe_client() {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&probe_ready);
+            let _ = restore_previous_binary(home, prev_backup, prior_previous);
+            return Err(err);
+        }
+    };
     while Instant::now() < drain_deadline {
         let old_gone = match validated_old_ctrl {
             Some(addr) => http
@@ -1328,22 +1340,21 @@ async fn live_cutover(
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     let _ = fs::remove_file(&probe_ready);
-    // If the old daemon is still responding after the drain deadline, terminate the candidate so
-    // two daemon versions are never left running concurrently on SO_REUSEPORT.
-    let old_still_alive = match validated_old_ctrl {
-        Some(addr) => http
-            .get(format!("http://{addr}/health"))
-            .send()
-            .await
-            .is_ok(),
-        None => false,
-    };
-    if old_still_alive {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = restore_previous_binary(home, prev_backup, prior_previous);
+    // Candidate never completed promotion onto `daemon.lock`. Always kill and reap the unpromoted
+    // candidate and restore on-disk binaries before returning Err so disk state stays consistent
+    // with `UpgradeState` (`rolled_back`) even when the old daemon closed its control listener
+    // immediately on shutdown while still draining and holding `daemon.lock`.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = restore_previous_binary(home, prev_backup, prior_previous);
+    if !home.is_daemon_stopped() {
+        bail!(
+            "timed out waiting for previous daemon to drain and hand over daemon.lock (previous daemon still holds daemon.lock); candidate stopped and previous binary restored"
+        );
     }
-    bail!("timed out waiting for previous daemon to drain and hand over daemon.lock")
+    bail!(
+        "timed out waiting for replacement daemon to acquire daemon.lock and publish daemon-state.json (daemon.lock is no longer held); candidate stopped and previous binary restored"
+    )
 }
 
 #[cfg(not(unix))]
@@ -1358,8 +1369,17 @@ async fn live_cutover(
     health_secs: u64,
     required_schema: u32,
 ) -> Result<(&'static str, u32, String, Option<u32>)> {
-    send_shutdown(home, old_ctrl).await?;
-    home.await_stop().await?;
+    if let Err(err) = send_shutdown(home, old_ctrl).await {
+        let _ = restore_previous_binary(home, prev_backup, prior_previous);
+        return Err(err).context("draining the previous daemon failed; restored previous binary");
+    }
+    let stop_timeout = Duration::from_secs(drain_secs.saturating_add(5));
+    if let Err(err) = home.await_stop_within(stop_timeout).await {
+        let _ = restore_previous_binary(home, prev_backup, prior_previous);
+        return Err(err).context(
+            "previous daemon did not stop within drain timeout; restored previous binary",
+        );
+    }
 
     let state_path = home.daemon_state_path();
     let started = spawn_replacement(home, installed_bin, false, Some(&state_path), drain_secs);

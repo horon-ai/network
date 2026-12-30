@@ -279,11 +279,11 @@ impl ContextTx<'_> {
                         old["parent"] == json!(parent),
                         "message ID reused with different content"
                     );
-                    if room_e2ee {
-                        let req_epoch = client_epoch.unwrap_or(0);
-                        if req_epoch != old_epoch {
-                            bail!("message ID already committed at epoch {old_epoch}");
-                        }
+                    if room_e2ee
+                        && let Some(req_epoch) = client_epoch
+                        && req_epoch != old_epoch
+                    {
+                        bail!("message ID already committed at epoch {old_epoch}");
                     }
                     ensure!(
                         old["untrusted"] == data,

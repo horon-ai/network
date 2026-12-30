@@ -5281,11 +5281,11 @@ impl<D: SqlDb> ContextOp<'_, D> {
                         old["parent"] == json!(parent),
                         "message ID reused with different content"
                     );
-                    if room_e2ee {
-                        let req_epoch = client_epoch.unwrap_or(0);
-                        if req_epoch != old_epoch {
-                            bail!("message ID already committed at epoch {old_epoch}");
-                        }
+                    if room_e2ee
+                        && let Some(req_epoch) = client_epoch
+                        && req_epoch != old_epoch
+                    {
+                        bail!("message ID already committed at epoch {old_epoch}");
                     }
                     ensure!(
                         old["untrusted"] == data,
@@ -15372,6 +15372,123 @@ mod tests {
                 .unwrap_or("")
                 .contains("E2EE key sync required"),
             "expected outdated epoch rejection, got: {err_new_stale}"
+        );
+    }
+
+    #[test]
+    fn e2ee_duplicate_send_omitting_epoch_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let alice = Identity::generate();
+        let bot0 = Identity::generate();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"vault","e2ee":true}),
+            100,
+        );
+        for (id, ident, human) in [("alice", &alice, true), ("bot0", &bot0, false)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":ident.public().fingerprint(),"human":human,"capability":"chat"}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"vault","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                ident,
+                id,
+                json!({"op":"join","room":"vault"}),
+                100,
+            );
+        }
+
+        let key_e1 = random_key();
+        let ct_orig = horon_network_crypto::seal_e2ee_message(
+            &key_e1,
+            "vault",
+            1,
+            "alice",
+            "w-omit-epoch-1",
+            None,
+            br#"{"text":"secret without epoch"}"#,
+        )
+        .unwrap();
+        let ct_diff = horon_network_crypto::seal_e2ee_message(
+            &key_e1,
+            "vault",
+            1,
+            "alice",
+            "w-omit-epoch-1",
+            None,
+            br#"{"text":"different ciphertext"}"#,
+        )
+        .unwrap();
+
+        // 1. E2EE Send omitting optional `epoch` commits at room epoch 1.
+        let (first, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_orig,"id":"w-omit-epoch-1","require":["bot0"],"deadline":300}),
+            101,
+        );
+        assert_eq!(first["result"]["seq"], 1, "{first}");
+        assert_eq!(first["result"]["duplicate"], false);
+
+        let (history, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"history","room":"vault","after":0}),
+            102,
+        );
+        assert_eq!(history["result"][0]["epoch"], 1, "{history}");
+
+        // 2. Retrying the identical request (still omitting `epoch`) deduplicates cleanly.
+        let (dup, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_orig,"id":"w-omit-epoch-1","require":["bot0"],"deadline":300}),
+            103,
+        );
+        assert_eq!(dup["result"]["duplicate"], true, "{dup}");
+        assert_eq!(dup["result"]["seq"], 1);
+        assert_eq!(dup["result"]["required"], first["result"]["required"]);
+
+        // 3. Retrying with different ciphertext (still omitting `epoch`) fails closed.
+        let (err_diff, _) = sealed_json(
+            &store,
+            &relay,
+            &alice,
+            "alice",
+            json!({"op":"send","room":"vault","text":"","ciphertext":ct_diff,"id":"w-omit-epoch-1","require":["bot0"],"deadline":300}),
+            104,
+        );
+        assert_eq!(
+            err_diff["error"], "message ID reused with different content",
+            "{err_diff}"
         );
     }
 }
