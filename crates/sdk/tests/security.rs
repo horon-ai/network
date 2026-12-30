@@ -54,6 +54,18 @@ async fn relay_rejects_browser_origin_and_fetch_metadata_and_sets_security_heade
         health.headers().get("x-content-type-options").unwrap(),
         "nosniff"
     );
+    assert_eq!(health.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(
+        health.headers().get("referrer-policy").unwrap(),
+        "no-referrer"
+    );
+    assert_eq!(
+        health
+            .headers()
+            .get("cross-origin-resource-policy")
+            .unwrap(),
+        "same-origin"
+    );
 
     for (header_name, header_val) in [
         ("Origin", "https://evil.example"),

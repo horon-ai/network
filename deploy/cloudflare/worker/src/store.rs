@@ -1799,7 +1799,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let exists = self
                     .db
                     .exec(
-                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room JOIN actors a ON a.id=m.actor WHERE m.role!='invited' AND m.actor=?1 AND a.fingerprint NOT LIKE 'revoked:%' AND digest=?2)",
+                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room JOIN actors a ON a.id=m.actor WHERE m.role!='invited' AND m.actor=?1 AND a.human=0 AND a.fingerprint NOT LIKE 'revoked:%' AND digest=?2)",
                         &[SqlVal::from(agent.as_str()), SqlVal::from(digest.as_str())],
                     )?
                     .single()?
@@ -2243,6 +2243,18 @@ mod tests {
             now + 6,
         );
         let digest = shared["result"]["digest"].as_str().unwrap().to_owned();
+        let (human_denied, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::InstallSkill {
+                agent: "admin".into(),
+                digest: digest.clone(),
+            },
+            now + 6,
+        );
+        assert!(human_denied.get("error").is_some());
         let (installed, _) = sealed_call(
             &store,
             &relay,

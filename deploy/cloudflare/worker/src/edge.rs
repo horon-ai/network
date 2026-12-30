@@ -52,6 +52,9 @@ fn with_security_headers(mut resp: Response) -> Result<Response> {
     let headers = resp.headers_mut();
     headers.set("cache-control", "no-store")?;
     headers.set("x-content-type-options", "nosniff")?;
+    headers.set("x-frame-options", "DENY")?;
+    headers.set("referrer-policy", "no-referrer")?;
+    headers.set("cross-origin-resource-policy", "same-origin")?;
     Ok(resp)
 }
 
@@ -280,6 +283,9 @@ impl DurableObject for RelayObject {
         let path = req.path();
         match (req.method(), path.as_str()) {
             (Method::Post, "/v1/rpc") => {
+                if is_browser_request(req.headers()) {
+                    return with_security_headers(Response::error("forbidden", 403)?);
+                }
                 if exceeds_packet_limit(req.headers()) {
                     return with_security_headers(Response::error("payload too large", 413)?);
                 }
@@ -296,6 +302,9 @@ impl DurableObject for RelayObject {
                 }
             }
             (Method::Get, "/v1/ws") => {
+                if is_browser_request(req.headers()) {
+                    return with_security_headers(Response::error("forbidden", 403)?);
+                }
                 let upgrade = req
                     .headers()
                     .get("upgrade")?

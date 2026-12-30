@@ -7,7 +7,7 @@ use axum::{
         DefaultBodyLimit, Request as HttpRequest, State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -104,6 +104,8 @@ fn exceeds_packet_limit(headers: &HeaderMap) -> bool {
     })
 }
 
+const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-policy");
+
 async fn security_headers(req: HttpRequest, next: Next) -> Response {
     let mut response = next.run(req).await;
     let headers = response.headers_mut();
@@ -112,6 +114,12 @@ async fn security_headers(req: HttpRequest, next: Next) -> Response {
         header::X_CONTENT_TYPE_OPTIONS,
         HeaderValue::from_static("nosniff"),
     );
+    headers.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(CORP_HEADER, HeaderValue::from_static("same-origin"));
     response
 }
 
