@@ -117,40 +117,49 @@ fn write_secret_key(path: &Path, id: &Identity) {
     }
 }
 
-fn write_signed_manifest(
+struct SignedManifestSpec<'a> {
+    version: &'a str,
+    protocol: ProtocolRange,
+    min_schema_version: u32,
+    artifact_path: &'a Path,
+    signer_key_path: &'a Path,
+    stem: &'a str,
+}
+
+fn write_signed_manifest_spec(
     node: &Node,
     dir: &Path,
-    version: &str,
-    protocol: ProtocolRange,
-    artifact_path: &Path,
-    signer_key_path: &Path,
-    stem: &str,
+    spec: SignedManifestSpec<'_>,
 ) -> (PathBuf, PathBuf) {
-    let sha256 = file_sha256(artifact_path).unwrap();
-    let size = fs::metadata(artifact_path).unwrap().len();
+    let sha256 = file_sha256(spec.artifact_path).unwrap();
+    let size = fs::metadata(spec.artifact_path).unwrap().len();
     let mut artifacts = BTreeMap::new();
     artifacts.insert(
         current_target().to_owned(),
         ArtifactEntry {
-            url: format!("https://github.com/horon-ai/network/releases/download/v{version}/bin"),
+            url: format!(
+                "https://github.com/horon-ai/network/releases/download/v{}/bin",
+                spec.version
+            ),
             sha256,
             size,
         },
     );
     let unsigned = ReleaseManifest {
         schema_version: 1,
-        version: version.to_owned(),
-        protocol,
-        min_schema_version: 1,
+        version: spec.version.to_owned(),
+        protocol: spec.protocol,
+        min_schema_version: spec.min_schema_version,
         published_at: "2026-12-30T00:00:00Z".into(),
         notes_url: Some(format!(
-            "https://github.com/horon-ai/network/releases/tag/v{version}"
+            "https://github.com/horon-ai/network/releases/tag/v{}",
+            spec.version
         )),
         artifacts,
     };
-    let unsigned_path = dir.join(format!("{stem}.unsigned.json"));
-    let signed_path = dir.join(format!("{stem}.signed.json"));
-    let pub_path = dir.join(format!("{stem}.pub.json"));
+    let unsigned_path = dir.join(format!("{}.unsigned.json", spec.stem));
+    let signed_path = dir.join(format!("{}.signed.json", spec.stem));
+    let pub_path = dir.join(format!("{}.pub.json", spec.stem));
     fs::write(
         &unsigned_path,
         serde_json::to_vec_pretty(&unsigned).unwrap(),
@@ -160,13 +169,36 @@ fn write_signed_manifest(
         "manifest-sign",
         unsigned_path.to_str().unwrap(),
         "--key",
-        signer_key_path.to_str().unwrap(),
+        spec.signer_key_path.to_str().unwrap(),
         "--output",
         signed_path.to_str().unwrap(),
         "--public-out",
         pub_path.to_str().unwrap(),
     ]);
     (signed_path, pub_path)
+}
+
+fn write_signed_manifest(
+    node: &Node,
+    dir: &Path,
+    version: &str,
+    protocol: ProtocolRange,
+    artifact_path: &Path,
+    signer_key_path: &Path,
+    stem: &str,
+) -> (PathBuf, PathBuf) {
+    write_signed_manifest_spec(
+        node,
+        dir,
+        SignedManifestSpec {
+            version,
+            protocol,
+            min_schema_version: horon_network_setup::CURRENT_SCHEMA_VERSION,
+            artifact_path,
+            signer_key_path,
+            stem,
+        },
+    )
 }
 
 #[test]
@@ -756,4 +788,303 @@ fn update_policy_and_offline_update_rollback_preserve_state() {
         ]);
         assert_eq!(fs::read_to_string(&protected).unwrap(), "untouched");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn schema_v4_guards_downgrade_manifest_live_candidate_and_offline_rollback() {
+    let n = Node::new();
+    let setup = n.setup();
+    let orig_sha = setup["install"]["sha256"].as_str().unwrap().to_owned();
+    let installed_bin = PathBuf::from(setup["install"]["binary"].as_str().unwrap());
+    n.ok(&["create", "schema-guard"]);
+    n.ok(&["send", "schema-guard", "v4-msg-1", "--id", "sg-1"]);
+
+    // Verify v4 daemon advertises schema_version 4 in both /health and daemon-state.json.
+    let health = n.ok(&["health"]);
+    assert_eq!(health["schema_version"], 4);
+    let status_before = n.ok(&["update-status"]);
+    let pid_before = status_before["daemon"]["pid"].as_u64().unwrap();
+    assert_eq!(status_before["daemon"]["schema_version"], 4);
+
+    let work = tempfile::tempdir().unwrap();
+    let signer_key = work.path().join("release.key");
+    write_secret_key(&signer_key, &Identity::generate());
+
+    // 1. `--allow-downgrade` with a signed pre-v4 manifest (`min_schema_version: 1`, both an older
+    //    SemVer release like 0.1.1 and a 0.1.2 manifest) against a v4 DB must fail closed BEFORE
+    //    staging/handover.
+    let fake_v012_bin = work.path().join("fake-v012-bin");
+    fs::write(&fake_v012_bin, b"simulated-v012-artifact").unwrap();
+    for (ver, stem) in [("0.1.1", "v011"), ("0.1.2", "v012")] {
+        let (legacy_manifest, pub_key) = write_signed_manifest_spec(
+            &n,
+            work.path(),
+            SignedManifestSpec {
+                version: ver,
+                protocol: ProtocolRange::current(),
+                min_schema_version: 1,
+                artifact_path: &fake_v012_bin,
+                signer_key_path: &signer_key,
+                stem,
+            },
+        );
+        let downgrade_err = n.deny(&[
+            "update",
+            "--allow-downgrade",
+            "--manifest",
+            legacy_manifest.to_str().unwrap(),
+            "--signer",
+            pub_key.to_str().unwrap(),
+            "--artifact",
+            fake_v012_bin.to_str().unwrap(),
+        ]);
+        assert!(
+            downgrade_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("cannot downgrade database at schema v4"),
+            "expected v4 schema downgrade guard for {ver}, got: {downgrade_err}"
+        );
+    }
+    assert_eq!(file_sha256(&installed_bin).unwrap(), orig_sha);
+    assert!(
+        !n.home
+            .join(format!("setup/previous{}", std::env::consts::EXE_SUFFIX))
+            .exists(),
+        "downgrade rejection must happen before staging setup/previous"
+    );
+    assert_eq!(
+        n.ok(&["update-status"])["daemon"]["pid"].as_u64().unwrap(),
+        pid_before
+    );
+
+    // 2. Live handover & live rollback against a mock v0.1.2 candidate that passes `/health` and
+    //    signed `Action::Status` WITHOUT `"schema_version"` must fail closed in `verify_candidate`
+    //    and leave the v4 daemon running intact.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let relay_key: Identity =
+            serde_json::from_slice(&fs::read(n.home.join("relay.key")).unwrap()).unwrap();
+        let pid_file = work.path().join("mock-v012.pid");
+        let pid_file_health = pid_file.clone();
+
+        let mock_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_ctrl_addr = mock_listener.local_addr().unwrap();
+        let (mock_quit_tx, mock_quit_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let mock_relay_key = Arc::new(relay_key);
+        let mock_app = axum::Router::new()
+            .route(
+                "/health",
+                axum::routing::get(move || {
+                    let pid_file = pid_file_health.clone();
+                    async move {
+                        let pid: u32 = fs::read_to_string(&pid_file)
+                            .ok()
+                            .and_then(|s| s.trim().parse().ok())
+                            .unwrap_or(0);
+                        axum::Json(serde_json::json!({
+                            "ok": true,
+                            "draining": false,
+                            "version": "0.1.2",
+                            "protocol": {"min": 1, "max": 1},
+                            "pid": pid,
+                            "active_requests": 0,
+                            "active_sockets": 0
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/v1/rpc",
+                axum::routing::post(move |body: axum::body::Bytes| {
+                    let relay_key = mock_relay_key.clone();
+                    async move {
+                        let packet = serde_json::from_slice(&body)
+                            .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?;
+                        let (_public, plain, session) =
+                            horon_network_crypto::accept(&relay_key, packet)
+                                .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?;
+                        let req: horon_network_sdk::Request = serde_json::from_slice(&plain)
+                            .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?;
+                        let resp = match req.action {
+                            Action::Status { room: None } => serde_json::json!({
+                                "result": {
+                                    "actor": req.actor,
+                                    "human": true,
+                                    "time": horon_network_sdk::now(),
+                                    "protocol": 1,
+                                    "protocol_min": 1,
+                                    "protocol_max": 1,
+                                    "version": "0.1.2"
+                                }
+                            }),
+                            _ => serde_json::json!({"error": "unexpected action"}),
+                        };
+                        let encoded = serde_json::to_vec(&resp).unwrap();
+                        session
+                            .reply(&encoded)
+                            .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                    }
+                }),
+            );
+        let mock_server = tokio::spawn(async move {
+            let _ = axum::serve(mock_listener, mock_app)
+                .with_graceful_shutdown(async move {
+                    let _ = mock_quit_rx.await;
+                })
+                .await;
+        });
+
+        let mock_bin = work.path().join("mock-v012-daemon.sh");
+        let script = format!(
+            "#!/bin/sh\n\
+             READY=\"\"\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--ready-file\" ]; then\n\
+                 shift\n\
+                 READY=\"$1\"\n\
+               fi\n\
+               shift\n\
+             done\n\
+             printf '%s' \"$$\" > '{pid_file}'\n\
+             printf '{{\"pid\":%s,\"version\":\"0.1.2\",\"protocol\":{{\"min\":1,\"max\":1}},\"bind\":\"{bind}\",\"control_addr\":\"{ctrl}\",\"started_at\":1}}' \"$$\" > \"$READY\"\n\
+             trap 'exit 0' TERM INT\n\
+             while :; do sleep 1; done\n",
+            pid_file = pid_file.display(),
+            bind = n.addr,
+            ctrl = mock_ctrl_addr,
+        );
+        fs::write(&mock_bin, script).unwrap();
+        fs::set_permissions(&mock_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let mock_sha = file_sha256(&mock_bin).unwrap();
+
+        // 2a. Live handover (`update <mock_bin> <sha>`) fails closed in verify_candidate.
+        let home_dir = n.home.clone();
+        let mock_bin_s = mock_bin.to_str().unwrap().to_owned();
+        let mock_sha_s = mock_sha.clone();
+        let live_upd_err = tokio::task::spawn_blocking(move || {
+            let o = Command::new(BIN)
+                .arg("--home")
+                .arg(&home_dir)
+                .arg("--json")
+                .env_remove("HORON_NETWORK_URL")
+                .env_remove("HORON_NETWORK_ACTOR")
+                .args(["update", &mock_bin_s, &mock_sha_s, "--health-secs", "6"])
+                .output()
+                .unwrap();
+            assert!(!o.status.success(), "mock v0.1.2 handover must be rejected");
+            serde_json::from_slice::<Value>(&o.stderr).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            live_upd_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not support on-disk database schema v4"),
+            "expected verify_candidate schema v4 error, got: {live_upd_err}"
+        );
+        assert_eq!(file_sha256(&installed_bin).unwrap(), orig_sha);
+        assert_eq!(
+            n.ok(&["update-status"])["daemon"]["pid"].as_u64().unwrap(),
+            pid_before,
+            "original v4 daemon must remain alive untouched after candidate schema rejection"
+        );
+        n.ok(&["send", "schema-guard", "still-alive", "--id", "sg-2"]);
+
+        // 2b. Live rollback when `setup/previous` is a v0.1.2 binary without `schema_version`
+        //     also fails closed in verify_candidate and preserves the running v4 daemon.
+        n.ok(&["shutdown"]);
+        n.ok(&["update", "--offline", mock_bin.to_str().unwrap(), &mock_sha]);
+        n.ok(&["update", "--offline", BIN, &orig_sha, "--force"]);
+        n.ok(&["start"]);
+        let pid_restarted = n.ok(&["update-status"])["daemon"]["pid"].as_u64().unwrap();
+
+        let home_dir = n.home.clone();
+        let live_rb_err = tokio::task::spawn_blocking(move || {
+            let o = Command::new(BIN)
+                .arg("--home")
+                .arg(&home_dir)
+                .arg("--json")
+                .env_remove("HORON_NETWORK_URL")
+                .env_remove("HORON_NETWORK_ACTOR")
+                .args(["rollback", "--health-secs", "6"])
+                .output()
+                .unwrap();
+            assert!(
+                !o.status.success(),
+                "mock v0.1.2 live rollback must be rejected"
+            );
+            serde_json::from_slice::<Value>(&o.stderr).unwrap()
+        })
+        .await
+        .unwrap();
+        assert!(
+            live_rb_err["error"]
+                .as_str()
+                .unwrap()
+                .contains("does not support on-disk database schema v4"),
+            "expected verify_candidate schema v4 error on live rollback, got: {live_rb_err}"
+        );
+        assert_eq!(file_sha256(&installed_bin).unwrap(), orig_sha);
+        assert_eq!(
+            n.ok(&["update-status"])["daemon"]["pid"].as_u64().unwrap(),
+            pid_restarted,
+            "running v4 daemon must remain untouched after rejected live rollback"
+        );
+        assert_eq!(n.ok(&["doctor"])["ok"], true);
+
+        let _ = mock_quit_tx.send(());
+        let _ = mock_server.await;
+    }
+
+    // 3. Stopped/offline `rollback` against a v4 DB when `UpgradeState.previous_schema_version`
+    //    is absent (`None`, pre-fix upgrade-state.json) or `Some(3)` must fail closed BEFORE
+    //    replacing `bin/horon-network`.
+    n.ok(&["shutdown"]);
+    let alt_bin = work.path().join("alt-v4-bin");
+    fs::write(&alt_bin, b"staged-v4-replacement-binary").unwrap();
+    let alt_sha = file_sha256(&alt_bin).unwrap();
+    n.ok(&["update", "--offline", alt_bin.to_str().unwrap(), &alt_sha]);
+    assert_eq!(file_sha256(&installed_bin).unwrap(), alt_sha);
+
+    let state_path = n.home.join("setup/upgrade-state.json");
+    let mut raw_state: Value = serde_json::from_slice(&fs::read(&state_path).unwrap()).unwrap();
+    assert_eq!(raw_state["previous_schema_version"], 4);
+
+    // 3a. Legacy upgrade-state.json omitting `previous_schema_version` (`None`), daemon stopped.
+    raw_state
+        .as_object_mut()
+        .unwrap()
+        .remove("previous_schema_version");
+    fs::write(&state_path, serde_json::to_vec_pretty(&raw_state).unwrap()).unwrap();
+    let err_none = n.deny(&["rollback"]);
+    assert!(
+        err_none["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot roll back schema v4 database offline"),
+        "expected offline rollback guard for unknown previous_schema_version, got: {err_none}"
+    );
+    assert_eq!(
+        file_sha256(&installed_bin).unwrap(),
+        alt_sha,
+        "installed binary must stay untouched when offline rollback is refused"
+    );
+
+    // 3b. Explicit older schema support (`Some(3)`).
+    raw_state["previous_schema_version"] = Value::from(3);
+    fs::write(&state_path, serde_json::to_vec_pretty(&raw_state).unwrap()).unwrap();
+    let err_v3 = n.deny(&["rollback", "--offline"]);
+    assert!(
+        err_v3["error"]
+            .as_str()
+            .unwrap()
+            .contains("cannot roll back schema v4 database offline"),
+        "expected offline rollback guard for previous_schema_version=3, got: {err_v3}"
+    );
+    assert_eq!(file_sha256(&installed_bin).unwrap(), alt_sha);
 }

@@ -126,6 +126,7 @@ struct CutoverConfig {
     offline: bool,
     drain_secs: u64,
     health_secs: u64,
+    required_schema: u32,
 }
 
 struct VerifiedTarget {
@@ -535,6 +536,8 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
         opts.binary.is_some() == opts.sha256.is_some(),
         "positional legacy update requires both <BINARY> and <SHA256>"
     );
+    let db_schema =
+        horon_network_core::Store::db_schema_version(&home.path("network.db"))?.unwrap_or(0);
     let target = if let (Some(binary), Some(sha256)) = (opts.binary, opts.sha256) {
         ensure!(
             opts.manifest.is_none() && opts.artifact.is_none(),
@@ -554,6 +557,13 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
         let eligibility = signed
             .manifest
             .check_eligibility(CURRENT_VERSION, opts.allow_downgrade)?;
+        if db_schema >= 4 && signed.manifest.min_schema_version < db_schema {
+            bail!(
+                "cannot downgrade database at schema v{db_schema} to version {} (min_schema_version {}); restore from a pre-v4 backup offline instead",
+                signed.manifest.version,
+                signed.manifest.min_schema_version
+            );
+        }
         if eligibility == UpgradeEligibility::UpToDate && !opts.force {
             return Ok(json!({
                 "updated": false,
@@ -610,6 +620,7 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
             offline: opts.offline,
             drain_secs,
             health_secs,
+            required_schema: db_schema,
         },
     )
     .await
@@ -637,7 +648,18 @@ pub async fn run_rollback(
 
     let (prev_path, prev_sha) = previous_binary(&home.0)?
         .context("no verified previous binary is available under setup/ for rollback")?;
+    let db_schema =
+        horon_network_core::Store::db_schema_version(&home.path("network.db"))?.unwrap_or(0);
     let state = UpgradeState::load(&home.0)?;
+    let running = !home.is_daemon_stopped();
+    if (!running || offline)
+        && db_schema >= 4
+        && state.previous_schema_version.unwrap_or(0) < db_schema
+    {
+        bail!(
+            "cannot roll back schema v{db_schema} database offline to previous binary with unknown or older schema support; restore from a pre-v4 backup offline instead"
+        );
+    }
     let target = VerifiedTarget {
         source_path: prev_path,
         _temp_dir: None,
@@ -655,6 +677,7 @@ pub async fn run_rollback(
             offline,
             drain_secs,
             health_secs,
+            required_schema: db_schema,
         },
     )
     .await
@@ -671,6 +694,7 @@ async fn apply_and_handover(
         offline,
         drain_secs,
         health_secs,
+        required_schema,
     } = cfg;
     let running = !home.is_daemon_stopped();
     let old_state = home.read_daemon_state()?;
@@ -687,6 +711,12 @@ async fn apply_and_handover(
         .and_then(|s| s["version"].as_str())
         .map(str::to_owned)
         .unwrap_or_else(|| CURRENT_VERSION.to_owned());
+    let old_schema_version = match old_state.as_ref() {
+        Some(s) => s["schema_version"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok()),
+        None => u32::try_from(horon_network_core::SCHEMA_VERSION).ok(),
+    };
 
     let mut state = UpgradeState::load(&home.0)?;
     state.status = "in_progress".to_owned();
@@ -771,6 +801,7 @@ async fn apply_and_handover(
         state.status = "idle".to_owned();
         state.previous_version = Some(old_version.clone());
         state.previous_sha256 = prev_backup.as_ref().map(|(_, sha)| sha.clone());
+        state.previous_schema_version = prev_backup.as_ref().and(old_schema_version);
         state.current_version = Some(final_version.clone());
         state.available_version = None;
         state.push_history(UpgradeRecord {
@@ -813,6 +844,7 @@ async fn apply_and_handover(
         old_ctrl.as_deref(),
         drain_secs,
         health_secs,
+        required_schema,
     )
     .await;
 
@@ -825,6 +857,7 @@ async fn apply_and_handover(
             state.status = "idle".to_owned();
             state.previous_version = Some(old_version.clone());
             state.previous_sha256 = prev_backup.as_ref().map(|(_, sha)| sha.clone());
+            state.previous_schema_version = prev_backup.as_ref().and(old_schema_version);
             state.current_version = Some(effective_version.clone());
             state.active_pid = Some(new_pid);
             state.available_version = None;
@@ -968,6 +1001,7 @@ async fn verify_candidate(
     ready_file: &Path,
     log_path: Option<&Path>,
     health_secs: u64,
+    required_schema: u32,
 ) -> Result<(u32, String)> {
     let deadline = Instant::now() + Duration::from_secs(health_secs);
     let http = local_probe_client()?;
@@ -1020,6 +1054,13 @@ async fn verify_candidate(
                 if let Ok(status) = ctrl_client.call(Action::Status { room: None }).await
                     && status["actor"] == "admin"
                 {
+                    if required_schema >= 4 {
+                        let advertised = status["schema_version"].as_u64();
+                        ensure!(
+                            advertised.is_some_and(|v| v >= u64::from(required_schema)),
+                            "replacement daemon does not support on-disk database schema v{required_schema} (advertised {advertised:?}); restore from a pre-v4 backup offline to downgrade"
+                        );
+                    }
                     let version = status["version"]
                         .as_str()
                         .or_else(|| health["version"].as_str())
@@ -1070,6 +1111,7 @@ async fn live_cutover(
     old_ctrl: Option<&str>,
     drain_secs: u64,
     health_secs: u64,
+    required_schema: u32,
 ) -> Result<(&'static str, u32, String)> {
     let validated_old_ctrl = match old_ctrl.map(parse_loopback_control_addr).transpose() {
         Ok(addr) => addr,
@@ -1106,6 +1148,7 @@ async fn live_cutover(
         &probe_ready,
         log_path.as_deref(),
         health_secs,
+        required_schema,
     )
     .await
     {
@@ -1185,6 +1228,7 @@ async fn live_cutover(
     old_ctrl: Option<&str>,
     drain_secs: u64,
     health_secs: u64,
+    required_schema: u32,
 ) -> Result<(&'static str, u32, String)> {
     send_shutdown(home, old_ctrl).await?;
     home.await_stop().await?;
@@ -1199,6 +1243,7 @@ async fn live_cutover(
                 &state_path,
                 log_path.as_deref(),
                 health_secs,
+                required_schema,
             )
             .await
             {
@@ -1227,6 +1272,7 @@ async fn live_cutover(
                     &state_path,
                     log_path.as_deref(),
                     health_secs.max(10),
+                    required_schema,
                 )
                 .await;
             }

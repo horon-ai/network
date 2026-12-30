@@ -12,6 +12,7 @@ use std::{
 const MAX_COLLECT_ROUNDS: usize = 5;
 const MIN_COLLECT_RETRY_WAIT_SECS: u64 = 2;
 const MAX_COLLECT_RETRY_WAIT_SECS: u64 = 30;
+const MAX_TRANSIENT_PRECLAIM_RETRIES: usize = 3;
 
 #[derive(Debug)]
 struct Cancelled;
@@ -21,6 +22,23 @@ impl std::fmt::Display for Cancelled {
     }
 }
 impl std::error::Error for Cancelled {}
+
+#[derive(Debug)]
+struct PermanentPreclaim(anyhow::Error);
+impl std::fmt::Display for PermanentPreclaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.0, f)
+    }
+}
+impl std::error::Error for PermanentPreclaim {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.0.source()
+    }
+}
+
+fn permanent_preclaim(err: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(PermanentPreclaim(err))
+}
 
 async fn reserve(c: &Client, room: &str, parent: i64, kind: &str) -> Result<String> {
     let lease = c
@@ -61,8 +79,12 @@ pub async fn adapter(
     room: &str,
     parent: i64,
 ) -> Result<Value> {
-    ensure!(parent > 0, "use a positive message sequence");
-    let client = home.client(actor)?;
+    if parent <= 0 {
+        return Err(permanent_preclaim(anyhow::anyhow!(
+            "use a positive message sequence"
+        )));
+    }
+    let client = home.client(actor).map_err(permanent_preclaim)?;
     let page = client
         .call(Action::History {
             room: room.into(),
@@ -71,14 +93,24 @@ pub async fn adapter(
         })
         .await?;
     let msg = &page[0];
-    ensure!(msg["seq"] == parent, "parent missing or filtered");
-    ensure!(
-        msg["e2ee"] != true || msg["decrypted"] == true,
-        "parent message is end-to-end encrypted and cannot be decrypted; ask the room owner to run sync-keys"
-    );
-    let prompt = msg["untrusted"]["text"].as_str().context("missing text")?;
+    if msg["seq"] != parent {
+        return Err(permanent_preclaim(anyhow::anyhow!(
+            "parent missing or filtered"
+        )));
+    }
+    if msg["e2ee"] == true && msg["decrypted"] != true {
+        return Err(permanent_preclaim(anyhow::anyhow!(
+            "parent message is end-to-end encrypted and cannot be decrypted; ask the room owner to run sync-keys"
+        )));
+    }
+    let prompt = msg["untrusted"]["text"]
+        .as_str()
+        .context("missing text")
+        .map_err(permanent_preclaim)?;
     let config = home.path("plugins.json");
-    horon_network_adapters::validate_target(&config, kind, prompt).await?;
+    horon_network_adapters::validate_target(&config, kind, prompt)
+        .await
+        .map_err(permanent_preclaim)?;
     client.ensure_e2ee_send_ready(room).await?;
     let permit = reserve(&client, room, parent, "reply").await?;
     let answer = tokio::select! {
@@ -188,6 +220,7 @@ pub async fn collect(
     let clock_offset = relay_time.saturating_sub(horon_network_sdk::now());
     let mut runs = Vec::new();
     let mut non_retryable = HashSet::new();
+    let mut transient_preclaim_errors: HashMap<String, usize> = HashMap::new();
     let mut final_status = admin
         .call(Action::RequiredStatus {
             room: room.into(),
@@ -229,11 +262,13 @@ pub async fn collect(
                 })),
                 Err(err) if err.is::<Cancelled>() => return Err(err),
                 Err(err) => {
-                    let is_cooldown = err
-                        .downcast_ref::<horon_network_sdk::Rejected>()
-                        .is_some_and(|r| r.0.contains("cooldown, retry after two seconds"));
+                    let rejected = err.downcast_ref::<horon_network_sdk::Rejected>();
+                    let is_cooldown =
+                        rejected.is_some_and(|r| r.0.contains("cooldown, retry after two seconds"));
+                    let is_permanent =
+                        !is_cooldown && (rejected.is_some() || err.is::<PermanentPreclaim>());
                     let msg = format!("{err:#}");
-                    round_errors.push((actor.clone(), is_cooldown));
+                    round_errors.push((actor.clone(), is_cooldown, is_permanent));
                     runs.push(json!({
                         "actor": actor,
                         "kind": kind,
@@ -251,11 +286,22 @@ pub async fn collect(
             })
             .await?;
         let new_attempts = turn_attempts(&final_status);
-        for (actor, is_cooldown) in round_errors {
+        for (actor, is_cooldown, is_permanent) in round_errors {
             let prev = prev_attempts.get(&actor).copied().unwrap_or(0);
             let curr = new_attempts.get(&actor).copied().unwrap_or(0);
-            if curr == prev && !is_cooldown {
-                non_retryable.insert(actor);
+            if curr == prev {
+                if is_cooldown {
+                    continue;
+                }
+                if is_permanent {
+                    non_retryable.insert(actor);
+                } else {
+                    let count = transient_preclaim_errors.entry(actor.clone()).or_insert(0);
+                    *count += 1;
+                    if *count > MAX_TRANSIENT_PRECLAIM_RETRIES {
+                        non_retryable.insert(actor);
+                    }
+                }
             }
         }
         let remaining: Vec<String> = pending_required_actors(&final_status)
@@ -511,7 +557,7 @@ pub async fn demo(home: &Home, first: &str, second: &str) -> Result<Value> {
             root,
             turns: 2,
             depth: 2,
-            ttl: 300,
+            ttl: horon_network_core::DEFAULT_MESSAGE_TTL_SECS,
             tokens: 8192,
             micros: 20000,
         })

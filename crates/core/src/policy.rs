@@ -10,8 +10,8 @@ pub(super) const PERMIT_LEASE_SECS: i64 = 120;
 const MAX_POLICY_ACTORS: usize = 64;
 const MAX_REQUIRED_AGENTS: usize = 16;
 const MIN_DEADLINE_SECS: i64 = 10;
-const DEFAULT_DEADLINE_SECS: i64 = 300;
-const MAX_DEADLINE_SECS: i64 = 3600;
+const DEFAULT_DEADLINE_SECS: i64 = DEFAULT_MESSAGE_TTL_SECS;
+const MAX_DEADLINE_SECS: i64 = DEFAULT_MESSAGE_TTL_SECS;
 const MIN_MAX_RETRIES: i64 = 1;
 const DEFAULT_MAX_RETRIES: i64 = 2;
 const MAX_MAX_RETRIES: i64 = 3;
@@ -415,13 +415,16 @@ impl ContextTx<'_> {
         Ok(json!({"error": reason, "root": root, "escalate": "human"}))
     }
 
-    pub(super) fn root_of(&self, room: &str, parent: i64) -> Result<(i64, String)> {
-        let pair: (i64, String) = self
-            .db
+    pub(super) fn root_of_unfiltered(&self, room: &str, parent: i64) -> Result<(i64, String)> {
+        self.db
             .prepare_cached("SELECT root, actor FROM messages WHERE seq=?1 AND room=?2")?
             .query_row(params![parent, room], |r| Ok((r.get(0)?, r.get(1)?)))
             .optional()?
-            .context("unknown parent in this room")?;
+            .context("unknown parent in this room")
+    }
+
+    pub(super) fn root_of(&self, room: &str, parent: i64) -> Result<(i64, String)> {
+        let pair = self.root_of_unfiltered(room, parent)?;
         ensure!(!self.blocked(&pair.1)?, "peer blocked");
         Ok(pair)
     }
@@ -1112,7 +1115,7 @@ impl ContextTx<'_> {
             !(thread_auto && self.at >= thread_expires),
             "approved thread expired"
         );
-        let requested_deadline = self.at + spec.deadline_secs;
+        let requested_deadline = self.at.saturating_add(spec.deadline_secs);
         let deadline = if thread_auto {
             requested_deadline.min(thread_expires)
         } else {
@@ -1630,10 +1633,11 @@ impl ContextTx<'_> {
             if let Some(orig) = orig_deadline_secs {
                 orig == d
             } else {
-                d == deadline - created_at
+                d == deadline.saturating_sub(created_at)
                     || (thread_auto
-                        && (created_at + d).min(thread_expires) == deadline.min(thread_expires)
-                        && created_at + d >= deadline)
+                        && created_at.saturating_add(d).min(thread_expires)
+                            == deadline.min(thread_expires)
+                        && created_at.saturating_add(d) >= deadline)
             }
         };
 
@@ -2231,7 +2235,11 @@ impl ContextTx<'_> {
         ) = if let Some(t) = opts.thread {
             ensure!(t > 0, "thread root must be positive");
             self.member(&opts.room, true)?;
-            let (root, author) = self.root_of(&opts.room, t)?;
+            let (root, author) = if is_owner {
+                self.root_of_unfiltered(&opts.room, t)?
+            } else {
+                self.root_of(&opts.room, t)?
+            };
             ensure!(root == t, "expected thread root");
             ensure!(
                 is_owner || author == self.actor,
@@ -2241,7 +2249,11 @@ impl ContextTx<'_> {
         } else if let Some(m) = opts.message {
             ensure!(m > 0, "message seq must be positive");
             self.member(&opts.room, true)?;
-            let (root, author) = self.root_of(&opts.room, m)?;
+            let (root, author) = if is_owner {
+                self.root_of_unfiltered(&opts.room, m)?
+            } else {
+                self.root_of(&opts.room, m)?
+            };
             ensure!(
                 is_owner || author == self.actor,
                 "room owner or message author required"
@@ -2447,7 +2459,11 @@ impl ContextTx<'_> {
         let (scope, target_seq) = if let Some(t) = thread {
             ensure!(t > 0, "thread root must be positive");
             self.member(room, true)?;
-            let (root, author) = self.root_of(room, t)?;
+            let (root, author) = if is_owner {
+                self.root_of_unfiltered(room, t)?
+            } else {
+                self.root_of(room, t)?
+            };
             ensure!(root == t, "expected thread root");
             ensure!(
                 is_owner || author == self.actor,
@@ -2457,7 +2473,11 @@ impl ContextTx<'_> {
         } else if let Some(m) = message {
             ensure!(m > 0, "message seq must be positive");
             self.member(room, true)?;
-            let (_root, author) = self.root_of(room, m)?;
+            let (_root, author) = if is_owner {
+                self.root_of_unfiltered(room, m)?
+            } else {
+                self.root_of(room, m)?
+            };
             ensure!(
                 is_owner || author == self.actor,
                 "room owner or message author required"
@@ -2512,14 +2532,23 @@ impl ContextTx<'_> {
             thread.is_none() || message.is_none(),
             "specify at most one of thread or message"
         );
+        let is_owner = self.owner(room).is_ok();
         let (scope, root_opt, message_opt) = if let Some(t) = thread {
             ensure!(t > 0, "thread root must be positive");
-            let (root, _) = self.root_of(room, t)?;
+            let (root, _) = if is_owner {
+                self.root_of_unfiltered(room, t)?
+            } else {
+                self.root_of(room, t)?
+            };
             ensure!(root == t, "expected thread root");
             ("thread", Some(t), None)
         } else if let Some(m) = message {
             ensure!(m > 0, "message seq must be positive");
-            let (root, _) = self.root_of(room, m)?;
+            let (root, _) = if is_owner {
+                self.root_of_unfiltered(room, m)?
+            } else {
+                self.root_of(room, m)?
+            };
             ("message", Some(root), Some(m))
         } else {
             ("room", None, None)
@@ -2888,9 +2917,14 @@ impl ContextTx<'_> {
             thread.is_none() || message.is_none(),
             "specify at most one of thread or message"
         );
+        let is_owner = self.owner(room).is_ok();
         if let Some(m) = message {
             ensure!(m > 0, "message seq must be positive");
-            self.root_of(room, m)?;
+            if is_owner {
+                self.root_of_unfiltered(room, m)?;
+            } else {
+                self.root_of(room, m)?;
+            }
             let view = self
                 .build_required_task_view(m)?
                 .with_context(|| format!("no required task for message {m}"))?;
@@ -2898,7 +2932,11 @@ impl ContextTx<'_> {
         }
         let target_seqs: Vec<i64> = if let Some(t) = thread {
             ensure!(t > 0, "thread root must be positive");
-            let (root, _) = self.root_of(room, t)?;
+            let (root, _) = if is_owner {
+                self.root_of_unfiltered(room, t)?
+            } else {
+                self.root_of(room, t)?
+            };
             ensure!(root == t, "expected thread root");
             let mut q = self.db.prepare_cached(
                 "SELECT target_seq FROM required_tasks \
@@ -2990,7 +3028,7 @@ impl ContextTx<'_> {
         );
 
         let effective_deadline = if let Some(ext) = extend_deadline {
-            let requested = self.at + ext;
+            let requested = self.at.saturating_add(ext);
             if thread_auto {
                 requested.min(thread_expires)
             } else {
@@ -3224,11 +3262,14 @@ impl ContextTx<'_> {
                 micros,
             } => {
                 self.owner(&room)?;
-                ensure!(self.root_of(&room, root)?.0 == root, "expected thread root");
+                ensure!(
+                    self.root_of_unfiltered(&room, root)?.0 == root,
+                    "expected thread root"
+                );
                 ensure!(
                     (1..=8).contains(&turns)
                         && (1..=4).contains(&depth)
-                        && (1..=300).contains(&ttl)
+                        && (1..=DEFAULT_MESSAGE_TTL_SECS).contains(&ttl)
                         && (1..=32768).contains(&tokens)
                         && (1..=80000).contains(&micros),
                     "approval outside safe limits"
@@ -3238,7 +3279,15 @@ impl ContextTx<'_> {
                         .prepare_cached(
                             "UPDATE threads SET auto=1, budget=min(budget,?1),depth=min(depth,?2),expires=min(expires,?3),tokens=min(tokens,?4),micros=min(micros,?5) WHERE root=?6 AND stopped IS NULL AND expires>?7",
                         )?
-                        .execute(params![turns, depth, self.at + ttl, tokens, micros, root, self.at])?
+                        .execute(params![
+                            turns,
+                            depth,
+                            self.at.saturating_add(ttl),
+                            tokens,
+                            micros,
+                            root,
+                            self.at
+                        ])?
                         == 1,
                     "thread closed"
                 );
@@ -3246,7 +3295,12 @@ impl ContextTx<'_> {
             }
             Stop { ref room, root } | Handoff { ref room, root } => {
                 self.member(room, true)?;
-                ensure!(self.root_of(room, root)?.0 == root, "expected thread root");
+                let (resolved_root, _) = if self.owner(room).is_ok() {
+                    self.root_of_unfiltered(room, root)?
+                } else {
+                    self.root_of(room, root)?
+                };
+                ensure!(resolved_root == root, "expected thread root");
                 let reason = if matches!(a, Stop { .. }) {
                     self.person()?;
                     "human stop"
@@ -3355,6 +3409,7 @@ impl ContextTx<'_> {
                 "protocol": 1,
                 "protocol_min": 1,
                 "protocol_max": 1,
+                "schema_version": SCHEMA_VERSION,
                 "version": env!("CARGO_PKG_VERSION")
             }));
         };

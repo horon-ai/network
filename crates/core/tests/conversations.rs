@@ -2303,7 +2303,7 @@ fn reply_policy_denials_and_boundaries() {
         json!({"op":"policy","room":"r","thread":1,"message":1}),
         json!({"op":"required_status","room":"r","thread":1,"message":1}),
         json!({"op":"set_policy","room":"r","deadline":9}),
-        json!({"op":"set_policy","room":"r","deadline":3601}),
+        json!({"op":"set_policy","room":"r","deadline":259_201}),
         json!({"op":"set_policy","room":"r","max_retries":0}),
         json!({"op":"set_policy","room":"r","max_retries":4}),
         json!({"op":"set_policy","room":"r","responders":["none"],"require_all":true}),
@@ -4838,7 +4838,7 @@ fn pre_round2_v4_database_adds_missing_permits_required_column_on_open() {
 #[test]
 fn retroactive_require_all_answered_does_not_resurrect_expired_thread() {
     let (_dir, mut db) = room(2);
-    // Msg 1 created at t=100 has default expires=400.
+    // Msg 1 created at t=100 has default expires=259_300; bot0's reply at t=105 refreshes expires=259_305.
     let p0 = call(&mut db, "bot0", 105, claim(1)).unwrap();
     call(
         &mut db,
@@ -4848,33 +4848,33 @@ fn retroactive_require_all_answered_does_not_resurrect_expired_thread() {
     )
     .unwrap();
 
-    // At t=500 (past expires=400), retroactively require bot0 (already answered).
+    // At t=259_405 (past expires=259_305), retroactively require bot0 (already answered).
     call(
         &mut db,
         "admin",
-        500,
+        259_405,
         json!({"op":"set_policy","room":"r","message":1,"require":["bot0"],"deadline":3600}),
     )
     .unwrap();
     let req_st = call(
         &mut db,
         "admin",
-        500,
+        259_405,
         json!({"op":"required_status","room":"r","message":1}),
     )
     .unwrap();
     assert_eq!(req_st["status"], "completed");
     assert_eq!(req_st["complete"], true);
-    assert_eq!(req_st["completed_at"], 500);
+    assert_eq!(req_st["completed_at"], 259_405);
 
-    let room_st = call(&mut db, "admin", 500, json!({"op":"status","room":"r"})).unwrap();
-    assert_eq!(room_st[0]["expires"], 400);
+    let room_st = call(&mut db, "admin", 259_405, json!({"op":"status","room":"r"})).unwrap();
+    assert_eq!(room_st[0]["expires"], 259_305);
     assert_eq!(room_st[0]["remaining"], 7);
     assert_eq!(room_st[0]["alert"], "expired");
 
-    // Unrelated agent claim at t=501 must still trip "expired".
+    // Unrelated agent claim at t=259_406 must still trip "expired".
     assert!(
-        call(&mut db, "bot1", 501, claim(1))
+        call(&mut db, "bot1", 259_406, claim(1))
             .unwrap_err()
             .to_string()
             .contains("expired")
@@ -6700,7 +6700,7 @@ fn late_claim_on_expired_required_task_preserves_retry_and_expired_status() {
             .clone()
     };
 
-    // Default-deadline (300s) root required task: auto=0, threads.expires == required_tasks.deadline == 400.
+    // Default-deadline (72h = 259_200s) root required task: auto=0, threads.expires == required_tasks.deadline == 259_300.
     let seq1 = call(
         &mut db,
         "admin",
@@ -6765,16 +6765,16 @@ fn late_claim_on_expired_required_task_preserves_retry_and_expired_status() {
         assert!(tr["last_error"].is_null(), "{tr}");
     }
 
-    // Expired auto=0 default-deadline thread (expires == deadline == 400):
-    // late required bot1 claim at t=401 must return Err without tripping threads.stopped.
-    let err_req = call(&mut db, "bot1", 401, claim(seq1)).unwrap_err();
+    // Expired auto=0 default-deadline thread (expires == deadline == 259_300):
+    // late required bot1 claim at t=259_301 must return Err without tripping threads.stopped.
+    let err_req = call(&mut db, "bot1", 259_301, claim(seq1)).unwrap_err();
     assert_eq!(
         err_req.to_string(),
         "required reply deadline expired",
         "late required claim must not trip thread"
     );
-    // Non-required bot2 claim at t=401 must return Err("thread expired") without tripping threads.stopped.
-    let err_other = call(&mut db, "bot2", 401, claim(seq1)).unwrap_err();
+    // Non-required bot2 claim at t=259_301 must return Err("thread expired") without tripping threads.stopped.
+    let err_other = call(&mut db, "bot2", 259_301, claim(seq1)).unwrap_err();
     assert_eq!(
         err_other.to_string(),
         "thread expired",
@@ -6784,7 +6784,7 @@ fn late_claim_on_expired_required_task_preserves_retry_and_expired_status() {
     let st1 = call(
         &mut db,
         "admin",
-        402,
+        259_302,
         json!({"op":"required_status","room":"r","message":seq1}),
     )
     .unwrap();
@@ -6799,32 +6799,32 @@ fn late_claim_on_expired_required_task_preserves_retry_and_expired_status() {
         assert!(tr["last_error"].is_null(), "{tr}");
     }
 
-    // Human reopens via retry_required --extend-deadline at t=403 -> must succeed and extend threads.expires.
+    // Human reopens via retry_required --extend-deadline at t=259_303 -> must succeed and extend threads.expires.
     let reopened = call(
         &mut db,
         "admin",
-        403,
+        259_303,
         json!({"op":"retry_required","room":"r","seq":seq1,"extend_deadline":60}),
     )
     .unwrap();
     assert_eq!(reopened["status"], "pending", "{reopened}");
     assert!(reopened["closed_reason"].is_null(), "{reopened}");
-    assert_eq!(reopened["deadline"], 463, "{reopened}");
+    assert_eq!(reopened["deadline"], 259_363, "{reopened}");
     assert_eq!(reopened["pending"], json!(["bot0", "bot1"]), "{reopened}");
 
     // bot1 can now claim and reply after deadline extension.
-    let permit = call(&mut db, "bot1", 404, claim(seq1)).unwrap();
+    let permit = call(&mut db, "bot1", 259_304, claim(seq1)).unwrap();
     call(
         &mut db,
         "bot1",
-        404,
+        259_304,
         json!({"op":"send","room":"r","parent":seq1,"permit":permit["permit"],"text":"late recovery answer","id":"r9-1-reply"}),
     )
     .unwrap();
     let after_reply = call(
         &mut db,
         "admin",
-        404,
+        259_304,
         json!({"op":"required_status","room":"r","message":seq1}),
     )
     .unwrap();
@@ -7937,4 +7937,637 @@ fn materialized_pending_lease_expired_turns_preserve_lease_expired_flag() {
     assert_eq!(b0_a_claimed["attempts"], 2, "{b0_a_claimed}");
     assert_eq!(b0_a_claimed["last_error"], Value::Null, "{b0_a_claimed}");
     assert_eq!(b0_a_claimed["lease_expired"], false, "{b0_a_claimed}");
+}
+
+#[test]
+fn owner_administration_ignores_non_owner_block_and_revoke_clears_filters() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("r13a-1");
+    let mut db = Store::init(&db_path, [41; 32], &key("admin")).unwrap();
+    for (id, human) in [("alice", true), ("bob", true), ("bot0", false)] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"human":human,"capability":"chat"}),
+        )
+        .unwrap();
+    }
+    call(&mut db, "alice", 100, json!({"op":"create","room":"r"})).unwrap();
+    for peer in ["bob", "bot0"] {
+        call(
+            &mut db,
+            "alice",
+            100,
+            json!({"op":"invite","room":"r","peer":peer}),
+        )
+        .unwrap();
+        call(&mut db, peer, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    // Non-owner bob sends root message seq=1 with a required task.
+    let seq1 = call(
+        &mut db,
+        "bob",
+        100,
+        json!({"op":"send","room":"r","text":"bob root 1","id":"bob-1","require":["bot0"],"deadline":300}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(seq1, 1);
+
+    // Owner alice sets an owner thread override on seq=1 and sends root seq=2.
+    call(
+        &mut db,
+        "alice",
+        101,
+        json!({"op":"set_policy","room":"r","thread":seq1,"responders":["bot0"]}),
+    )
+    .unwrap();
+    let seq2 = call(
+        &mut db,
+        "alice",
+        102,
+        json!({"op":"send","room":"r","text":"alice root 2","id":"alice-2","require":["bot0"],"deadline":300}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Non-owner bob blocks owner alice.
+    call(
+        &mut db,
+        "bob",
+        103,
+        json!({"op":"filter","peer":"alice","mode":"block"}),
+    )
+    .unwrap();
+
+    // Non-owner bob remains blocked from interacting with owner alice's message/thread.
+    for op in [
+        json!({"op":"policy","room":"r","thread":seq2}),
+        json!({"op":"policy","room":"r","message":seq2}),
+        json!({"op":"required_status","room":"r","thread":seq2}),
+        json!({"op":"required_status","room":"r","message":seq2}),
+        json!({"op":"set_policy","room":"r","thread":seq2,"responders":["bot0"]}),
+        json!({"op":"clear_policy","room":"r","thread":seq2}),
+        json!({"op":"stop","room":"r","root":seq2}),
+        json!({"op":"handoff","room":"r","root":seq2}),
+        json!({"op":"read","room":"r","seq":seq2}),
+    ] {
+        let err = call(&mut db, "bob", 103, op.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("peer blocked"),
+            "non-owner bob must remain blocked for {op}: {err}"
+        );
+    }
+
+    // Owner alice can still administer bob's thread/message despite bob's Filter(block).
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"policy","room":"r","thread":seq1})
+        )
+        .unwrap()["effective"]["mode"],
+        "allowlist"
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"policy","room":"r","message":seq1})
+        )
+        .unwrap()["effective"]["mode"],
+        "allowlist"
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"required_status","room":"r","thread":seq1})
+        )
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"required_status","room":"r","message":seq1})
+        )
+        .unwrap()["target_seq"],
+        seq1
+    );
+    call(
+        &mut db,
+        "alice",
+        104,
+        json!({"op":"set_policy","room":"r","thread":seq1,"responders":["all"]}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "alice",
+        104,
+        json!({"op":"set_policy","room":"r","message":seq1,"responders":["bot0"]}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"clear_policy","room":"r","message":seq1})
+        )
+        .unwrap()["cleared"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"clear_policy","room":"r","thread":seq1})
+        )
+        .unwrap()["cleared"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"approve","room":"r","root":seq1,"turns":4,"depth":2,"ttl":120,"tokens":16384,"micros":40000}),
+        )
+        .unwrap()["approved"],
+        seq1
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            104,
+            json!({"op":"stop","room":"r","root":seq1})
+        )
+        .unwrap()["stopped"],
+        seq1
+    );
+
+    // Owner alice can also handoff another root thread authored by blocking non-owner bob.
+    let seq3 = call(
+        &mut db,
+        "bob",
+        105,
+        json!({"op":"send","room":"r","text":"bob root 3","id":"bob-3"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            105,
+            json!({"op":"handoff","room":"r","root":seq3})
+        )
+        .unwrap()["reason"],
+        "human handoff"
+    );
+
+    // Non-admin read by alice on bob's message still reflects bob's active block before Revoke.
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            105,
+            json!({"op":"read","room":"r","seq":seq1})
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("peer blocked")
+    );
+
+    // Revoking bob deletes bob's filters rows so revoked blocks do not persist forever.
+    call(&mut db, "admin", 106, json!({"op":"revoke","id":"bob"})).unwrap();
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            106,
+            json!({"op":"read","room":"r","seq":seq1})
+        )
+        .unwrap()["read"],
+        seq1
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "alice",
+            106,
+            json!({"op":"receipt","room":"r","seq":seq1})
+        )
+        .unwrap()["accepted"],
+        seq1
+    );
+    let raw = rusqlite::Connection::open(&db_path).unwrap();
+    let bob_filters: i64 = raw
+        .query_row("SELECT count(*) FROM filters WHERE actor='bob'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(bob_filters, 0, "revoked actor filters must be cleared");
+}
+
+#[test]
+fn status_advertises_schema_version_and_db_probe_is_read_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("r13b-1");
+    assert_eq!(
+        Store::db_schema_version(&db_path).unwrap(),
+        None,
+        "nonexistent DB must probe as None"
+    );
+    assert!(
+        !db_path.exists(),
+        "probing nonexistent path must not create a DB file"
+    );
+
+    let mut db = Store::init(&db_path, [42; 32], &key("admin")).unwrap();
+    let st = call(&mut db, "admin", 100, json!({"op":"status","room":null})).unwrap();
+    assert_eq!(
+        st["schema_version"], 4,
+        "status(None) must advertise schema_version 4: {st}"
+    );
+    assert_eq!(
+        Store::db_schema_version(&db_path).unwrap(),
+        Some(4),
+        "live v4 DB must probe as Some(4)"
+    );
+
+    drop(db);
+    let before = std::fs::read(&db_path).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o444)).unwrap();
+    }
+    let probed = Store::db_schema_version(&db_path);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&db_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    }
+    assert_eq!(
+        probed.unwrap(),
+        Some(4),
+        "stopped read-only v4 DB must probe as Some(4) without writing"
+    );
+    assert_eq!(
+        std::fs::read(&db_path).unwrap(),
+        before,
+        "db_schema_version must not modify DB bytes"
+    );
+}
+
+#[test]
+fn default_message_expiration_is_72_hours_with_reply_refresh_and_overrides() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("ttl-72h"), [43; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for id in ["bot0", "bot1"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    let thread_row = |db: &mut Store, at: i64, root: i64| -> Value {
+        call(db, "admin", at, json!({"op":"status","room":"r"}))
+            .unwrap()
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["root"] == root)
+            .unwrap()
+            .clone()
+    };
+
+    // 1. Root message at t=100 expires at exact 72h boundary (100 + 259_200 = 259_300).
+    let m_live = call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"send","room":"r","text":"live root","id":"m-live"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let m_bound = call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"send","room":"r","text":"boundary root","id":"m-bound"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let m_exp_reply = call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"send","room":"r","text":"no resurrect root","id":"m-no-res"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // At 71h59m59s (t = 100 + 259_199 = 259_299): threads are still live; Claim + Send succeed.
+    let live_before = thread_row(&mut db, 259_299, m_live);
+    assert_eq!(live_before["expires"], 259_300);
+    assert!(live_before["alert"].is_null(), "{live_before}");
+    let p_live = call(&mut db, "bot0", 259_299, claim(m_live)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        259_299,
+        json!({"op":"send","room":"r","parent":m_live,"permit":p_live["permit"],"text":"agent reply at 71h59m59s","id":"rep-agent"}),
+    )
+    .unwrap();
+    // Agent follow-up reply on active auto=0 thread refreshes expires to reply_time + 259_200.
+    let live_after_agent = thread_row(&mut db, 259_299, m_live);
+    assert_eq!(live_after_agent["expires"], 518_499);
+    assert!(live_after_agent["alert"].is_null(), "{live_after_agent}");
+
+    // At exact 72h00m00s boundary (t = 259_300): untouched root m_bound is expired.
+    let bound_at_72h = thread_row(&mut db, 259_300, m_bound);
+    assert_eq!(bound_at_72h["expires"], 259_300);
+    assert_eq!(bound_at_72h["alert"], "expired", "{bound_at_72h}");
+    assert!(
+        call(&mut db, "bot0", 259_300, claim(m_bound))
+            .unwrap_err()
+            .to_string()
+            .contains("expired")
+    );
+
+    // 2. Follow-up human reply on active auto=0 thread refreshes expires;
+    //    follow-up human reply on already-expired thread does NOT resurrect it.
+    call(
+        &mut db,
+        "admin",
+        300_000,
+        json!({"op":"send","room":"r","parent":m_live,"text":"human follow up","id":"rep-human"}),
+    )
+    .unwrap();
+    assert_eq!(thread_row(&mut db, 300_000, m_live)["expires"], 559_200);
+
+    call(
+        &mut db,
+        "admin",
+        259_300,
+        json!({"op":"send","room":"r","parent":m_exp_reply,"text":"too late reply","id":"rep-expired"}),
+    )
+    .unwrap();
+    let exp_after_reply = thread_row(&mut db, 259_300, m_exp_reply);
+    assert_eq!(exp_after_reply["expires"], 259_300);
+    assert_eq!(exp_after_reply["alert"], "expired", "{exp_after_reply}");
+    assert!(
+        call(&mut db, "bot0", 259_301, claim(m_exp_reply))
+            .unwrap_err()
+            .to_string()
+            .contains("expired")
+    );
+
+    // Follow-up human reply on a stopped auto=0 thread must NOT extend expires.
+    let m_stopped = call(
+        &mut db,
+        "admin",
+        350_000,
+        json!({"op":"send","room":"r","text":"stopped root","id":"m-stopped"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "admin",
+        350_000,
+        json!({"op":"stop","room":"r","root":m_stopped}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        350_100,
+        json!({"op":"send","room":"r","parent":m_stopped,"text":"after stop","id":"rep-stopped"}),
+    )
+    .unwrap();
+    let stopped_after = thread_row(&mut db, 350_100, m_stopped);
+    assert_eq!(stopped_after["expires"], 609_200);
+    assert_eq!(stopped_after["alert"], "human stop");
+
+    // 3. Explicit Approve --ttl overrides 72h default, replies on auto=1 NEVER widen past it,
+    //    and Approve --ttl accepts 1..=259_200 while rejecting 0 and 259_201.
+    let m_auto = call(
+        &mut db,
+        "admin",
+        400_000,
+        json!({"op":"send","room":"r","text":"auto ttl root","id":"m-auto"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    for bad_ttl in [0, 259_201] {
+        assert!(
+            call(
+                &mut db,
+                "admin",
+                400_000,
+                json!({"op":"approve","room":"r","root":m_auto,"turns":4,"depth":2,"ttl":bad_ttl,"tokens":16384,"micros":40000}),
+            )
+            .is_err(),
+            "Approve must reject ttl={bad_ttl}"
+        );
+    }
+    call(
+        &mut db,
+        "admin",
+        400_000,
+        json!({"op":"approve","room":"r","root":m_auto,"turns":4,"depth":2,"ttl":120,"tokens":16384,"micros":40000}),
+    )
+    .unwrap();
+    assert_eq!(thread_row(&mut db, 400_000, m_auto)["expires"], 400_120);
+    call(
+        &mut db,
+        "admin",
+        400_050,
+        json!({"op":"send","room":"r","parent":m_auto,"text":"human on auto","id":"auto-h"}),
+    )
+    .unwrap();
+    let p_auto = call(&mut db, "bot0", 400_051, claim(m_auto)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        400_051,
+        json!({"op":"send","room":"r","parent":m_auto,"permit":p_auto["permit"],"text":"agent on auto","id":"auto-a"}),
+    )
+    .unwrap();
+    assert_eq!(
+        thread_row(&mut db, 400_051, m_auto)["expires"],
+        400_120,
+        "replies on auto=1 thread must never widen past Approve --ttl"
+    );
+    assert_eq!(thread_row(&mut db, 400_120, m_auto)["alert"], "expired");
+
+    let m_auto_max = call(
+        &mut db,
+        "admin",
+        400_200,
+        json!({"op":"send","room":"r","text":"auto max ttl","id":"m-auto-max"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "admin",
+        400_200,
+        json!({"op":"approve","room":"r","root":m_auto_max,"turns":4,"depth":2,"ttl":259_200,"tokens":16384,"micros":40000}),
+    )
+    .unwrap();
+    assert_eq!(thread_row(&mut db, 400_200, m_auto_max)["expires"], 659_400);
+
+    // 4. Required deadlines default to 259_200 (accept 259_200, reject 9 & 259_201);
+    //    explicit --deadline 60 expires required task at t+60 without shortening thread's 72h window;
+    //    120s permit lease remains independent of 72h expiration.
+    let default_pol = call(&mut db, "admin", 500_000, json!({"op":"policy","room":"r"})).unwrap();
+    assert_eq!(default_pol["effective"]["deadline_secs"], 259_200);
+    for bad_dl in [9, 259_201] {
+        assert!(
+            call(
+                &mut db,
+                "admin",
+                500_000,
+                json!({"op":"set_policy","room":"r","deadline":bad_dl}),
+            )
+            .is_err(),
+            "set_policy must reject deadline={bad_dl}"
+        );
+    }
+    call(
+        &mut db,
+        "admin",
+        500_000,
+        json!({"op":"set_policy","room":"r","deadline":259_200}),
+    )
+    .unwrap();
+
+    let req_def = call(
+        &mut db,
+        "admin",
+        500_000,
+        json!({"op":"send","room":"r","text":"default required deadline","id":"req-def","require":["bot0"]}),
+    )
+    .unwrap();
+    let req_def_seq = req_def["seq"].as_i64().unwrap();
+    assert_eq!(req_def["required"]["deadline"], 759_200);
+
+    // 120s permit lease expires at t + 120 even though thread and deadline are 72h.
+    let lease = call(&mut db, "bot0", 500_000, claim(req_def_seq)).unwrap();
+    assert!(
+        call(
+            &mut db,
+            "bot0",
+            500_120,
+            json!({"op":"send","room":"r","parent":req_def_seq,"permit":lease["permit"],"text":"stale lease","id":"stale-lease"}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("expired or invalid reply reservation")
+    );
+    let lease_st = call(
+        &mut db,
+        "admin",
+        500_120,
+        json!({"op":"required_status","room":"r","message":req_def_seq}),
+    )
+    .unwrap();
+    assert_eq!(lease_st["turns"][0]["lease_expired"], true);
+    assert!(thread_row(&mut db, 500_120, req_def_seq)["alert"].is_null());
+
+    // Explicit --deadline 60 expires required task at t+60 without shortening thread's 72h window.
+    let req_short = call(
+        &mut db,
+        "admin",
+        500_200,
+        json!({"op":"send","room":"r","text":"short deadline","id":"req-short","require":["bot0"],"deadline":60}),
+    )
+    .unwrap();
+    let req_short_seq = req_short["seq"].as_i64().unwrap();
+    assert_eq!(req_short["required"]["deadline"], 500_260);
+    assert_eq!(
+        thread_row(&mut db, 500_200, req_short_seq)["expires"],
+        759_400
+    );
+    assert_eq!(
+        call(
+            &mut db,
+            "admin",
+            500_260,
+            json!({"op":"required_status","room":"r","message":req_short_seq}),
+        )
+        .unwrap()["status"],
+        "expired"
+    );
+    assert!(
+        call(&mut db, "bot0", 500_260, claim(req_short_seq))
+            .unwrap_err()
+            .to_string()
+            .contains("deadline expired")
+    );
+    let short_thread_at_60 = thread_row(&mut db, 500_260, req_short_seq);
+    assert_eq!(short_thread_at_60["expires"], 759_400);
+    assert!(short_thread_at_60["alert"].is_null());
+    // Non-required bot1 can still claim on the 72h thread at t+60.
+    assert!(call(&mut db, "bot1", 500_260, claim(req_short_seq)).is_ok());
+
+    // retry_required --extend-deadline rejects 9 and 259_201, accepts 259_200.
+    for bad_ext in [9, 259_201] {
+        assert!(
+            call(
+                &mut db,
+                "admin",
+                500_261,
+                json!({"op":"retry_required","room":"r","seq":req_short_seq,"extend_deadline":bad_ext}),
+            )
+            .is_err()
+        );
+    }
+    let ext_ok = call(
+        &mut db,
+        "admin",
+        500_261,
+        json!({"op":"retry_required","room":"r","seq":req_short_seq,"extend_deadline":259_200}),
+    )
+    .unwrap();
+    assert_eq!(ext_ok["deadline"], 759_461);
 }

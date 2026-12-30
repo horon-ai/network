@@ -4,7 +4,7 @@ mod action;
 mod chat;
 mod policy;
 mod skills;
-pub use action::{Action, Request};
+pub use action::{Action, DEFAULT_MESSAGE_TTL_SECS, Request};
 use anyhow::{Context, Result, bail, ensure};
 use horon_network_crypto::{Public, WrappedRoomKey, derive, open, open_in_place, random_key, seal};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -15,7 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 4;
+pub const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const PAGE_CACHE_KIB: i64 = -16_000;
@@ -43,7 +43,7 @@ PRAGMA user_version = 3;
 ";
 
 const MIGRATION_V4_TABLES: &str = "
-CREATE TABLE IF NOT EXISTS reply_policies(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 300 CHECK(deadline_secs BETWEEN 10 AND 3600), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq));
+CREATE TABLE IF NOT EXISTS reply_policies(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 259200 CHECK(deadline_secs BETWEEN 10 AND 259200), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq));
 CREATE INDEX IF NOT EXISTS reply_policies_room ON reply_policies(room,scope,target_seq);
 CREATE TABLE IF NOT EXISTS reply_policy_actors(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('responder','required')), actor TEXT NOT NULL REFERENCES actors, PRIMARY KEY(scope,room,target_seq,list_kind,actor), FOREIGN KEY(scope,room,target_seq) REFERENCES reply_policies(scope,room,target_seq) ON DELETE CASCADE);
 CREATE INDEX IF NOT EXISTS reply_policy_actors_actor ON reply_policy_actors(actor,room);
@@ -289,6 +289,22 @@ impl Store {
         let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         configure_connection(&db)?;
         Self::checked(db, key)
+    }
+    /// Reads `PRAGMA user_version` without modifying or migrating the database file.
+    /// Returns `Ok(None)` when `path` does not exist yet.
+    pub fn db_schema_version(path: &Path) -> Result<Option<u32>> {
+        if !path.exists() {
+            return Ok(None);
+        }
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        db.busy_timeout(BUSY_TIMEOUT)?;
+        let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
+        let version = u32::try_from(version)
+            .with_context(|| format!("invalid database schema version: {version}"))?;
+        Ok(Some(version))
     }
     fn checked(mut db: Connection, key: Zeroizing<[u8; 32]>) -> Result<Self> {
         let data: Vec<u8> = db.query_row("SELECT value FROM meta WHERE name='check'", [], |r| {
@@ -556,6 +572,8 @@ impl ContextTx<'_> {
                     )?
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM members WHERE actor=?1")?
+                    .execute([&id])?;
+                db.prepare_cached("DELETE FROM filters WHERE actor=?1")?
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM room_keys WHERE recipient=?1 OR sender=?1")?
                     .execute([&id])?;

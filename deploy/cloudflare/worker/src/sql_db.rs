@@ -180,6 +180,24 @@ fn from_do_val(val: worker::SqlStorageValue) -> Result<SqlVal> {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+fn resolve_transaction_outcome<T, E: std::fmt::Display>(
+    result: Option<Result<T>>,
+    tx_res: std::result::Result<(), E>,
+) -> Result<T> {
+    match (result, tx_res) {
+        (Some(Ok(val)), Ok(())) => Ok(val),
+        (Some(Ok(_)), Err(err)) => Err(anyhow::anyhow!(
+            "durable object transaction commit failed: {err}"
+        )),
+        (Some(Err(app_err)), _) => Err(app_err),
+        (None, Err(err)) => Err(anyhow::anyhow!("durable object transaction failed: {err}")),
+        (None, Ok(())) => Err(anyhow::anyhow!(
+            "durable object transaction produced no result"
+        )),
+    }
+}
+
 #[cfg(target_arch = "wasm32")]
 impl SqlDb for DoSqlDb {
     fn exec(&self, sql: &str, params: &[SqlVal]) -> Result<SqlResult> {
@@ -220,10 +238,7 @@ impl SqlDb for DoSqlDb {
                 Err(worker::Error::RustError("rollback".into()))
             }
         });
-        match result {
-            Some(out) => out,
-            None => Err(anyhow::anyhow!("DO SQLite transaction failed: {tx_res:?}")),
-        }
+        resolve_transaction_outcome(result, tx_res)
     }
 }
 
@@ -318,5 +333,53 @@ impl SqlDb for SqliteTestDb {
         let _ = self.conn.borrow().execute_batch(&format!("RELEASE {sp}"));
         self.depth.set(level - 1);
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_transaction_outcome;
+    use anyhow::anyhow;
+
+    #[test]
+    fn resolve_transaction_outcome_propagates_commit_failure_and_preserves_app_error() {
+        assert_eq!(
+            resolve_transaction_outcome::<i64, &str>(Some(Ok(42)), Ok(())).unwrap(),
+            42
+        );
+
+        let commit_err = resolve_transaction_outcome(Some(Ok(42)), Err("disk full"))
+            .expect_err("commit failure must not be swallowed as Ok(42)");
+        assert!(
+            commit_err
+                .to_string()
+                .contains("durable object transaction commit failed: disk full"),
+            "unexpected error: {commit_err}"
+        );
+
+        let app_err = resolve_transaction_outcome::<i64, &str>(
+            Some(Err(anyhow!("app denied"))),
+            Err("rollback"),
+        )
+        .expect_err("app error must be returned");
+        assert_eq!(app_err.to_string(), "app denied");
+
+        let tx_err = resolve_transaction_outcome::<i64, &str>(None, Err("storage crashed"))
+            .expect_err("missing result with storage error must fail");
+        assert!(
+            tx_err
+                .to_string()
+                .contains("durable object transaction failed: storage crashed"),
+            "unexpected error: {tx_err}"
+        );
+
+        let empty_err = resolve_transaction_outcome::<i64, &str>(None, Ok(()))
+            .expect_err("missing result must fail");
+        assert!(
+            empty_err
+                .to_string()
+                .contains("durable object transaction produced no result"),
+            "unexpected error: {empty_err}"
+        );
     }
 }

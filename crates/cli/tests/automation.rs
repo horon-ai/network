@@ -2404,3 +2404,242 @@ fn collect_adjusts_deadline_guard_for_relay_clock_skew() {
         "collect must not sleep 20s past a 10s relay deadline when local clock is behind (took {elapsed_2:?})"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn collect_retries_transient_preclaim_errors_and_fast_fails_permanent_rejected() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+            mpsc,
+        },
+        time::{Duration, Instant},
+    };
+
+    let n = Node::new();
+    n.setup();
+    n.ok(&["create", "handover", "--responders", "omp,horon"]);
+    for agent in ["omp", "horon"] {
+        n.ok(&["invite", "handover", agent]);
+        n.ok(&["--as", agent, "join", "handover"]);
+    }
+
+    let ok_plugin = n.home.join("ok-handover.sh");
+    fs::write(
+        &ok_plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"done\",\"text\":\"recovered after handover 503\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&ok_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "ok-bot": {"command": ok_plugin, "timeout_secs": 10}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let m1 = n.ok(&[
+        "send",
+        "handover",
+        "transient 503 during claim",
+        "--id",
+        "ho-1",
+        "--require",
+        "omp",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+
+    let m2 = n.ok(&[
+        "send",
+        "handover",
+        "permanent rejected during claim",
+        "--id",
+        "ho-2",
+        "--require",
+        "horon",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m2_s = m2.to_string();
+
+    // Local HTTP proxy that inspects sealed RPC actions using the node's relay key:
+    // - returns HTTP 503 once for `omp`'s first `Action::Claim` (simulating live handover drain)
+    // - returns a permanent signed `Rejected` ("reply policy denied") for `horon`'s `Action::Claim`
+    // - forwards all other RPCs transparently to the real relay.
+    let relay_key: horon_network_sdk::Identity =
+        serde_json::from_slice(&fs::read(n.home.join("relay.key")).unwrap()).unwrap();
+    let real_url = format!("http://{}/v1/rpc", n.addr);
+    let inject_503_once = Arc::new(AtomicBool::new(true));
+    let injected_503 = Arc::new(AtomicUsize::new(0));
+    let injected_rejected = Arc::new(AtomicUsize::new(0));
+
+    let inject_503_bg = inject_503_once.clone();
+    let injected_503_bg = injected_503.clone();
+    let injected_rejected_bg = injected_rejected.clone();
+    let (ready_tx, ready_rx) = mpsc::channel::<std::net::SocketAddr>();
+    let (quit_tx, quit_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let proxy_thread = std::thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let proxy_addr = listener.local_addr().unwrap();
+            let http = reqwest::Client::builder().no_proxy().build().unwrap();
+            let state = Arc::new((
+                relay_key,
+                real_url,
+                http,
+                inject_503_bg,
+                injected_503_bg,
+                injected_rejected_bg,
+            ));
+            let app = axum::Router::new().route(
+                "/v1/rpc",
+                axum::routing::post(move |body: axum::body::Bytes| {
+                    let state = state.clone();
+                    async move {
+                        let (
+                            relay_key,
+                            real_url,
+                            http,
+                            inject_503_once,
+                            injected_503,
+                            injected_rejected,
+                        ) = &*state;
+                        if let Ok(packet) = serde_json::from_slice(&body)
+                            && let Ok((_pub, plain, session)) =
+                                horon_network_crypto::accept(relay_key, packet)
+                            && let Ok(req) = serde_json::from_slice::<horon_network_sdk::Request>(&plain)
+                            && matches!(req.action, horon_network_sdk::Action::Claim { .. })
+                        {
+                            if req.actor == "omp" && inject_503_once.swap(false, Ordering::SeqCst) {
+                                injected_503.fetch_add(1, Ordering::SeqCst);
+                                return (
+                                    axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                                    Vec::from(b"service draining" as &[u8]),
+                                );
+                            }
+                            if req.actor == "horon" {
+                                injected_rejected.fetch_add(1, Ordering::SeqCst);
+                                let denied = serde_json::to_vec(&json!({
+                                    "error": "reply policy denied: actor 'horon' is not an allowed responder",
+                                    "retryable": false
+                                }))
+                                .unwrap();
+                                let reply = session.reply(&denied).unwrap();
+                                return (axum::http::StatusCode::OK, reply);
+                            }
+                        }
+                        let resp = http
+                            .post(real_url)
+                            .header("Content-Type", "application/json")
+                            .body(body)
+                            .send()
+                            .await
+                            .unwrap();
+                        let status = axum::http::StatusCode::from_u16(resp.status().as_u16())
+                            .unwrap_or(axum::http::StatusCode::BAD_GATEWAY);
+                        let bytes = resp.bytes().await.unwrap().to_vec();
+                        (status, bytes)
+                    }
+                }),
+            );
+            ready_tx.send(proxy_addr).unwrap();
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = quit_rx.await;
+                })
+                .await;
+        });
+    });
+
+    let proxy_addr = ready_rx.recv().unwrap();
+    let proxy_url = format!("http://{proxy_addr}");
+
+    // 1. Transient HTTP 503 on `omp`'s first Claim recovers on retry and exits with complete=true.
+    let recovered = decode(
+        n.cmd()
+            .env("HORON_NETWORK_URL", &proxy_url)
+            .args([
+                "collect",
+                "handover",
+                &m1_s,
+                "--adapter",
+                "omp=ok-bot",
+                "--retry-wait",
+                "2",
+            ])
+            .output()
+            .unwrap(),
+    );
+    assert_eq!(injected_503.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        recovered["status"]["complete"], true,
+        "collect must retry transient 503 pre-claim error and complete: {recovered:?}"
+    );
+    let runs_1 = recovered["runs"].as_array().unwrap();
+    assert_eq!(
+        runs_1.len(),
+        2,
+        "expected 1 transient 503 + 1 ok: {runs_1:?}"
+    );
+    assert_eq!(runs_1[0]["ok"], false);
+    assert_eq!(runs_1[1]["ok"], true);
+
+    // 2. Permanent `Rejected` on `horon`'s Claim short-circuits on round 0 without sleeping 5s.
+    let start = Instant::now();
+    let denied = decode(
+        n.cmd()
+            .env("HORON_NETWORK_URL", &proxy_url)
+            .args([
+                "collect",
+                "handover",
+                &m2_s,
+                "--adapter",
+                "horon=ok-bot",
+                "--retry-wait",
+                "5",
+            ])
+            .output()
+            .unwrap(),
+    );
+    let elapsed = start.elapsed();
+    assert_eq!(injected_rejected.load(Ordering::SeqCst), 1);
+    assert_eq!(denied["status"]["complete"], false);
+    let runs_2 = denied["runs"].as_array().unwrap();
+    assert_eq!(
+        runs_2.len(),
+        1,
+        "permanent Rejected must fail once on round 0 without retrying: {runs_2:?}"
+    );
+    assert!(
+        runs_2[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("reply policy denied"),
+        "expected reply policy denied error, got: {:?}",
+        runs_2[0]
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "permanent Rejected must return immediately without sleeping retry_wait=5s (took {elapsed:?})"
+    );
+
+    let _ = quit_tx.send(());
+    let _ = proxy_thread.join();
+}

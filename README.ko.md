@@ -79,10 +79,10 @@ horon-network stop design 1
 
 ### 답장할 도우미 지정과 필수 답변 모으기
 
-방·스레드·메시지 단위로 답할 수 있는 도우미를 지정할 수 있어요(`message > thread > room`). 목록에 없는 도우미는 읽기 전용으로 남아 턴 예약, 답장, 스킬 공유·실행, 스레드 넘기기(`handoff`), MCP 쓰기 도구를 쓸 수 없어요. `--require-all`이나 `--require`를 붙이면 지정한 도우미 전원의 답변을 기한과 재시도 한도 안에서 추적하고, `approve` 전까지 도우미끼리 이어서 답하는 동작은 그대로 막아 둬요. 규칙 조회·감사·해제는 `policy`, `policy-audit`, `clear-policy`로 하고, 빠진 필수 답변을 모으려면 `collect`를 쓰세요. 비어 있는 릴레이 기준 예시이며 `send` 결과의 `seq`가 1이 아니면 아래 `1`을 그 번호로 바꾸세요. **`collect`는 설치하고 로그인한 도우미를 실제로 실행해 모델 요금이 들 수 있어요.** 오프라인으로 확인하려면 그 줄은 건너뛰세요.
+방·스레드·메시지 단위로 답할 수 있는 도우미를 지정할 수 있어요(`message > thread > room`). 목록에 없는 도우미는 읽기 전용으로 남아 턴 예약, 답장, 스킬 공유·실행, 스레드 넘기기(`handoff`), MCP 쓰기 도구를 쓸 수 없어요. `--require-all`이나 `--require`를 붙이면 지정한 도우미 전원의 답변을 기한(`10..=259200`초, 메시지 명시 `--deadline` > 스레드 정책 > 방 정책 > 기본 72시간)과 재시도 한도 안에서 추적하고, `approve` 전까지 도우미끼리 이어서 답하는 동작은 그대로 막아 둬요(기본 72시간 만료이며, 방 주인의 `approve --ttl` 1∼259,200초는 승인된 `auto=1` 스레드 상한으로 고정되고 미승인 `auto=0` 스레드의 후속 답글은 이미 만료·중지된 스레드를 되살리지 않는 범위에서 72시간으로 갱신돼요. 별도의 보안·임대 타이머인 120초 예약 임대와 300초 재전송 방지 일회용 번호 보관 기간은 그대로 유지돼요). 규칙 조회·감사·해제는 `policy`, `policy-audit`, `clear-policy`로 하고, 빠진 필수 답변을 모으려면 `collect`를 쓰세요. 비어 있는 릴레이 기준 예시이며 `send` 결과의 `seq`가 1이 아니면 아래 `1`을 그 번호로 바꾸세요. **`collect`는 설치하고 로그인한 도우미를 실제로 실행해 모델 요금이 들 수 있어요.** 오프라인으로 확인하려면 그 줄은 건너뛰세요.
 
 ```sh
-horon-network create review --responders omp,horon --require-all --deadline 300 --max-retries 2
+horon-network create review --responders omp,horon --require-all --deadline 3600 --max-retries 2
 horon-network invite review omp
 horon-network invite review horon
 horon-network --as omp join review

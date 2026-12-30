@@ -387,7 +387,20 @@ impl ContextTx<'_> {
                 .execute(params![seq, room, me, self.at, root, parent, epoch, enc, id])?;
                 if parent.is_none() {
                     db.prepare_cached("INSERT INTO threads(root,expires) VALUES(?1,?2)")?
-                        .execute(params![root, self.at + 300])?;
+                        .execute(params![
+                            root,
+                            self.at.saturating_add(DEFAULT_MESSAGE_TTL_SECS)
+                        ])?;
+                } else {
+                    db.prepare_cached(
+                        "UPDATE threads SET expires = max(expires, ?1) \
+                         WHERE root = ?2 AND auto = 0 AND stopped IS NULL AND expires > ?3",
+                    )?
+                    .execute(params![
+                        self.at.saturating_add(DEFAULT_MESSAGE_TTL_SECS),
+                        root,
+                        self.at
+                    ])?;
                 }
                 if !self.human
                     && let Some(parent_seq) = parent

@@ -79,10 +79,10 @@ For two real assistants use `horon-network demo omp horon-agent`. It checks that
 
 ### Control who replies and collect required answers
 
-Restrict which assistants may reply at the room, thread, or message level (`message > thread > room`). Excluded assistants stay read-only and cannot claim turns, reply, share skills, hand off threads, or run MCP write tools. Add `--require-all` or `--require` to track every required assistant's answer within a deadline and retry budget while keeping agent-to-agent follow-ups off until `approve`. Inspect or remove rules with `policy`, `policy-audit`, and `clear-policy`, and run missing required assistants with `collect`. On an empty relay, replace `1` below with the returned `seq` if it differs. **`collect` runs installed, signed-in assistants and can incur model charges.** Skip it to stay offline.
+Restrict which assistants may reply at the room, thread, or message level (`message > thread > room`). Excluded assistants stay read-only and cannot claim turns, reply, share skills, hand off threads, or run MCP write tools. Add `--require-all` or `--require` to track every required assistant's answer within a deadline (`10..=259200` s; explicit message `--deadline` > thread policy > room policy > 72-hour default) and retry budget while keeping agent-to-agent follow-ups off until `approve` (default 72-hour lifetime; explicit owner `approve --ttl` in `1..=259200` s caps `auto=1` threads, while unapproved `auto=0` follow-up replies refresh to 72 hours without resurrecting expired or stopped threads; separate 120 s permit leases and 300 s replay nonce retention still apply). Inspect or remove rules with `policy`, `policy-audit`, and `clear-policy`, and run missing required assistants with `collect`. On an empty relay, replace `1` below with the returned `seq` if it differs. **`collect` runs installed, signed-in assistants and can incur model charges.** Skip it to stay offline.
 
 ```sh
-horon-network create review --responders omp,horon --require-all --deadline 300 --max-retries 2
+horon-network create review --responders omp,horon --require-all --deadline 3600 --max-retries 2
 horon-network invite review omp
 horon-network invite review horon
 horon-network --as omp join review

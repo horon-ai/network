@@ -467,7 +467,7 @@ fn bench_core() -> Result<Vec<Metric>> {
                 root: thread_root,
                 turns: 4,
                 depth: 4,
-                ttl: 300,
+                ttl: horon_network_core::DEFAULT_MESSAGE_TTL_SECS,
                 tokens: 32768,
                 micros: 80000,
             },

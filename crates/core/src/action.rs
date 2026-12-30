@@ -1,6 +1,9 @@
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 
+/// Default expiration window for threads, `Approve --ttl`, and required-reply deadlines (72 hours).
+pub const DEFAULT_MESSAGE_TTL_SECS: i64 = 72 * 60 * 60;
+
 /// Logical request IDs survive offline retries. Nonces belong to individual wire attempts.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -47,6 +50,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         require_all: bool,
+        /// Required-reply deadline in seconds (10..=259200, default 259200 = 72h).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<i64>,
@@ -106,6 +110,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_require: bool,
+        /// Required-reply deadline in seconds (10..=259200, default 259200 = 72h).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<i64>,
@@ -134,7 +139,8 @@ pub enum Action {
         turns: i64,
         #[arg(long, default_value_t = 4)]
         depth: i64,
-        #[arg(long, default_value_t = 300)]
+        /// Thread lifetime in seconds from approval (1..=259200, default 259200 = 72h).
+        #[arg(long, default_value_t = DEFAULT_MESSAGE_TTL_SECS)]
         ttl: i64,
         #[arg(long, default_value_t = 32768)]
         tokens: i64,
@@ -220,6 +226,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_require: bool,
+        /// Required-reply deadline in seconds (10..=259200, default 259200 = 72h).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<i64>,
@@ -271,6 +278,7 @@ pub enum Action {
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         actor: Option<String>,
+        /// New required-reply deadline in seconds from now (10..=259200, default 259200 = 72h).
         #[arg(long)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         extend_deadline: Option<i64>,

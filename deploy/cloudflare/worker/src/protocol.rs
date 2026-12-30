@@ -6,6 +6,7 @@ use serde_json::Value;
 
 pub const MAX_PACKET: usize = 256 * 1024;
 pub const PROTOCOL_VERSION: u32 = 1;
+pub const DEFAULT_MESSAGE_TTL_SECS: i64 = 72 * 60 * 60;
 
 fn default_capability() -> String {
     "chat".to_owned()
@@ -17,7 +18,7 @@ fn default_depth() -> i64 {
     4
 }
 fn default_ttl() -> i64 {
-    300
+    DEFAULT_MESSAGE_TTL_SECS
 }
 fn default_tokens() -> i64 {
     32_768

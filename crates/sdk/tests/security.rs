@@ -2539,3 +2539,175 @@ async fn e2ee_missing_epoch_key_fails_in_single_sync() {
     admin.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn e2ee_send_retry_idempotency_and_policy_mismatch_enforcement() {
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let bot_a_id = Identity::generate();
+    let bot_b_id = Identity::generate();
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    for (id, fp) in [
+        ("bot-a", bot_a_id.public().fingerprint()),
+        ("bot-b", bot_b_id.public().fingerprint()),
+    ] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: fp,
+                human: false,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+    let bot_a = Client::new(endpoint.clone(), "bot-a".into(), bot_a_id).unwrap();
+    let bot_b = Client::new(endpoint, "bot-b".into(), bot_b_id).unwrap();
+
+    admin
+        .call(Action::Create {
+            room: "vault-retry".into(),
+            e2ee: true,
+            responders: Some(vec!["bot-a".into(), "bot-b".into()]),
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    for peer in ["bot-a", "bot-b"] {
+        admin
+            .call(Action::Invite {
+                room: "vault-retry".into(),
+                peer: peer.into(),
+            })
+            .await
+            .unwrap();
+    }
+    bot_a
+        .call(Action::Join {
+            room: "vault-retry".into(),
+        })
+        .await
+        .unwrap();
+    bot_b
+        .call(Action::Join {
+            room: "vault-retry".into(),
+        })
+        .await
+        .unwrap();
+
+    let send_req = |text: &str,
+                    require: Option<Vec<String>>,
+                    no_require: bool,
+                    deadline: Option<i64>,
+                    max_retries: Option<i64>| Action::Send {
+        room: "vault-retry".into(),
+        text: text.into(),
+        parent: None,
+        id: Some("e2ee-idem-1".into()),
+        permit: None,
+        link: None,
+        attachment: None,
+        ciphertext: None,
+        epoch: None,
+        responders: None,
+        require_all: false,
+        require,
+        no_require,
+        deadline,
+        max_retries,
+    };
+
+    let first = admin
+        .call(send_req(
+            "secret required question",
+            Some(vec!["bot-a".into()]),
+            false,
+            Some(180),
+            Some(2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(first["duplicate"], false);
+    assert_eq!(first["required"]["mode"], "explicit");
+    assert_eq!(first["required"]["actors"], serde_json::json!(["bot-a"]));
+    let seq = first["seq"].as_i64().unwrap();
+
+    // 1. Retrying the exact same E2EE Send with identical client_id, text, and policy is idempotent.
+    let retry = admin
+        .call(send_req(
+            "secret required question",
+            Some(vec!["bot-a".into()]),
+            false,
+            Some(180),
+            Some(2),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retry["duplicate"], true);
+    assert_eq!(retry["seq"], seq);
+    assert_eq!(retry["required"], first["required"]);
+
+    // 2. Reusing the same client_id with different plaintext is rejected.
+    let diff_text = admin
+        .call(send_req(
+            "different secret question",
+            Some(vec!["bot-a".into()]),
+            false,
+            Some(180),
+            Some(2),
+        ))
+        .await
+        .unwrap_err();
+    assert!(
+        diff_text.is::<Rejected>()
+            && diff_text
+                .to_string()
+                .contains("message ID reused with different content"),
+        "expected content-mismatch rejection, got: {diff_text:#}"
+    );
+
+    // 3. Reusing the same client_id and identical plaintext with a different policy fails via verify_duplicate_send_policy.
+    for (label, alt_req) in [
+        (
+            "different required actor",
+            send_req(
+                "secret required question",
+                Some(vec!["bot-b".into()]),
+                false,
+                Some(180),
+                Some(2),
+            ),
+        ),
+        (
+            "no_require override",
+            send_req("secret required question", None, true, None, None),
+        ),
+        (
+            "different deadline",
+            send_req(
+                "secret required question",
+                Some(vec!["bot-a".into()]),
+                false,
+                Some(300),
+                Some(2),
+            ),
+        ),
+    ] {
+        let err = admin.call(alt_req).await.unwrap_err();
+        assert!(
+            err.is::<Rejected>()
+                && err
+                    .to_string()
+                    .contains("message ID reused with different content"),
+            "{label}: expected duplicate policy mismatch rejection, got: {err:#}"
+        );
+    }
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}
