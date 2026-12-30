@@ -1,6 +1,7 @@
+use base64ct::{Base64, Encoding as _};
 use horon_network_crypto::{
-    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, open_in_place, random_key,
-    request, seal, sign_manifest, verify_manifest,
+    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, open_e2ee_message,
+    open_in_place, random_key, request, seal, seal_e2ee_message, sign_manifest, verify_manifest,
 };
 use serde_json::{Value, json};
 
@@ -214,4 +215,77 @@ fn manifest_signature_verifies_only_for_exact_payload_and_pinned_signer() {
     bad_sig[0] ^= 1;
     assert!(verify_manifest(&release_key.public(), payload, &bad_sig).is_err());
     assert!(verify_manifest(&release_key.public(), payload, &[]).is_err());
+}
+
+#[test]
+fn e2ee_message_siv_nonce_is_deterministic_for_retries_and_unique_across_inputs() {
+    let extract_nonce = |ct: &str| -> [u8; 12] {
+        let raw = Base64::decode_vec(ct.strip_prefix("e2ee_v1:").unwrap()).unwrap();
+        raw[..12].try_into().unwrap()
+    };
+
+    let room_key = random_key();
+    let other_key = random_key();
+    let plain = br#"{"text":"idempotent retry payload","link":null,"attachment":null}"#;
+
+    let ct1 = seal_e2ee_message(&room_key, "vault", 1, "alice", "cid-1", None, plain).unwrap();
+    let ct2 = seal_e2ee_message(&room_key, "vault", 1, "alice", "cid-1", None, plain).unwrap();
+    assert_eq!(
+        ct1, ct2,
+        "identical E2EE inputs must produce byte-for-byte identical ciphertext for retry idempotency"
+    );
+    assert_eq!(
+        open_e2ee_message(&room_key, "vault", 1, "alice", "cid-1", None, &ct1).unwrap(),
+        plain
+    );
+
+    let base_nonce = extract_nonce(&ct1);
+    let variants = [
+        (
+            "different plaintext with same client_id",
+            seal_e2ee_message(
+                &room_key,
+                "vault",
+                1,
+                "alice",
+                "cid-1",
+                None,
+                br#"{"text":"tampered collision payload","link":null,"attachment":null}"#,
+            )
+            .unwrap(),
+        ),
+        (
+            "different client_id with same plaintext",
+            seal_e2ee_message(&room_key, "vault", 1, "alice", "cid-2", None, plain).unwrap(),
+        ),
+        (
+            "different parent",
+            seal_e2ee_message(&room_key, "vault", 1, "alice", "cid-1", Some(1), plain).unwrap(),
+        ),
+        (
+            "different actor",
+            seal_e2ee_message(&room_key, "vault", 1, "bob", "cid-1", None, plain).unwrap(),
+        ),
+        (
+            "different epoch",
+            seal_e2ee_message(&room_key, "vault", 2, "alice", "cid-1", None, plain).unwrap(),
+        ),
+        (
+            "different room",
+            seal_e2ee_message(&room_key, "other", 1, "alice", "cid-1", None, plain).unwrap(),
+        ),
+        (
+            "different room_key",
+            seal_e2ee_message(&other_key, "vault", 1, "alice", "cid-1", None, plain).unwrap(),
+        ),
+    ];
+
+    for (label, variant_ct) in variants {
+        assert_ne!(variant_ct, ct1, "{label} must produce distinct ciphertext");
+        assert_ne!(
+            extract_nonce(&variant_ct),
+            base_nonce,
+            "{label} must derive a distinct 12-byte nonce"
+        );
+    }
 }

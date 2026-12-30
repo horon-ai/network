@@ -18,7 +18,7 @@ pub const CURRENT_PROTOCOL_MIN: u32 = 1;
 /// Highest wire protocol version supported by this release.
 pub const CURRENT_PROTOCOL_MAX: u32 = 1;
 /// Highest SQLite schema version (`PRAGMA user_version`) supported by this release.
-pub const CURRENT_SCHEMA_VERSION: u32 = 3;
+pub const CURRENT_SCHEMA_VERSION: u32 = 4;
 /// Maximum accepted release manifest JSON size (256 KiB).
 pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 /// Maximum accepted binary artifact size (256 MiB).
@@ -390,9 +390,15 @@ pub struct UpgradeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub current_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_schema_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previous_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_schema_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_pid: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -555,5 +561,43 @@ fn hex_nibble(b: u8) -> Result<u8> {
         b'a'..=b'f' => Ok(b - b'a' + 10),
         b'A'..=b'F' => Ok(b - b'A' + 10),
         _ => bail!("invalid hex character"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn manifest_enforces_schema_v4_compatibility_contract() {
+        let mut artifacts = BTreeMap::new();
+        artifacts.insert(
+            current_target().to_owned(),
+            ArtifactEntry {
+                url: "https://github.com/horon-ai/network/releases/download/v0.2.0/horon-network"
+                    .into(),
+                sha256: "a".repeat(64),
+                size: 1024,
+            },
+        );
+        let mut manifest = ReleaseManifest {
+            schema_version: 1,
+            version: "0.2.0".into(),
+            protocol: ProtocolRange::current(),
+            min_schema_version: 4,
+            published_at: "2026-12-30T00:00:00Z".into(),
+            notes_url: None,
+            artifacts,
+        };
+        assert_eq!(
+            manifest.check_eligibility("0.1.1", false).unwrap(),
+            UpgradeEligibility::Eligible
+        );
+        manifest.min_schema_version = 5;
+        let err = manifest.check_eligibility("0.1.1", false).unwrap_err();
+        assert!(
+            err.to_string().contains("schema version 5"),
+            "unexpected error: {err}"
+        );
     }
 }

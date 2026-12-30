@@ -9,7 +9,7 @@ use horon_network_setup::{
     UpgradeEligibility, UpgradeRecord, UpgradeState, acquire_upgrade_lock, append_upgrade_audit,
     current_target, file_sha256,
     manifest::{MAX_ARTIFACT_BYTES, MAX_MANIFEST_BYTES},
-    previous_binary, update_with_options,
+    previous_binary, restore_staged_binary, update_with_options,
 };
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -126,6 +126,7 @@ struct CutoverConfig {
     offline: bool,
     drain_secs: u64,
     health_secs: u64,
+    required_schema: u32,
 }
 
 struct VerifiedTarget {
@@ -133,6 +134,7 @@ struct VerifiedTarget {
     _temp_dir: Option<tempfile::TempDir>,
     expected_sha256: String,
     target_version: Option<String>,
+    target_schema_version: Option<u32>,
     manifest_verified: bool,
 }
 
@@ -535,16 +537,24 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
         opts.binary.is_some() == opts.sha256.is_some(),
         "positional legacy update requires both <BINARY> and <SHA256>"
     );
+    let db_schema =
+        horon_network_core::Store::db_schema_version(&home.path("network.db"))?.unwrap_or(0);
     let target = if let (Some(binary), Some(sha256)) = (opts.binary, opts.sha256) {
         ensure!(
             opts.manifest.is_none() && opts.artifact.is_none(),
             "do not combine positional <BINARY> <SHA256> with --manifest or --artifact"
         );
+        if db_schema >= 4 && (opts.offline || home.is_daemon_stopped()) {
+            bail!(
+                "cannot run offline positional update on a schema v{db_schema} database without a verified manifest; use --manifest with min_schema_version >= {db_schema} or run a live handover update"
+            );
+        }
         VerifiedTarget {
             source_path: binary,
             _temp_dir: None,
             expected_sha256: sha256,
             target_version: None,
+            target_schema_version: None,
             manifest_verified: false,
         }
     } else {
@@ -554,6 +564,13 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
         let eligibility = signed
             .manifest
             .check_eligibility(CURRENT_VERSION, opts.allow_downgrade)?;
+        if db_schema >= 4 && signed.manifest.min_schema_version < db_schema {
+            bail!(
+                "cannot downgrade database at schema v{db_schema} to version {} (min_schema_version {}); restore from a pre-v4 backup offline instead",
+                signed.manifest.version,
+                signed.manifest.min_schema_version
+            );
+        }
         if eligibility == UpgradeEligibility::UpToDate && !opts.force {
             return Ok(json!({
                 "updated": false,
@@ -597,6 +614,7 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
             _temp_dir: temp_dir,
             expected_sha256: artifact.sha256.clone(),
             target_version: Some(signed.manifest.version),
+            target_schema_version: Some(signed.manifest.min_schema_version),
             manifest_verified: true,
         }
     };
@@ -610,6 +628,7 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
             offline: opts.offline,
             drain_secs,
             health_secs,
+            required_schema: db_schema,
         },
     )
     .await
@@ -637,12 +656,32 @@ pub async fn run_rollback(
 
     let (prev_path, prev_sha) = previous_binary(&home.0)?
         .context("no verified previous binary is available under setup/ for rollback")?;
+    let db_schema =
+        horon_network_core::Store::db_schema_version(&home.path("network.db"))?.unwrap_or(0);
     let state = UpgradeState::load(&home.0)?;
+    let running = !home.is_daemon_stopped();
+    let prev_matches = state.previous_sha256.as_deref() == Some(prev_sha.as_str());
+    let verified_prev_schema = if prev_matches {
+        state.previous_schema_version
+    } else {
+        None
+    };
+    let verified_prev_version = if prev_matches {
+        state.previous_version.clone()
+    } else {
+        None
+    };
+    if (!running || offline) && db_schema >= 4 && verified_prev_schema.unwrap_or(0) < db_schema {
+        bail!(
+            "cannot roll back schema v{db_schema} database offline to previous binary with unknown or older schema support; restore from a pre-v4 backup offline instead"
+        );
+    }
     let target = VerifiedTarget {
         source_path: prev_path,
         _temp_dir: None,
         expected_sha256: prev_sha,
-        target_version: state.previous_version.clone(),
+        target_version: verified_prev_version,
+        target_schema_version: verified_prev_schema,
         manifest_verified: false,
     };
 
@@ -655,6 +694,7 @@ pub async fn run_rollback(
             offline,
             drain_secs,
             health_secs,
+            required_schema: db_schema,
         },
     )
     .await
@@ -671,9 +711,22 @@ async fn apply_and_handover(
         offline,
         drain_secs,
         health_secs,
+        required_schema,
     } = cfg;
     let running = !home.is_daemon_stopped();
-    let old_state = home.read_daemon_state()?;
+    if (!running || offline)
+        && required_schema >= 4
+        && target.target_schema_version.unwrap_or(0) < required_schema
+    {
+        bail!(
+            "cannot replace binary offline on a schema v{required_schema} database without verified schema compatibility"
+        );
+    }
+    let old_state = if running {
+        home.read_daemon_state()?
+    } else {
+        None
+    };
     let old_pid = old_state
         .as_ref()
         .and_then(|s| s["pid"].as_u64())
@@ -682,13 +735,100 @@ async fn apply_and_handover(
         .as_ref()
         .and_then(|s| s["control_addr"].as_str())
         .map(str::to_owned);
-    let old_version = old_state
-        .as_ref()
-        .and_then(|s| s["version"].as_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| CURRENT_VERSION.to_owned());
 
+    let installed_bin_path = home.path(&format!(
+        "bin/horon-network{}",
+        std::env::consts::EXE_SUFFIX
+    ));
+    let existing_bin_sha = file_sha256(&installed_bin_path).ok();
     let mut state = UpgradeState::load(&home.0)?;
+
+    let (old_version, old_schema_version) = if let Some(bin_sha) = existing_bin_sha.as_deref()
+        && state
+            .current_sha256
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(bin_sha))
+    {
+        (state.current_version.clone(), state.current_schema_version)
+    } else if let (true, Some(s), Some(pid)) = (running, old_state.as_ref(), old_pid)
+        && let Some(bin_sha) = existing_bin_sha.as_deref()
+        && s["binary_sha256"]
+            .as_str()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(bin_sha))
+    {
+        let live_verified = if let Some(ctrl_raw) = old_ctrl.as_deref()
+            && let Ok(ctrl_addr) = parse_loopback_control_addr(ctrl_raw)
+            && let Ok(http) = local_probe_client()
+            && let Ok(resp) = http.get(format!("http://{ctrl_addr}/health")).send().await
+            && resp.status().is_success()
+            && let Ok(health) = read_bounded_health_json(resp).await
+        {
+            health["pid"].as_u64() == Some(u64::from(pid))
+        } else {
+            false
+        };
+        if live_verified {
+            (
+                s["version"].as_str().map(str::to_owned),
+                s["schema_version"]
+                    .as_u64()
+                    .and_then(|v| u32::try_from(v).ok()),
+            )
+        } else {
+            (None, None)
+        }
+    } else {
+        (None, None)
+    };
+
+    // Preserve any existing `setup/previous` rollback binary before staging overwrites it so an
+    // automatic rollback of a rejected candidate never leaves the rejected candidate in
+    // `setup/previous`.
+    let prior_previous: Option<(tempfile::NamedTempFile, String)> =
+        if let Some((existing_prev_path, existing_prev_sha)) = previous_binary(&home.0)? {
+            let setup_dir = home.path("setup");
+            fs::create_dir_all(&setup_dir)?;
+            let mut copy = tempfile::NamedTempFile::new_in(&setup_dir)?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(copy.path(), fs::Permissions::from_mode(0o600))?;
+            }
+            let mut src = File::open(&existing_prev_path).with_context(|| {
+                format!(
+                    "cannot snapshot existing rollback binary {}",
+                    existing_prev_path.display()
+                )
+            })?;
+            let mut hasher = Sha256::new();
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut total: u64 = 0;
+            loop {
+                let n = src.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                total = total
+                    .checked_add(n as u64)
+                    .context("existing rollback binary size overflow")?;
+                ensure!(
+                    total <= MAX_ARTIFACT_BYTES,
+                    "existing rollback binary exceeds {MAX_ARTIFACT_BYTES} bytes"
+                );
+                hasher.update(&buf[..n]);
+                copy.write_all(&buf[..n])?;
+            }
+            copy.as_file().sync_all()?;
+            let copied_sha = hex::encode(hasher.finalize());
+            ensure!(
+                copied_sha == existing_prev_sha,
+                "existing rollback binary changed while snapshotting"
+            );
+            Some((copy, existing_prev_sha))
+        } else {
+            None
+        };
+
     state.status = "in_progress".to_owned();
     state.last_error = None;
     state.save(&home.0)?;
@@ -698,7 +838,7 @@ async fn apply_and_handover(
         &UpgradeAuditEvent {
             timestamp: now(),
             event: format!("{action_label}_started"),
-            from_version: Some(old_version.clone()),
+            from_version: old_version.clone(),
             to_version: target.target_version.clone(),
             old_pid,
             new_pid: None,
@@ -724,7 +864,7 @@ async fn apply_and_handover(
                     &UpgradeAuditEvent {
                         timestamp: now(),
                         event: format!("{action_label}_failed"),
-                        from_version: Some(old_version),
+                        from_version: old_version,
                         to_version: target.target_version.clone(),
                         old_pid,
                         new_pid: None,
@@ -739,7 +879,9 @@ async fn apply_and_handover(
 
     if staged["updated"] != true {
         state.status = "idle".to_owned();
-        state.current_version = Some(old_version);
+        if let Some(ver) = old_version {
+            state.current_version = Some(ver);
+        }
         state.save(&home.0)?;
         return Ok(json!({
             "updated": false,
@@ -756,6 +898,10 @@ async fn apply_and_handover(
             .as_str()
             .context("setup update returned no binary path")?,
     );
+    let staged_sha = staged["sha256"]
+        .as_str()
+        .map(str::to_owned)
+        .unwrap_or_else(|| target.expected_sha256.to_ascii_lowercase());
     let prev_backup = staged["previous"].as_object().and_then(|obj| {
         Some((
             PathBuf::from(obj.get("path")?.as_str()?),
@@ -764,20 +910,20 @@ async fn apply_and_handover(
     });
 
     if !running || offline {
-        let final_version = target
-            .target_version
-            .clone()
-            .unwrap_or_else(|| CURRENT_VERSION.to_owned());
+        let final_version = target.target_version.clone();
         state.status = "idle".to_owned();
-        state.previous_version = Some(old_version.clone());
         state.previous_sha256 = prev_backup.as_ref().map(|(_, sha)| sha.clone());
-        state.current_version = Some(final_version.clone());
+        state.previous_version = prev_backup.as_ref().and_then(|_| old_version.clone());
+        state.previous_schema_version = prev_backup.as_ref().and(old_schema_version);
+        state.current_version = final_version.clone();
+        state.current_sha256 = Some(staged_sha.clone());
+        state.current_schema_version = target.target_schema_version;
         state.available_version = None;
         state.push_history(UpgradeRecord {
             timestamp: now(),
             action: action_label.to_owned(),
-            from_version: Some(old_version.clone()),
-            to_version: Some(final_version.clone()),
+            from_version: old_version.clone(),
+            to_version: final_version.clone(),
             outcome: "completed".to_owned(),
             detail: Some("offline".to_owned()),
         });
@@ -787,11 +933,11 @@ async fn apply_and_handover(
             &UpgradeAuditEvent {
                 timestamp: now(),
                 event: format!("{action_label}_completed"),
-                from_version: Some(old_version),
-                to_version: Some(final_version),
+                from_version: old_version,
+                to_version: final_version,
                 old_pid,
                 new_pid: None,
-                sha256: Some(target.expected_sha256.clone()),
+                sha256: Some(staged_sha),
                 outcome: "completed".to_owned(),
                 detail: Some("offline".to_owned()),
             },
@@ -811,26 +957,34 @@ async fn apply_and_handover(
         return Ok(resp);
     }
 
+    let prior_prev_ref = prior_previous
+        .as_ref()
+        .map(|(file, sha)| (file.path(), sha.as_str()));
     let handover_result = live_cutover(
         home,
         &installed_bin,
         prev_backup.as_ref(),
+        prior_prev_ref,
         old_ctrl.as_deref(),
         drain_secs,
         health_secs,
+        required_schema,
     )
     .await;
 
     match handover_result {
-        Ok((mode, new_pid, reported_version)) => {
+        Ok((mode, new_pid, reported_version, advertised_schema)) => {
             let effective_version = target
                 .target_version
                 .clone()
                 .unwrap_or_else(|| reported_version.clone());
             state.status = "idle".to_owned();
-            state.previous_version = Some(old_version.clone());
             state.previous_sha256 = prev_backup.as_ref().map(|(_, sha)| sha.clone());
+            state.previous_version = prev_backup.as_ref().and_then(|_| old_version.clone());
+            state.previous_schema_version = prev_backup.as_ref().and(old_schema_version);
             state.current_version = Some(effective_version.clone());
+            state.current_sha256 = Some(staged_sha.clone());
+            state.current_schema_version = advertised_schema;
             state.active_pid = Some(new_pid);
             state.available_version = None;
             state.last_error = None;
@@ -840,7 +994,7 @@ async fn apply_and_handover(
             state.push_history(UpgradeRecord {
                 timestamp: now(),
                 action: action_label.to_owned(),
-                from_version: Some(old_version.clone()),
+                from_version: old_version.clone(),
                 to_version: Some(effective_version.clone()),
                 outcome: "completed".to_owned(),
                 detail: Some(format!("{mode}: pid {old_pid:?} -> {new_pid}")),
@@ -851,11 +1005,11 @@ async fn apply_and_handover(
                 &UpgradeAuditEvent {
                     timestamp: now(),
                     event: format!("{action_label}_completed"),
-                    from_version: Some(old_version),
+                    from_version: old_version,
                     to_version: Some(effective_version),
                     old_pid,
                     new_pid: Some(new_pid),
-                    sha256: Some(target.expected_sha256.clone()),
+                    sha256: Some(staged_sha),
                     outcome: "completed".to_owned(),
                     detail: Some(format!("{mode} (reported binary {reported_version})")),
                 },
@@ -889,7 +1043,7 @@ async fn apply_and_handover(
             state.push_history(UpgradeRecord {
                 timestamp: now(),
                 action: action_label.to_owned(),
-                from_version: Some(old_version.clone()),
+                from_version: old_version.clone(),
                 to_version: target.target_version.clone(),
                 outcome: "rolled_back".to_owned(),
                 detail: Some(reason.clone()),
@@ -900,11 +1054,11 @@ async fn apply_and_handover(
                 &UpgradeAuditEvent {
                     timestamp: now(),
                     event: format!("{action_label}_rolled_back"),
-                    from_version: Some(old_version),
+                    from_version: old_version,
                     to_version: target.target_version.clone(),
                     old_pid,
                     new_pid: None,
-                    sha256: Some(target.expected_sha256.clone()),
+                    sha256: Some(staged_sha),
                     outcome: "rolled_back".to_owned(),
                     detail: Some(reason.clone()),
                 },
@@ -1025,7 +1179,8 @@ async fn verify_candidate(
     ready_file: &Path,
     log_path: Option<&Path>,
     health_secs: u64,
-) -> Result<(u32, String)> {
+    required_schema: u32,
+) -> Result<(u32, String, Option<u32>)> {
     let deadline = Instant::now() + Duration::from_secs(health_secs);
     let http = local_probe_client()?;
     let ep = home.endpoint()?;
@@ -1077,12 +1232,21 @@ async fn verify_candidate(
                 if let Ok(status) = ctrl_client.call(Action::Status { room: None }).await
                     && status["actor"] == "admin"
                 {
+                    let advertised_schema = status["schema_version"]
+                        .as_u64()
+                        .and_then(|v| u32::try_from(v).ok());
+                    if required_schema >= 4 {
+                        ensure!(
+                            advertised_schema.is_some_and(|v| v >= required_schema),
+                            "replacement daemon does not support on-disk database schema v{required_schema} (advertised {advertised_schema:?}); restore from a pre-v4 backup offline to downgrade"
+                        );
+                    }
                     let version = status["version"]
                         .as_str()
                         .or_else(|| health["version"].as_str())
                         .unwrap_or(CURRENT_VERSION)
                         .to_owned();
-                    return Ok((expected_pid, version));
+                    return Ok((expected_pid, version, advertised_schema));
                 }
             }
         }
@@ -1111,27 +1275,34 @@ async fn send_shutdown(home: &Home, control_addr: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn restore_previous_binary(home: &Home, prev_backup: Option<&(PathBuf, String)>) -> Result<()> {
+fn restore_previous_binary(
+    home: &Home,
+    prev_backup: Option<&(PathBuf, String)>,
+    prior_previous: Option<(&Path, &str)>,
+) -> Result<()> {
     if let Some((prev_path, prev_sha)) = prev_backup {
-        update_with_options(&home.0, prev_path, prev_sha, true)
+        restore_staged_binary(&home.0, prev_path, prev_sha, prior_previous)
             .context("failed to restore previous binary during automatic rollback")?;
     }
     Ok(())
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn live_cutover(
     home: &Home,
     installed_bin: &Path,
     prev_backup: Option<&(PathBuf, String)>,
+    prior_previous: Option<(&Path, &str)>,
     old_ctrl: Option<&str>,
     drain_secs: u64,
     health_secs: u64,
-) -> Result<(&'static str, u32, String)> {
+    required_schema: u32,
+) -> Result<(&'static str, u32, String, Option<u32>)> {
     let validated_old_ctrl = match old_ctrl.map(parse_loopback_control_addr).transpose() {
         Ok(addr) => addr,
         Err(err) => {
-            let _ = restore_previous_binary(home, prev_backup);
+            let _ = restore_previous_binary(home, prev_backup, prior_previous);
             return Err(err).context(
                 "invalid previous daemon control address; rolled back automatically while keeping the running daemon alive",
             );
@@ -1150,19 +1321,20 @@ async fn live_cutover(
     ) {
         Ok(spawned) => spawned,
         Err(spawn_err) => {
-            let _ = restore_previous_binary(home, prev_backup);
+            let _ = restore_previous_binary(home, prev_backup, prior_previous);
             return Err(spawn_err).context(
                     "replacement binary failed to start; rolled back automatically while keeping the running daemon alive",
                 );
         }
     };
 
-    let (new_pid, reported_version) = match verify_candidate(
+    let (new_pid, reported_version, advertised_schema) = match verify_candidate(
         home,
         &mut child,
         &probe_ready,
         log_path.as_deref(),
         health_secs,
+        required_schema,
     )
     .await
     {
@@ -1171,7 +1343,7 @@ async fn live_cutover(
             let _ = child.kill();
             let _ = child.wait();
             let _ = fs::remove_file(&probe_ready);
-            restore_previous_binary(home, prev_backup)?;
+            restore_previous_binary(home, prev_backup, prior_previous)?;
             return Err(verify_err).context(
                     "replacement daemon failed readiness checks; rolled back automatically while keeping the running daemon alive",
                 );
@@ -1186,14 +1358,23 @@ async fn live_cutover(
         let _ = child.kill();
         let _ = child.wait();
         let _ = fs::remove_file(&probe_ready);
-        let _ = restore_previous_binary(home, prev_backup);
+        let _ = restore_previous_binary(home, prev_backup, prior_previous);
         return Err(drain_err).context(
             "new daemon was ready, but draining the previous daemon failed; candidate stopped and rolled back",
         );
     }
 
-    let drain_deadline = Instant::now() + Duration::from_secs(drain_secs + 5);
-    let http = local_probe_client()?;
+    let drain_deadline = Instant::now() + Duration::from_secs(drain_secs.saturating_add(5));
+    let http = match local_probe_client() {
+        Ok(client) => client,
+        Err(err) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = fs::remove_file(&probe_ready);
+            let _ = restore_previous_binary(home, prev_backup, prior_previous);
+            return Err(err);
+        }
+    };
     while Instant::now() < drain_deadline {
         let old_gone = match validated_old_ctrl {
             Some(addr) => http
@@ -1211,40 +1392,51 @@ async fn live_cutover(
             == Some(u64::from(new_pid));
         if old_gone && promoted {
             let _ = fs::remove_file(&probe_ready);
-            return Ok(("handover", new_pid, reported_version));
+            return Ok(("handover", new_pid, reported_version, advertised_schema));
         }
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     let _ = fs::remove_file(&probe_ready);
-    // If the old daemon is still responding after the drain deadline, terminate the candidate so
-    // two daemon versions are never left running concurrently on SO_REUSEPORT.
-    let old_still_alive = match validated_old_ctrl {
-        Some(addr) => http
-            .get(format!("http://{addr}/health"))
-            .send()
-            .await
-            .is_ok(),
-        None => false,
-    };
-    if old_still_alive {
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = restore_previous_binary(home, prev_backup);
+    // Candidate never completed promotion onto `daemon.lock`. Always kill and reap the unpromoted
+    // candidate and restore on-disk binaries before returning Err so disk state stays consistent
+    // with `UpgradeState` (`rolled_back`) even when the old daemon closed its control listener
+    // immediately on shutdown while still draining and holding `daemon.lock`.
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = restore_previous_binary(home, prev_backup, prior_previous);
+    if !home.is_daemon_stopped() {
+        bail!(
+            "timed out waiting for previous daemon to drain and hand over daemon.lock (previous daemon still holds daemon.lock); candidate stopped and previous binary restored"
+        );
     }
-    bail!("timed out waiting for previous daemon to drain and hand over daemon.lock")
+    bail!(
+        "timed out waiting for replacement daemon to acquire daemon.lock and publish daemon-state.json (daemon.lock is no longer held); candidate stopped and previous binary restored"
+    )
 }
 
 #[cfg(not(unix))]
+#[allow(clippy::too_many_arguments)]
 async fn live_cutover(
     home: &Home,
     installed_bin: &Path,
     prev_backup: Option<&(PathBuf, String)>,
+    prior_previous: Option<(&Path, &str)>,
     old_ctrl: Option<&str>,
     drain_secs: u64,
     health_secs: u64,
-) -> Result<(&'static str, u32, String)> {
-    send_shutdown(home, old_ctrl).await?;
-    home.await_stop().await?;
+    required_schema: u32,
+) -> Result<(&'static str, u32, String, Option<u32>)> {
+    if let Err(err) = send_shutdown(home, old_ctrl).await {
+        let _ = restore_previous_binary(home, prev_backup, prior_previous);
+        return Err(err).context("draining the previous daemon failed; restored previous binary");
+    }
+    let stop_timeout = Duration::from_secs(drain_secs.saturating_add(5));
+    if let Err(err) = home.await_stop_within(stop_timeout).await {
+        let _ = restore_previous_binary(home, prev_backup, prior_previous);
+        return Err(err).context(
+            "previous daemon did not stop within drain timeout; restored previous binary",
+        );
+    }
 
     let state_path = home.daemon_state_path();
     let started = spawn_replacement(home, installed_bin, false, Some(&state_path), drain_secs);
@@ -1256,6 +1448,7 @@ async fn live_cutover(
                 &state_path,
                 log_path.as_deref(),
                 health_secs,
+                required_schema,
             )
             .await
             {
@@ -1272,9 +1465,11 @@ async fn live_cutover(
     };
 
     match outcome {
-        Ok((new_pid, reported_version)) => Ok(("cutover", new_pid, reported_version)),
+        Ok((new_pid, reported_version, advertised_schema)) => {
+            Ok(("cutover", new_pid, reported_version, advertised_schema))
+        }
         Err(err) => {
-            restore_previous_binary(home, prev_backup)?;
+            restore_previous_binary(home, prev_backup, prior_previous)?;
             if let Ok((mut restored, log_path)) =
                 spawn_replacement(home, installed_bin, false, Some(&state_path), drain_secs)
             {
@@ -1284,6 +1479,7 @@ async fn live_cutover(
                     &state_path,
                     log_path.as_deref(),
                     health_secs.max(10),
+                    required_schema,
                 )
                 .await;
             }

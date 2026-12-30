@@ -3800,21 +3800,27 @@ async fn process_bot_event(
                     break;
                 }
                 let res = tokio::select! {
-                    _ = wait_for_shutdown(shutdown_rx) => {
-                        break;
-                    }
-                    r = client.call(Action::Send {
-                        room: event.room.clone(),
-                        text: reply_text.clone(),
-                        parent: Some(event.seq),
-                        id: Some(client_id.clone()),
-                        permit: Some(permit.clone()),
-                        link: None,
-                        attachment: None,
-                        ciphertext: None,
-                        epoch: None,
-                    }) => r,
-                };
+                                    _ = wait_for_shutdown(shutdown_rx) => {
+                                        break;
+                                    }
+                                    r = client.call(Action::Send {
+                                        room: event.room.clone(),
+                                        text: reply_text.clone(),
+                                        parent: Some(event.seq),
+                                        id: Some(client_id.clone()),
+                                        permit: Some(permit.clone()),
+                                        link: None,
+                                        attachment: None,
+                                        ciphertext: None,
+                                        epoch: None,
+                responders: None,
+                                require_all: false,
+                                require: None,
+                                no_require: false,
+                                deadline: None,
+                                max_retries: None,
+                                    }) => r,
+                                };
                 match res {
                     Ok(sent) => {
                         send_res = Some(Ok(sent));
@@ -4152,6 +4158,10 @@ mod tests {
                 .call(Action::Create {
                     room: "live".into(),
                     e2ee: false,
+                    responders: None,
+                    require_all: false,
+                    deadline: None,
+                    max_retries: None,
                 })
                 .await
                 .unwrap();
@@ -4386,6 +4396,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -4434,6 +4450,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -4479,6 +4501,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -4495,6 +4523,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -4754,6 +4788,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -4770,6 +4810,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -4835,6 +4881,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5066,6 +5118,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -5111,6 +5169,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .expect("handed-off permit must remain open for external bot reply");
@@ -5148,6 +5212,10 @@ mod tests {
             .call(Action::Create {
                 room: "sec".into(),
                 e2ee: true,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5174,6 +5242,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5188,6 +5262,12 @@ mod tests {
                 attachment: None,
                 ciphertext: Some("e2ee_v1:corruptedciphertextbytes001122334455".into()),
                 epoch: Some(1),
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5202,6 +5282,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -5249,6 +5335,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -5265,6 +5357,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -5346,6 +5444,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap()["seq"]
@@ -5514,6 +5618,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5599,6 +5709,10 @@ mod tests {
             .call(Action::Create {
                 room: "sec".into(),
                 e2ee: true,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5693,6 +5807,12 @@ mod tests {
                 attachment: None,
                 ciphertext: Some(poison_ct),
                 epoch: Some(epoch),
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5707,6 +5827,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5871,6 +5997,10 @@ mod tests {
             .call(Action::Create {
                 room: "e2ee-rot".into(),
                 e2ee: true,
+                responders: None,
+                require_all: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -5934,6 +6064,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();

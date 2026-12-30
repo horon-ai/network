@@ -770,6 +770,10 @@ mod tests {
                 Action::Create {
                     room: "live".into(),
                     e2ee: false,
+                    responders: None,
+                    require_all: false,
+                    deadline: None,
+                    max_retries: None,
                 },
                 "admin",
                 &admin,
@@ -896,6 +900,10 @@ mod tests {
                 Action::Create {
                     room: "priv".into(),
                     e2ee: false,
+                    responders: None,
+                    require_all: false,
+                    deadline: None,
+                    max_retries: None,
                 },
             ),
             (
@@ -967,6 +975,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
         );
         let (_, _, hint1) = handle_rpc_packet_with_push(&store, &relay, &send1, now).unwrap();
@@ -987,6 +1001,12 @@ mod tests {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             },
         );
         let (_, _, hint2) = handle_rpc_packet_with_push(&store, &relay, &send2, now).unwrap();

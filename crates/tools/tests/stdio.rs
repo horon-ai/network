@@ -133,7 +133,15 @@ async fn client_and_server() -> Result<()> {
         json!({"horon": {
             "command": std::env::current_exe()?,
             "args": ["@serve"],
-            "tools": ["history", "send", "agents", "skills", "skill_run"],
+            "tools": [
+                "history",
+                "send",
+                "agents",
+                "skills",
+                "skill_run",
+                "reply_policy",
+                "required_status",
+            ],
             "env": {"HORON_TEST": "1"},
         }}),
     )?;
@@ -169,6 +177,52 @@ async fn client_and_server() -> Result<()> {
     .await?;
     assert_eq!(overflow_after["isError"], true);
 
+    for tool in ["reply_policy", "required_status"] {
+        for arguments in [
+            json!({"room": "r"}),
+            json!({"room": "r", "thread": 4}),
+            json!({"room": "r", "message": 7}),
+        ] {
+            let reply = invoke(&config, "horon", tool, arguments.clone()).await?;
+            assert_eq!(reply["untrusted"], true);
+            assert_eq!(reply["isError"], false, "{tool} rejected {arguments}");
+            assert_eq!(
+                reply["structuredContent"],
+                json!({"name": tool, "arguments": arguments})
+            );
+        }
+
+        for bad in [
+            json!({}),
+            json!({"room": ""}),
+            json!({"room": "r", "thread": 0}),
+            json!({"room": "r", "thread": -1}),
+            json!({"room": "r", "thread": u64::MAX}),
+            json!({"room": "r", "message": 0}),
+            json!({"room": "r", "message": -1}),
+            json!({"room": "r", "message": u64::MAX}),
+            json!({"room": "r", "extra": 1}),
+        ] {
+            let rejected = invoke(&config, "horon", tool, bad.clone()).await?;
+            assert_eq!(rejected["isError"], true, "{tool} accepted {bad}");
+            assert!(rejected.get("structuredContent").is_none());
+        }
+
+        let conflict = invoke(
+            &config,
+            "horon",
+            tool,
+            json!({"room": "r", "thread": 1, "message": 2}),
+        )
+        .await?;
+        assert_eq!(conflict["isError"], true);
+        assert!(conflict.get("structuredContent").is_none());
+        assert_eq!(
+            conflict["content"][0]["text"],
+            "specify at most one of `thread` or `message`"
+        );
+    }
+
     let failed = invoke(&config, "horon", "skills", json!({})).await?;
     assert_eq!(failed["isError"], true);
     assert_eq!(failed["content"][0]["text"], "permission denied");
@@ -191,7 +245,18 @@ async fn client_and_server() -> Result<()> {
         .iter()
         .filter_map(|tool| tool["name"].as_str())
         .collect();
-    assert_eq!(names, ["agents", "history", "send", "skills", "skill_run"]);
+    assert_eq!(
+        names,
+        [
+            "agents",
+            "history",
+            "send",
+            "skills",
+            "skill_run",
+            "reply_policy",
+            "required_status",
+        ]
+    );
     Ok(())
 }
 
@@ -401,9 +466,8 @@ async fn protocol_eras() -> Result<()> {
     let listed = host.receive().await?;
     assert_eq!(listed["result"]["resultType"], "complete");
     assert!(listed["result"]["ttlMs"].is_u64());
-    let contract: Vec<Value> = listed["result"]["tools"]
-        .as_array()
-        .context("tools")?
+    let tools = listed["result"]["tools"].as_array().context("tools")?;
+    let contract: Vec<Value> = tools
         .iter()
         .map(|tool| {
             let schema = &tool["inputSchema"];
@@ -420,24 +484,78 @@ async fn protocol_eras() -> Result<()> {
                 arguments.insert(key, property["type"].clone());
             }
             assert_eq!(schema["additionalProperties"], false);
-            json!([tool["name"], arguments])
+            json!([
+                tool["name"],
+                arguments,
+                tool["annotations"]["readOnlyHint"],
+                tool["annotations"]["destructiveHint"],
+            ])
         })
         .collect();
     assert_eq!(
         Value::Array(contract),
         json!([
-            ["rooms", {}],
-            ["agents", {"query?": "string"}],
-            ["history", {"room": "string", "after?": "integer"}],
-            ["send", {"room": "string", "parent": "integer", "text": "string"}],
-            ["skills", {"query?": "string"}],
-            ["configured_tools", {}],
-            ["skill_run", {"room": "string", "parent": "integer", "name": "string",
-                           "version": "string", "input": "string"}],
-            ["tool_call", {"room": "string", "parent": "integer", "server": "string",
-                           "tool": "string", "arguments": "object"}],
+            ["rooms", {}, true, false],
+            ["agents", {"query?": "string"}, true, false],
+            ["history", {"room": "string", "after?": "integer"}, true, false],
+            ["send", {"room": "string", "parent": "integer", "text": "string"}, false, false],
+            ["skills", {"query?": "string"}, true, false],
+            ["configured_tools", {}, true, false],
+            [
+                "skill_run",
+                {
+                    "room": "string",
+                    "parent": "integer",
+                    "name": "string",
+                    "version": "string",
+                    "input": "string",
+                },
+                false,
+                true,
+            ],
+            [
+                "tool_call",
+                {
+                    "room": "string",
+                    "parent": "integer",
+                    "server": "string",
+                    "tool": "string",
+                    "arguments": "object",
+                },
+                false,
+                true,
+            ],
+            [
+                "reply_policy",
+                {"room": "string", "thread?": "integer", "message?": "integer"},
+                true,
+                false,
+            ],
+            [
+                "required_status",
+                {"room": "string", "thread?": "integer", "message?": "integer"},
+                true,
+                false,
+            ],
         ])
     );
+    for forbidden in ["set_policy", "clear_policy", "retry_required"] {
+        assert!(
+            tools.iter().all(|tool| tool["name"] != forbidden),
+            "policy write tool `{forbidden}` must not be exposed"
+        );
+    }
+    for gated in ["send", "skill_run", "tool_call"] {
+        let description = tools
+            .iter()
+            .find(|tool| tool["name"] == gated)
+            .and_then(|tool| tool["description"].as_str())
+            .with_context(|| format!("missing description for {gated}"))?;
+        assert!(
+            description.contains("Subject to room membership, reply policy, and budget."),
+            "{gated} description missing reply policy notice: {description}"
+        );
+    }
 
     host.send(4, "initialize", json!({"protocolVersion": "2025-06-18"}))
         .await?;
@@ -447,9 +565,14 @@ async fn protocol_eras() -> Result<()> {
     );
     host.line(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#)
         .await?;
-    host.send(5, "tools/call", json!({"name": "rooms"})).await?;
+    host.send(5, "tools/list", json!({})).await?;
+    let legacy_listed = host.receive().await?;
+    assert_eq!(legacy_listed["id"], 5);
+    assert_eq!(legacy_listed["result"]["tools"], listed["result"]["tools"]);
+    assert!(legacy_listed["result"].get("ttlMs").is_none());
+    host.send(6, "tools/call", json!({"name": "rooms"})).await?;
     let called = host.receive().await?;
-    assert_eq!(called["id"], 5);
+    assert_eq!(called["id"], 6);
     assert_eq!(called["result"]["structuredContent"]["name"], "rooms");
     host.close().await
 }
@@ -470,9 +593,14 @@ async fn bad_input() -> Result<()> {
         host.receive().await?["result"]["supportedVersions"],
         json!(["2026-07-28"])
     );
-    let unknown = modern(json!({"name": "shell"}), "2026-07-28");
-    host.send(2, "tools/call", unknown).await?;
-    assert_eq!(host.receive().await?["error"]["code"], -32602);
+    for (id, tool) in (2_u64..).zip(["shell", "set_policy", "clear_policy", "retry_required"]) {
+        let unknown = modern(
+            json!({"name": tool, "arguments": {"room": "r"}}),
+            "2026-07-28",
+        );
+        host.send(id, "tools/call", unknown).await?;
+        assert_eq!(host.receive().await?["error"]["code"], -32602);
+    }
     host.close().await
 }
 

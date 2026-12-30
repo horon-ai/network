@@ -117,6 +117,10 @@ async fn realtime_push_delivers_sub_500ms_with_heartbeat_and_clean_shutdown_1012
         .call(Action::Create {
             room: "live".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -173,6 +177,12 @@ async fn realtime_push_delivers_sub_500ms_with_heartbeat_and_clean_shutdown_1012
                     attachment: None,
                     ciphertext: None,
                     epoch: None,
+                    responders: None,
+                    require_all: false,
+                    require: None,
+                    no_require: false,
+                    deadline: None,
+                    max_retries: None,
                 })
                 .await
                 .unwrap();
@@ -251,6 +261,10 @@ async fn events_enforces_invited_exclusion_role_remove_rekey_and_revoke() {
         .call(Action::Create {
             room: "secret-invite".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -285,6 +299,12 @@ async fn events_enforces_invited_exclusion_role_remove_rekey_and_revoke() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -332,6 +352,12 @@ async fn events_enforces_invited_exclusion_role_remove_rekey_and_revoke() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -384,6 +410,12 @@ async fn events_enforces_invited_exclusion_role_remove_rekey_and_revoke() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -699,6 +731,10 @@ async fn events_works_through_custom_ca_and_http_connect_proxy_and_rejects_untru
         .call(Action::Create {
             room: "proxy-room".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -861,6 +897,12 @@ async fn events_works_through_custom_ca_and_http_connect_proxy_and_rejects_untru
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -894,6 +936,10 @@ async fn events_tracks_separate_socket_quota_and_skips_duplicate_send_wakes() {
         .call(Action::Create {
             room: "quota-room".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -978,6 +1024,12 @@ async fn events_tracks_separate_socket_quota_and_skips_duplicate_send_wakes() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -993,6 +1045,12 @@ async fn events_tracks_separate_socket_quota_and_skips_duplicate_send_wakes() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1060,6 +1118,10 @@ async fn round1_hardening_filter_deferred_1013_keepalive_rate_url_and_unauth_cap
         .call(Action::Create {
             room: "filt".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1107,6 +1169,12 @@ async fn round1_hardening_filter_deferred_1013_keepalive_rate_url_and_unauth_cap
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1139,6 +1207,12 @@ async fn round1_hardening_filter_deferred_1013_keepalive_rate_url_and_unauth_cap
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1301,6 +1375,10 @@ async fn round3_filter_survives_restart_publish_key_pushes_and_e2ee_retry_reuses
         .call(Action::Create {
             room: "r3".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1356,6 +1434,12 @@ async fn round3_filter_survives_restart_publish_key_pushes_and_e2ee_retry_reuses
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1375,6 +1459,10 @@ async fn round3_filter_survives_restart_publish_key_pushes_and_e2ee_retry_reuses
         .call(Action::Create {
             room: "r3e2ee".into(),
             e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1436,6 +1524,12 @@ async fn round3_filter_survives_restart_publish_key_pushes_and_e2ee_retry_reuses
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1450,6 +1544,12 @@ async fn round3_filter_survives_restart_publish_key_pushes_and_e2ee_retry_reuses
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1698,6 +1798,10 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
         .call(Action::Create {
             room: "r7e2ee".into(),
             e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1712,6 +1816,12 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap()["seq"]
@@ -1729,6 +1839,12 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .is_err()
@@ -1744,6 +1860,12 @@ async fn round4_url_proxy_unauth_rpc_close_and_per_actor_event_cap() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap()["seq"]

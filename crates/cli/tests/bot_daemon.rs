@@ -376,6 +376,10 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
         .call(Action::Create {
             room: "lobby".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -507,6 +511,12 @@ async fn multi_bot_realtime_delivery_measures_sub_500ms_latency_and_blocks_bot_l
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap()["seq"]
@@ -598,6 +608,10 @@ async fn restart_offline_catchup_zero_duplicates_dm_room_and_e2ee_room() {
         .call(Action::Create {
             room: "vault".into(),
             e2ee: true,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -660,6 +674,12 @@ async fn restart_offline_catchup_zero_duplicates_dm_room_and_e2ee_room() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -674,6 +694,12 @@ async fn restart_offline_catchup_zero_duplicates_dm_room_and_e2ee_room() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -745,6 +771,10 @@ async fn relay_restart_reconnects_and_legacy_404_proxy_falls_back_to_polling() {
         .call(Action::Create {
             room: "ops".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -811,6 +841,12 @@ async fn relay_restart_reconnects_and_legacy_404_proxy_falls_back_to_polling() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap()["seq"]
@@ -899,6 +935,12 @@ async fn relay_restart_reconnects_and_legacy_404_proxy_falls_back_to_polling() {
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap()["seq"]
@@ -1063,6 +1105,10 @@ async fn muse_vm_custom_ca_and_http_proxy_work_for_both_events_and_https_adapter
         .call(Action::Create {
             room: "vm".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1257,6 +1303,12 @@ async fn muse_vm_custom_ca_and_http_proxy_work_for_both_events_and_https_adapter
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap()["seq"]
@@ -1535,6 +1587,10 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
         .call(Action::Create {
             room: "burst".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1592,6 +1648,12 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
                 attachment: None,
                 ciphertext: None,
                 epoch: None,
+                responders: None,
+                require_all: false,
+                require: None,
+                no_require: false,
+                deadline: None,
+                max_retries: None,
             })
             .await
             .unwrap();
@@ -1639,6 +1701,12 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1695,6 +1763,10 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
         .call(Action::Create {
             room: "rk".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1763,6 +1835,10 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
         .call(Action::Create {
             room: "recover".into(),
             e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1832,6 +1908,12 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
@@ -1846,6 +1928,12 @@ async fn burst_50_messages_ordering_zero_loss_and_adversarial_security_boundarie
             attachment: None,
             ciphertext: None,
             epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
         })
         .await
         .unwrap();
