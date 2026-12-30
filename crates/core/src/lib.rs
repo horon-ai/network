@@ -1,4 +1,5 @@
 //! Authenticated relay state. All decisions about an action run under a single SQLite writer lock.
+#![forbid(unsafe_code)]
 mod action;
 mod chat;
 mod policy;
@@ -14,7 +15,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const PAGE_CACHE_KIB: i64 = -16_000;
@@ -39,6 +40,29 @@ PRAGMA user_version = 2;
 const MIGRATION_V3_TABLE: &str = "
 CREATE TABLE IF NOT EXISTS room_keys(room TEXT NOT NULL REFERENCES rooms, epoch INTEGER NOT NULL, recipient TEXT NOT NULL REFERENCES actors, sender TEXT NOT NULL REFERENCES actors, wrapped BLOB NOT NULL, PRIMARY KEY(room,epoch,recipient));
 PRAGMA user_version = 3;
+";
+
+const MIGRATION_V4_TABLES: &str = "
+CREATE TABLE IF NOT EXISTS reply_policies(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL CHECK((scope = 'room' AND target_seq = 0) OR (scope IN ('thread','message') AND target_seq > 0)), mode TEXT NOT NULL CHECK(mode IN ('all','allowlist','none')), require_mode TEXT NOT NULL DEFAULT 'none' CHECK(require_mode IN ('none','all','explicit')), deadline_secs INTEGER NOT NULL DEFAULT 300 CHECK(deadline_secs BETWEEN 10 AND 3600), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 3), updated_by TEXT NOT NULL REFERENCES actors, updated_at INTEGER NOT NULL, PRIMARY KEY(scope,room,target_seq));
+CREATE INDEX IF NOT EXISTS reply_policies_room ON reply_policies(room,scope,target_seq);
+CREATE TABLE IF NOT EXISTS reply_policy_actors(scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), room TEXT NOT NULL REFERENCES rooms, target_seq INTEGER NOT NULL, list_kind TEXT NOT NULL CHECK(list_kind IN ('responder','required')), actor TEXT NOT NULL REFERENCES actors, PRIMARY KEY(scope,room,target_seq,list_kind,actor), FOREIGN KEY(scope,room,target_seq) REFERENCES reply_policies(scope,room,target_seq) ON DELETE CASCADE);
+CREATE INDEX IF NOT EXISTS reply_policy_actors_actor ON reply_policy_actors(actor,room);
+CREATE TABLE IF NOT EXISTS required_tasks(target_seq INTEGER PRIMARY KEY NOT NULL REFERENCES messages, room TEXT NOT NULL REFERENCES rooms, root INTEGER NOT NULL REFERENCES threads, mode TEXT NOT NULL CHECK(mode IN ('all','explicit')), created_by TEXT NOT NULL REFERENCES actors, created_at INTEGER NOT NULL, deadline INTEGER NOT NULL CHECK(deadline > 0), max_retries INTEGER NOT NULL DEFAULT 2 CHECK(max_retries BETWEEN 1 AND 5), completed_at INTEGER, closed_reason TEXT);
+CREATE INDEX IF NOT EXISTS required_tasks_room_root ON required_tasks(room,root,target_seq);
+CREATE TABLE IF NOT EXISTS required_turns(target_seq INTEGER NOT NULL REFERENCES required_tasks(target_seq) ON DELETE CASCADE, actor TEXT NOT NULL REFERENCES actors, status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','claimed','answered','failed')), attempts INTEGER NOT NULL DEFAULT 0 CHECK(attempts >= 0), last_permit TEXT, reply_seq INTEGER REFERENCES messages(seq), claimed_at INTEGER, answered_at INTEGER, last_error TEXT, PRIMARY KEY(target_seq,actor));
+CREATE INDEX IF NOT EXISTS required_turns_actor ON required_turns(actor,status);
+CREATE TABLE IF NOT EXISTS policy_audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER NOT NULL, room TEXT NOT NULL REFERENCES rooms, scope TEXT NOT NULL CHECK(scope IN ('room','thread','message')), target_seq INTEGER NOT NULL, actor TEXT NOT NULL REFERENCES actors, change TEXT NOT NULL CHECK(change IN ('set','clear','require','retry')), detail TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS policy_audit_room ON policy_audit(room,seq DESC);
+";
+
+const MIGRATION_V4_REBUILD_PERMITS: &str = "
+CREATE TABLE permits_v4(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt));
+INSERT INTO permits_v4(id,actor,root,parent,kind,stamp,status,attempt) SELECT id,actor,root,parent,kind,stamp,status,1 FROM permits;
+DROP TABLE permits;
+ALTER TABLE permits_v4 RENAME TO permits;
+CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp);
+CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open';
+CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';
 ";
 
 fn add_column_if_missing(
@@ -116,11 +140,19 @@ fn configure_connection(db: &Connection) -> Result<()> {
 
 fn ensure_indexes(db: &mut Connection) -> Result<()> {
     let version: i64 = db.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version >= SCHEMA_VERSION {
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "database schema version {version} is newer than supported version {SCHEMA_VERSION}; upgrade horon-network"
+    );
+    if version == SCHEMA_VERSION {
         return Ok(());
     }
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    ensure!(
+        version <= SCHEMA_VERSION,
+        "database schema version {version} is newer than supported version {SCHEMA_VERSION}; upgrade horon-network"
+    );
     if version < 1 {
         tx.execute_batch(INDEXES_V1)?;
     }
@@ -131,6 +163,22 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
         add_column_if_missing(&tx, "actors", "public_key", "BLOB")?;
         add_column_if_missing(&tx, "rooms", "e2ee", "INTEGER NOT NULL DEFAULT 0")?;
         tx.execute_batch(MIGRATION_V3_TABLE)?;
+    }
+    if version < 4 {
+        tx.execute_batch(MIGRATION_V4_TABLES)?;
+        let has_attempt: bool = tx
+            .prepare(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('permits') WHERE name='attempt')",
+            )?
+            .query_row([], |r| r.get(0))?;
+        if !has_attempt {
+            tx.execute_batch(MIGRATION_V4_REBUILD_PERMITS)?;
+        } else {
+            tx.execute_batch(
+                "CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';",
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version = 4;")?;
     }
     tx.commit()?;
     Ok(())
@@ -157,17 +205,24 @@ impl Store {
         valid_hash(admin)?;
         let mut db = Connection::open(path)?;
         configure_connection(&db)?;
-        db.execute_batch(include_str!("schema.sql"))?;
-        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute(
-            "INSERT OR IGNORE INTO actors(id,fingerprint,human,capability) VALUES ('admin',?1,1,'admin')",
-            [admin],
+        let has_meta: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='meta')",
+            [],
+            |r| r.get(0),
         )?;
-        tx.execute(
-            "INSERT OR IGNORE INTO meta VALUES('check',?1)",
-            [seal(&key, b"store", b"horon-v1")?],
-        )?;
-        tx.commit()?;
+        if !has_meta {
+            db.execute_batch(include_str!("schema.sql"))?;
+            let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute(
+                "INSERT OR IGNORE INTO actors(id,fingerprint,human,capability) VALUES ('admin',?1,1,'admin')",
+                [admin],
+            )?;
+            tx.execute(
+                "INSERT OR IGNORE INTO meta VALUES('check',?1)",
+                [seal(&key, b"store", b"horon-v1")?],
+            )?;
+            tx.commit()?;
+        }
         Self::checked(db, key)
     }
     pub fn load(path: &Path, key: [u8; 32]) -> Result<Self> {
@@ -207,7 +262,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(check == "ok", "invalid backup");
-        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; DELETE FROM installed; DELETE FROM room_keys; UPDATE rooms SET epoch=epoch+1 WHERE e2ee=1; UPDATE actors SET status='offline'; UPDATE actors SET fingerprint='revoked:'||id, public_key=NULL WHERE id!='admin';")?;
+        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; UPDATE required_tasks SET closed_reason='restored: human review required' WHERE completed_at IS NULL AND closed_reason IS NULL; UPDATE required_turns SET status='failed', last_error='restored: human review required' WHERE status='claimed'; DELETE FROM installed; DELETE FROM room_keys; UPDATE rooms SET epoch=epoch+1 WHERE e2ee=1; UPDATE actors SET status='offline'; UPDATE actors SET fingerprint='revoked:'||id, public_key=NULL WHERE id!='admin';")?;
         tx.execute(
             "UPDATE actors SET fingerprint=?1, public_key=NULL WHERE id='admin'",
             [admin],
@@ -446,6 +501,12 @@ impl ContextTx<'_> {
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open'",
                 )?
                 .execute([&id])?;
+                db.prepare_cached("DELETE FROM reply_policy_actors WHERE actor=?1")?
+                    .execute([&id])?;
+                db.prepare_cached(
+                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed')",
+                )?
+                .execute([&id])?;
                 return Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}));
             }
             Agents { query } => {
@@ -494,13 +555,27 @@ impl ContextTx<'_> {
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(json!(rows));
             }
-            Create { room, e2ee } => {
+            Create {
+                room,
+                e2ee,
+                responders,
+                require_all,
+                deadline,
+                max_retries,
+            } => {
                 self.person()?;
                 valid_id(&room)?;
                 db.prepare_cached("INSERT INTO rooms(id,owner,direct,e2ee) VALUES(?1,?2,0,?3)")?
                     .execute(params![room, me, e2ee])?;
                 db.prepare_cached("INSERT INTO members VALUES(?1,?2,'writer')")?
                     .execute(params![room, me])?;
+                if responders.is_some()
+                    || require_all
+                    || deadline.is_some()
+                    || max_retries.is_some()
+                {
+                    self.create_room_policy(&room, responders, require_all, deadline, max_retries)?;
+                }
             }
             Dm { peer, e2ee } => {
                 self.person()?;
@@ -610,6 +685,16 @@ impl ContextTx<'_> {
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
                 )?
                 .execute(params![peer, room])?;
+                if matches!(role.as_str(), "remove" | "reader") {
+                    db.prepare_cached(
+                        "DELETE FROM reply_policy_actors WHERE room=?1 AND actor=?2",
+                    )?
+                    .execute(params![room, peer])?;
+                    db.prepare_cached(
+                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2)",
+                    )?
+                    .execute(params![peer, room])?;
+                }
             }
             Filter { peer, mode } => {
                 valid_id(&peer)?;
@@ -787,7 +872,17 @@ impl ContextTx<'_> {
             | InstallSkill { .. }
             | RevokeSkill { .. }
             | RunSkill { .. } => return self.skills(action),
-            Approve { .. } | Stop { .. } | Handoff { .. } | Claim { .. } | Finish { .. } => {
+            Approve { .. }
+            | Stop { .. }
+            | Handoff { .. }
+            | Claim { .. }
+            | Finish { .. }
+            | SetPolicy { .. }
+            | ClearPolicy { .. }
+            | Policy { .. }
+            | PolicyAudit { .. }
+            | RequiredStatus { .. }
+            | RetryRequired { .. } => {
                 return self.policy(action);
             }
             other => return self.chat(other),

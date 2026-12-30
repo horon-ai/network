@@ -41,6 +41,18 @@ pub enum Action {
         #[arg(long)]
         #[serde(default)]
         e2ee: bool,
+        #[arg(long, value_delimiter = ',')]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responders: Option<Vec<String>>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_all: bool,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<i64>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<i64>,
     },
     /// Start or reopen a two-person channel (pass `--e2ee` so the relay operator cannot read messages).
     Dm {
@@ -82,6 +94,24 @@ pub enum Action {
         #[arg(long, hide = true)]
         #[serde(default, skip_serializing_if = "Option::is_none")]
         epoch: Option<i64>,
+        #[arg(long, value_delimiter = ',')]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responders: Option<Vec<String>>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_all: bool,
+        #[arg(long, value_delimiter = ',')]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require: Option<Vec<String>>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_require: bool,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<i64>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<i64>,
     },
     /// Read a page in sequence order. Pass the last sequence to resume.
     History {
@@ -169,8 +199,88 @@ pub enum Action {
         recipient: String,
         wrapped: serde_json::Value,
     },
+    /// Set a room, thread, or message reply policy and optional required-reply rules.
+    SetPolicy {
+        room: String,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+        #[arg(long, value_delimiter = ',')]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        responders: Option<Vec<String>>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        require_all: bool,
+        #[arg(long, value_delimiter = ',')]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        require: Option<Vec<String>>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_require: bool,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        deadline: Option<i64>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_retries: Option<i64>,
+    },
+    /// Remove a room, thread, or message reply policy override.
+    ClearPolicy {
+        room: String,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+    },
+    /// Inspect the effective reply policy for a room, thread, or message.
+    Policy {
+        room: String,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+    },
+    /// Show recent reply policy changes for a room (room owner or administrator only).
+    PolicyAudit {
+        room: String,
+        #[arg(long, default_value_t = 50)]
+        #[serde(default = "default_policy_audit_limit")]
+        limit: i64,
+    },
+    /// Show required-reply completion, pending, expired, and failed status.
+    RequiredStatus {
+        room: String,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        thread: Option<i64>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message: Option<i64>,
+    },
+    /// Re-open missing or failed required replies on a message, optionally extending the deadline.
+    RetryRequired {
+        room: String,
+        seq: i64,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        actor: Option<String>,
+        #[arg(long)]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extend_deadline: Option<i64>,
+    },
     /// Request graceful daemon shutdown (administrator only).
     Shutdown,
+}
+
+const fn default_policy_audit_limit() -> i64 {
+    50
 }
 
 impl Action {
@@ -209,6 +319,12 @@ impl Action {
             RunSkill { .. } => "run_skill",
             Keys { .. } => "keys",
             PublishKey { .. } => "publish_key",
+            SetPolicy { .. } => "set_policy",
+            ClearPolicy { .. } => "clear_policy",
+            Policy { .. } => "policy",
+            PolicyAudit { .. } => "policy_audit",
+            RequiredStatus { .. } => "required_status",
+            RetryRequired { .. } => "retry_required",
             Shutdown => "shutdown",
         }
     }
@@ -229,6 +345,9 @@ impl Action {
                 | Skills { .. }
                 | Fetch { .. }
                 | Keys { .. }
+                | Policy { .. }
+                | PolicyAudit { .. }
+                | RequiredStatus { .. }
                 | Shutdown
         )
     }

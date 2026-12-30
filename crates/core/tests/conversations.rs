@@ -573,7 +573,7 @@ fn v1_database_upgrades_additively_to_v2_and_preserves_burst_presence_and_replay
     let version: i64 = raw
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 3);
+    assert_eq!(version, 4);
     for idx in ["actor_rooms", "filters_peer"] {
         let present: bool = raw
             .query_row(
@@ -1148,4 +1148,1451 @@ fn message_link_metadata_rejects_embedded_credentials_and_backslashes() {
     )
     .unwrap();
     assert_eq!(ok["seq"], 2);
+}
+
+#[test]
+fn reply_policy_and_require_all_lifecycle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("relay.db"), [31; 32], &key("admin")).unwrap();
+
+    // Register 7 non-human agents and 1 non-owner human before creating rooms.
+    for i in 0..7 {
+        let id = format!("bot{i}");
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(&id),"capability":"chat"}),
+        )
+        .unwrap();
+    }
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"register","id":"alice","fingerprint":key("alice"),"human":true,"capability":"human"}),
+    )
+    .unwrap();
+
+    // Room-scope policy on Create accepts registered agents prior to invite/join.
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"create","room":"design","responders":["bot0","bot1"]}),
+    )
+    .unwrap();
+    for peer in ["bot0", "bot1", "bot2", "alice"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"design","peer":peer}),
+        )
+        .unwrap();
+        call(&mut db, peer, 100, json!({"op":"join","room":"design"})).unwrap();
+    }
+
+    // 3-scope precedence: message > thread > room > default.
+    let p_bot0 = call(&mut db, "bot0", 101, json!({"op":"policy","room":"design"})).unwrap();
+    assert_eq!(p_bot0["effective"]["source"], "room");
+    assert_eq!(p_bot0["effective"]["mode"], "allowlist");
+    assert_eq!(p_bot0["effective"]["responders"], json!(["bot0", "bot1"]));
+    assert_eq!(p_bot0["effective"]["allowed_for_caller"], true);
+    let p_bot2 = call(&mut db, "bot2", 101, json!({"op":"policy","room":"design"})).unwrap();
+    assert_eq!(p_bot2["effective"]["allowed_for_caller"], false);
+
+    let m1 = call(
+        &mut db,
+        "admin",
+        102,
+        json!({"op":"send","room":"design","text":"SECRET_BODY_DO_NOT_AUDIT","id":"m1"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let m2 = call(
+        &mut db,
+        "admin",
+        102,
+        json!({"op":"send","room":"design","text":"second root","id":"m2"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Thread policy narrows m1 to bot0 only; m2 still uses room policy (bot0, bot1).
+    call(
+        &mut db,
+        "admin",
+        103,
+        json!({"op":"set_policy","room":"design","thread":m1,"responders":["bot0"]}),
+    )
+    .unwrap();
+    let t_pol = call(
+        &mut db,
+        "bot1",
+        103,
+        json!({"op":"policy","room":"design","thread":m1}),
+    )
+    .unwrap();
+    assert_eq!(t_pol["effective"]["source"], "thread");
+    assert_eq!(t_pol["effective"]["allowed_for_caller"], false);
+    assert!(
+        call(
+            &mut db,
+            "bot1",
+            104,
+            json!({"op":"claim","room":"design","parent":m1,"kind":"reply"}),
+        )
+        .is_err()
+    );
+    let m2_lease = call(
+        &mut db,
+        "bot1",
+        104,
+        json!({"op":"claim","room":"design","parent":m2,"kind":"reply"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot1",
+        104,
+        json!({"op":"send","room":"design","parent":m2,"permit":m2_lease["permit"],"text":"room-allowed reply","id":"b1-m2"}),
+    )
+    .unwrap();
+
+    // Room owner explicit message override allows bot2 on a specific follow-up inside thread m1.
+    let m3 = call(
+        &mut db,
+        "admin",
+        105,
+        json!({"op":"send","room":"design","parent":m1,"text":"ask bot2 once","id":"m3","responders":["bot2"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let m3_pol = call(
+        &mut db,
+        "bot2",
+        105,
+        json!({"op":"policy","room":"design","message":m3}),
+    )
+    .unwrap();
+    assert_eq!(m3_pol["effective"]["source"], "message");
+    assert_eq!(m3_pol["effective"]["allowed_for_caller"], true);
+    let m3_lease = call(
+        &mut db,
+        "bot2",
+        106,
+        json!({"op":"claim","room":"design","parent":m3,"kind":"reply"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot2",
+        106,
+        json!({"op":"send","room":"design","parent":m3,"permit":m3_lease["permit"],"text":"owner override reply","id":"b2-m3"}),
+    )
+    .unwrap();
+
+    // ClearPolicy restores parent scope, and clearing room restores default.
+    call(
+        &mut db,
+        "admin",
+        107,
+        json!({"op":"clear_policy","room":"design","message":m3}),
+    )
+    .unwrap();
+    let m3_after = call(
+        &mut db,
+        "bot2",
+        107,
+        json!({"op":"policy","room":"design","message":m3}),
+    )
+    .unwrap();
+    assert_eq!(m3_after["effective"]["source"], "thread");
+    assert_eq!(m3_after["effective"]["allowed_for_caller"], false);
+
+    call(
+        &mut db,
+        "admin",
+        107,
+        json!({"op":"clear_policy","room":"design"}),
+    )
+    .unwrap();
+    let room_after = call(&mut db, "bot2", 107, json!({"op":"policy","room":"design"})).unwrap();
+    assert_eq!(room_after["effective"]["source"], "default");
+    assert_eq!(room_after["effective"]["mode"], "all");
+    assert_eq!(room_after["effective"]["allowed_for_caller"], true);
+
+    // PolicyAudit records changes without leaking message text.
+    let audit = call(
+        &mut db,
+        "admin",
+        108,
+        json!({"op":"policy_audit","room":"design","limit":50}),
+    )
+    .unwrap();
+    let audit_rows = audit.as_array().unwrap();
+    assert!(audit_rows.len() >= 5);
+    assert!(!audit.to_string().contains("SECRET_BODY_DO_NOT_AUDIT"));
+
+    // 5-agent --require-all lifecycle + Status and Receipt summaries + auto=0 preserved.
+    call(
+        &mut db,
+        "admin",
+        200,
+        json!({"op":"create","room":"five","require_all":true,"deadline":180,"max_retries":2}),
+    )
+    .unwrap();
+    // Plain root send with 0 joined agents succeeds cleanly without failing.
+    let pre_join = call(
+        &mut db,
+        "admin",
+        200,
+        json!({"op":"send","room":"five","text":"room created","id":"pre-join"}),
+    )
+    .unwrap();
+    assert!(pre_join.get("required").is_none());
+
+    for i in 0..5 {
+        let id = format!("bot{i}");
+        call(
+            &mut db,
+            "admin",
+            201,
+            json!({"op":"invite","room":"five","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, &id, 201, json!({"op":"join","room":"five"})).unwrap();
+    }
+    // Room default require_all auto-inherits onto new human root messages; --no-require skips it.
+    let skipped = call(
+        &mut db,
+        "admin",
+        202,
+        json!({"op":"send","room":"five","text":"fyi only","id":"fyi","no_require":true}),
+    )
+    .unwrap();
+    assert!(skipped.get("required").is_none());
+
+    let five_msg = call(
+        &mut db,
+        "admin",
+        203,
+        json!({"op":"send","room":"five","text":"all five report","id":"five-root"}),
+    )
+    .unwrap();
+    let five_seq = five_msg["seq"].as_i64().unwrap();
+    assert_eq!(five_msg["required"]["mode"], "all");
+    assert_eq!(five_msg["required"]["actors"].as_array().unwrap().len(), 5);
+
+    let pending_status = call(
+        &mut db,
+        "admin",
+        204,
+        json!({"op":"required_status","room":"five","message":five_seq}),
+    )
+    .unwrap();
+    assert_eq!(pending_status["status"], "pending");
+    assert_eq!(pending_status["complete"], false);
+    assert_eq!(pending_status["missing"].as_array().unwrap().len(), 5);
+
+    let room_status = call(&mut db, "admin", 204, json!({"op":"status","room":"five"})).unwrap();
+    let five_thread_status = room_status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["root"] == five_seq)
+        .unwrap();
+    assert_eq!(five_thread_status["approved"], false);
+    assert_eq!(five_thread_status["policy_mode"], "all");
+    assert_eq!(five_thread_status["required_tasks_total"], 1);
+    assert_eq!(five_thread_status["required_tasks_pending"], 1);
+    assert_eq!(five_thread_status["required_tasks_completed"], 0);
+    assert_eq!(five_thread_status["required_tasks_failed"], 0);
+
+    let receipt_before = call(
+        &mut db,
+        "admin",
+        204,
+        json!({"op":"receipt","room":"five","seq":five_seq}),
+    )
+    .unwrap();
+    assert_eq!(receipt_before["required"]["complete"], false);
+    assert_eq!(
+        receipt_before["required"]["missing"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+
+    let distinct_five = [
+        "alpha design notes ready",
+        "bravo benchmark metrics verified",
+        "charlie security posture clean",
+        "delta migration checklist signed",
+        "echo rollout window confirmed",
+    ];
+    let mut first_bot_reply = 0i64;
+    for (i, body) in distinct_five.iter().enumerate() {
+        let id = format!("bot{i}");
+        let lease = call(
+            &mut db,
+            &id,
+            205,
+            json!({"op":"claim","room":"five","parent":five_seq,"kind":"reply"}),
+        )
+        .unwrap();
+        let sent = call(
+            &mut db,
+            &id,
+            205,
+            json!({"op":"send","room":"five","parent":five_seq,"permit":lease["permit"],"text":body,"id":format!("five-{id}")}),
+        )
+        .unwrap();
+        if i == 0 {
+            first_bot_reply = sent["seq"].as_i64().unwrap();
+        }
+    }
+    // threads.auto stays 0: agents cannot reply to another agent's message.
+    assert!(
+        call(
+            &mut db,
+            "bot1",
+            208,
+            json!({"op":"claim","room":"five","parent":first_bot_reply,"kind":"reply"}),
+        )
+        .is_err()
+    );
+
+    let done_status = call(
+        &mut db,
+        "admin",
+        208,
+        json!({"op":"required_status","room":"five","message":five_seq}),
+    )
+    .unwrap();
+    assert_eq!(done_status["status"], "completed");
+    assert_eq!(done_status["complete"], true);
+    assert_eq!(done_status["answered"].as_array().unwrap().len(), 5);
+    assert_eq!(done_status["missing"], json!([]));
+
+    let receipt_after = call(
+        &mut db,
+        "admin",
+        208,
+        json!({"op":"receipt","room":"five","seq":five_seq}),
+    )
+    .unwrap();
+    assert_eq!(receipt_after["required"]["complete"], true);
+    assert_eq!(
+        receipt_after["required"]["answered"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    let room_status_done =
+        call(&mut db, "admin", 208, json!({"op":"status","room":"five"})).unwrap();
+    let five_done_row = room_status_done
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["root"] == five_seq)
+        .unwrap();
+    assert_eq!(five_done_row["required_tasks_completed"], 1);
+    assert_eq!(five_done_row["required_tasks_pending"], 0);
+
+    // 7-agent --require-all completes without hitting legacy fanout=4 or participants=6 limits.
+    call(&mut db, "admin", 300, json!({"op":"create","room":"seven"})).unwrap();
+    for i in 0..7 {
+        let id = format!("bot{i}");
+        call(
+            &mut db,
+            "admin",
+            300,
+            json!({"op":"invite","room":"seven","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, &id, 300, json!({"op":"join","room":"seven"})).unwrap();
+    }
+    let seven_seq = call(
+        &mut db,
+        "admin",
+        301,
+        json!({"op":"send","room":"seven","text":"all seven report","id":"seven-root","require_all":true}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let distinct_seven = [
+        "mercury orbital latency steady",
+        "venus storage quota balanced",
+        "earth relay backup intact",
+        "mars queue backlog drained",
+        "jupiter audit ledger synced",
+        "saturn key rotation queued",
+        "neptune policy cache fresh",
+    ];
+    for (i, body) in distinct_seven.iter().enumerate() {
+        let id = format!("bot{i}");
+        let lease = call(
+            &mut db,
+            &id,
+            302,
+            json!({"op":"claim","room":"seven","parent":seven_seq,"kind":"reply"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            &id,
+            302,
+            json!({"op":"send","room":"seven","parent":seven_seq,"permit":lease["permit"],"text":body,"id":format!("seven-{id}")}),
+        )
+        .unwrap();
+    }
+    let seven_status = call(
+        &mut db,
+        "admin",
+        303,
+        json!({"op":"required_status","room":"seven","message":seven_seq}),
+    )
+    .unwrap();
+    assert_eq!(seven_status["complete"], true);
+    assert_eq!(seven_status["answered"].as_array().unwrap().len(), 7);
+    let seven_thread_list = call(
+        &mut db,
+        "admin",
+        303,
+        json!({"op":"required_status","room":"seven","thread":seven_seq}),
+    )
+    .unwrap();
+    assert_eq!(seven_thread_list.as_array().unwrap().len(), 1);
+    assert_eq!(seven_thread_list[0]["target_seq"], seven_seq);
+
+    // SetPolicy on an existing human message can initiate a required task retroactively.
+    let retro_seq = call(
+        &mut db,
+        "admin",
+        310,
+        json!({"op":"send","room":"seven","text":"retroactive require","id":"retro-msg"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let retro_pol = call(
+        &mut db,
+        "admin",
+        311,
+        json!({"op":"set_policy","room":"seven","message":retro_seq,"require":["bot0"],"deadline":120}),
+    )
+    .unwrap();
+    assert_eq!(retro_pol["required_task"]["actors"], json!(["bot0"]));
+    let room_req_list = call(
+        &mut db,
+        "admin",
+        311,
+        json!({"op":"required_status","room":"seven"}),
+    )
+    .unwrap();
+    assert_eq!(room_req_list.as_array().unwrap().len(), 2);
+    assert_eq!(room_req_list[0]["target_seq"], retro_seq);
+
+    // 2-agent --require bot0,bot1 mutual 1-failure retry completes without tripping circuit.
+    let retry_seq = call(
+        &mut db,
+        "admin",
+        400,
+        json!({"op":"send","room":"seven","text":"two-agent retry test","id":"two-retry","require":["bot0","bot1"],"max_retries":2}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p0 = call(
+        &mut db,
+        "bot0",
+        401,
+        json!({"op":"claim","room":"seven","parent":retry_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    let p1 = call(
+        &mut db,
+        "bot1",
+        401,
+        json!({"op":"claim","room":"seven","parent":retry_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot0",
+        401,
+        json!({"op":"finish","permit":p0["permit"],"failed":true}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot1",
+        401,
+        json!({"op":"finish","permit":p1["permit"],"failed":true}),
+    )
+    .unwrap();
+    // Both retry after 2s cooldown and succeed.
+    let p0_2 = call(
+        &mut db,
+        "bot0",
+        403,
+        json!({"op":"claim","room":"seven","parent":retry_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert_eq!(p0_2["attempt"], 2);
+    let p1_2 = call(
+        &mut db,
+        "bot1",
+        403,
+        json!({"op":"claim","room":"seven","parent":retry_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert_eq!(p1_2["attempt"], 2);
+    call(
+        &mut db,
+        "bot0",
+        403,
+        json!({"op":"send","room":"seven","parent":retry_seq,"permit":p0_2["permit"],"text":"quartz recovery confirmed","id":"r-b0"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot1",
+        403,
+        json!({"op":"send","room":"seven","parent":retry_seq,"permit":p1_2["permit"],"text":"cobalt fallback complete","id":"r-b1"}),
+    )
+    .unwrap();
+    let retry_done = call(
+        &mut db,
+        "admin",
+        404,
+        json!({"op":"required_status","room":"seven","message":retry_seq}),
+    )
+    .unwrap();
+    assert_eq!(retry_done["complete"], true);
+
+    // 120s lease-expiry retry: read-only RequiredStatus reports lease_expired, claim retries lazily.
+    let lease_seq = call(
+        &mut db,
+        "admin",
+        500,
+        json!({"op":"send","room":"seven","text":"lease test","id":"lease-msg","require":["bot0"],"deadline":300,"max_retries":2}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let stale_lease = call(
+        &mut db,
+        "bot0",
+        500,
+        json!({"op":"claim","room":"seven","parent":lease_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert!(
+        call(
+            &mut db,
+            "bot0",
+            619,
+            json!({"op":"claim","room":"seven","parent":lease_seq,"kind":"reply"}),
+        )
+        .is_err()
+    );
+    // Once 120s elapse, Finish on the stale permit is refused so it cannot inflate failures.
+    assert!(
+        call(
+            &mut db,
+            "bot0",
+            620,
+            json!({"op":"finish","permit":stale_lease["permit"],"failed":true}),
+        )
+        .is_err()
+    );
+    let live_expired = call(
+        &mut db,
+        "admin",
+        620,
+        json!({"op":"required_status","room":"seven","message":lease_seq}),
+    )
+    .unwrap();
+    assert_eq!(live_expired["turns"][0]["status"], "pending");
+    assert_eq!(live_expired["turns"][0]["lease_expired"], true);
+    let lease_retry = call(
+        &mut db,
+        "bot0",
+        620,
+        json!({"op":"claim","room":"seven","parent":lease_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert_eq!(lease_retry["attempt"], 2);
+    call(
+        &mut db,
+        "bot0",
+        620,
+        json!({"op":"send","room":"seven","parent":lease_seq,"permit":lease_retry["permit"],"text":"answered after lease expiry","id":"lease-ok"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &mut db,
+            "admin",
+            621,
+            json!({"op":"required_status","room":"seven","message":lease_seq}),
+        )
+        .unwrap()["complete"],
+        true
+    );
+
+    // RetryRequired with --extend-deadline recovers an expired + exhausted required turn.
+    let ext_seq = call(
+        &mut db,
+        "admin",
+        1000,
+        json!({"op":"send","room":"seven","text":"extend deadline test","id":"ext-msg","require":["bot0","bot1"],"deadline":20,"max_retries":1}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let e0 = call(
+        &mut db,
+        "bot0",
+        1001,
+        json!({"op":"claim","room":"seven","parent":ext_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot0",
+        1001,
+        json!({"op":"send","room":"seven","parent":ext_seq,"permit":e0["permit"],"text":"bot0 done","id":"ext-b0"}),
+    )
+    .unwrap();
+    let e1 = call(
+        &mut db,
+        "bot1",
+        1001,
+        json!({"op":"claim","room":"seven","parent":ext_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot1",
+        1001,
+        json!({"op":"finish","permit":e1["permit"],"failed":true}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &mut db,
+            "admin",
+            1025,
+            json!({"op":"required_status","room":"seven","message":ext_seq}),
+        )
+        .unwrap()["status"],
+        "expired"
+    );
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            1025,
+            json!({"op":"retry_required","room":"seven","seq":ext_seq,"actor":"bot1"}),
+        )
+        .is_err()
+    );
+    let retried = call(
+        &mut db,
+        "admin",
+        1025,
+        json!({"op":"retry_required","room":"seven","seq":ext_seq,"actor":"bot1","extend_deadline":60}),
+    )
+    .unwrap();
+    assert_eq!(retried["status"], "pending");
+    assert_eq!(retried["max_retries"], 2);
+    assert_eq!(retried["deadline"], 1085);
+    let e1_2 = call(
+        &mut db,
+        "bot1",
+        1026,
+        json!({"op":"claim","room":"seven","parent":ext_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert_eq!(e1_2["attempt"], 2);
+    call(
+        &mut db,
+        "bot1",
+        1026,
+        json!({"op":"send","room":"seven","parent":ext_seq,"permit":e1_2["permit"],"text":"bot1 finished after retry","id":"ext-b1"}),
+    )
+    .unwrap();
+    assert_eq!(
+        call(
+            &mut db,
+            "admin",
+            1027,
+            json!({"op":"required_status","room":"seven","message":ext_seq}),
+        )
+        .unwrap()["complete"],
+        true
+    );
+
+    // Store::init reopening a genuine v3 SQLite database migrates cleanly to v4,
+    // preserves existing permits with attempt=1, and enables multi-attempt retries.
+    let v3_path = dir.path().join("legacy-v3.db");
+    let store_key = [44u8; 32];
+    {
+        let raw = rusqlite::Connection::open(&v3_path).unwrap();
+        raw.execute_batch(
+            "PRAGMA foreign_keys = ON;
+             PRAGMA journal_mode = WAL;
+             CREATE TABLE actors(id TEXT PRIMARY KEY, fingerprint TEXT UNIQUE NOT NULL, human INTEGER NOT NULL, capability TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'offline', seen INTEGER NOT NULL DEFAULT 0, public_key BLOB);
+             CREATE TABLE rooms(id TEXT PRIMARY KEY, owner TEXT NOT NULL REFERENCES actors, direct INTEGER NOT NULL, epoch INTEGER NOT NULL DEFAULT 1, e2ee INTEGER NOT NULL DEFAULT 0);
+             CREATE TABLE members(room TEXT REFERENCES rooms, actor TEXT REFERENCES actors, role TEXT NOT NULL, PRIMARY KEY(room,actor));
+             CREATE INDEX actor_rooms ON members(actor,room,role);
+             CREATE TABLE room_keys(room TEXT NOT NULL REFERENCES rooms, epoch INTEGER NOT NULL, recipient TEXT NOT NULL REFERENCES actors, sender TEXT NOT NULL REFERENCES actors, wrapped BLOB NOT NULL, PRIMARY KEY(room,epoch,recipient));
+             CREATE TABLE filters(actor TEXT REFERENCES actors, peer TEXT REFERENCES actors, mode TEXT NOT NULL, PRIMARY KEY(actor,peer));
+             CREATE INDEX filters_peer ON filters(peer,actor,mode);
+             CREATE TABLE messages(seq INTEGER PRIMARY KEY AUTOINCREMENT, room TEXT NOT NULL REFERENCES rooms, actor TEXT NOT NULL REFERENCES actors, stamp INTEGER NOT NULL, root INTEGER NOT NULL, parent INTEGER, epoch INTEGER NOT NULL, payload BLOB NOT NULL, client_id TEXT NOT NULL, UNIQUE(actor,client_id));
+             CREATE INDEX stream ON messages(room,seq);
+             CREATE INDEX thread ON messages(root,seq);
+             CREATE INDEX replies ON messages(parent,seq) WHERE parent IS NOT NULL;
+             CREATE TABLE reads(seq INTEGER REFERENCES messages, actor TEXT REFERENCES actors, PRIMARY KEY(seq,actor));
+             CREATE TABLE threads(root INTEGER PRIMARY KEY REFERENCES messages, expires INTEGER NOT NULL, budget INTEGER NOT NULL DEFAULT 8, depth INTEGER NOT NULL DEFAULT 4, auto INTEGER NOT NULL DEFAULT 0, stopped TEXT, failures INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 32768, micros INTEGER NOT NULL DEFAULT 80000);
+             CREATE INDEX threads_stopped ON threads(root) WHERE stopped IS NOT NULL;
+             CREATE TABLE permits(id TEXT PRIMARY KEY, actor TEXT REFERENCES actors, root INTEGER REFERENCES threads, parent INTEGER REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, UNIQUE(actor,parent,kind));
+             CREATE INDEX spending ON permits(root,actor,stamp);
+             CREATE INDEX open_permits ON permits(actor,status) WHERE status = 'open';
+             CREATE TABLE packages(room TEXT REFERENCES rooms, name TEXT, version TEXT, author TEXT REFERENCES actors, digest TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(room,name,version));
+             CREATE TABLE installed(actor TEXT REFERENCES actors, digest TEXT, PRIMARY KEY(actor,digest));
+             CREATE TABLE replay(nonce TEXT PRIMARY KEY, stamp INTEGER NOT NULL);
+             CREATE INDEX expiry ON replay(stamp);
+             CREATE TABLE audit(seq INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL);
+             CREATE INDEX limiter ON audit(actor,stamp);
+             CREATE INDEX audit_denied ON audit(outcome) WHERE outcome = 'denied';
+             CREATE TABLE meta(name TEXT PRIMARY KEY, value BLOB NOT NULL);
+             PRAGMA user_version = 3;",
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO actors(id,fingerprint,human,capability) VALUES('admin',?1,1,'admin')",
+            [key("admin")],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO actors(id,fingerprint,human,capability) VALUES('bot0',?1,0,'chat')",
+            [key("bot0")],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO meta(name,value) VALUES('check',?1)",
+            [horon_network_crypto::seal(&store_key, b"store", b"horon-v1").unwrap()],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO rooms(id,owner,direct,epoch,e2ee) VALUES('legacy','admin',0,1,0)",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO members VALUES('legacy','admin','writer'),('legacy','bot0','writer')",
+            [],
+        )
+        .unwrap();
+        raw.execute(
+            "INSERT INTO messages(seq,room,actor,stamp,root,parent,epoch,payload,client_id) VALUES(1,'legacy','admin',100,1,NULL,1,X'00','legacy-1')",
+            [],
+        )
+        .unwrap();
+        raw.execute("INSERT INTO threads(root,expires) VALUES(1,400)", [])
+            .unwrap();
+        raw.execute(
+            "INSERT INTO permits(id,actor,root,parent,kind,stamp,status) VALUES('legacy-permit','bot0',1,1,'reply',101,'done')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let mut migrated = Store::init(&v3_path, store_key, &key("admin")).unwrap();
+    {
+        let raw = rusqlite::Connection::open(&v3_path).unwrap();
+        let ver: i64 = raw
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 4);
+        let integrity: String = raw
+            .query_row("PRAGMA integrity_check", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(integrity, "ok");
+        let fk_errors: i64 = raw
+            .prepare("PRAGMA foreign_key_check")
+            .unwrap()
+            .query_map([], |_| Ok(1i64))
+            .unwrap()
+            .count() as i64;
+        assert_eq!(fk_errors, 0);
+        let attempt: i64 = raw
+            .query_row(
+                "SELECT attempt FROM permits WHERE id='legacy-permit'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(attempt, 1);
+    }
+    let mig_seq = call(
+        &mut migrated,
+        "admin",
+        200,
+        json!({"op":"send","room":"legacy","text":"post-migration require","id":"mig-1","require":["bot0"],"max_retries":2}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let mp1 = call(
+        &mut migrated,
+        "bot0",
+        201,
+        json!({"op":"claim","room":"legacy","parent":mig_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    call(
+        &mut migrated,
+        "bot0",
+        201,
+        json!({"op":"finish","permit":mp1["permit"],"failed":true}),
+    )
+    .unwrap();
+    let mp2 = call(
+        &mut migrated,
+        "bot0",
+        203,
+        json!({"op":"claim","room":"legacy","parent":mig_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert_eq!(mp2["attempt"], 2);
+}
+
+#[test]
+fn reply_policy_denials_and_boundaries() {
+    let (dir, mut db) = room(3);
+    for person in ["alice", "bob"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":person,"fingerprint":key(person),"human":true,"capability":"human"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":person}),
+        )
+        .unwrap();
+        call(&mut db, person, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    // Share and install a skill for bot1 so RunSkill policy denial is tested after auth passes.
+    let shared = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"share","room":"r","manifest":horon_network_adapters::Skill::template("echo-tool").unwrap()}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"install_skill","agent":"bot1","digest":shared["digest"]}),
+    )
+    .unwrap();
+    call(&mut db, "admin", 101, approve()).unwrap();
+
+    // Restrict room responders to bot0 and bot1; bot2 is excluded.
+    // First let bot2 claim a reply permit, then change policy so the open permit is revoked.
+    let revoked_lease = call(&mut db, "bot2", 102, claim(1)).unwrap();
+    let updated = call(
+        &mut db,
+        "admin",
+        103,
+        json!({"op":"set_policy","room":"r","responders":["bot0","bot1"]}),
+    )
+    .unwrap();
+    assert_eq!(updated["revoked_permits"], 1);
+
+    // Late Send with revoked permit is denied with policy denial error.
+    let late_err = call(
+        &mut db,
+        "bot2",
+        104,
+        reply(1, &revoked_lease, "late reply after policy update"),
+    )
+    .unwrap_err();
+    assert!(
+        late_err.to_string().contains("reply policy denied"),
+        "expected policy denial, got: {late_err}"
+    );
+
+    // Excluded agent bot2 is denied on Claim(reply/skill/tool), Handoff, Share;
+    // and bot1 (excluded after narrowing to bot0) is denied on RunSkill.
+    for kind in ["reply", "skill", "tool"] {
+        let err = call(
+            &mut db,
+            "bot2",
+            105,
+            json!({"op":"claim","room":"r","parent":1,"kind":kind}),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("reply policy denied"));
+    }
+    assert!(
+        call(
+            &mut db,
+            "bot2",
+            105,
+            json!({"op":"handoff","room":"r","root":1}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reply policy denied")
+    );
+    assert!(
+        call(
+            &mut db,
+            "bot2",
+            105,
+            json!({"op":"share","room":"r","manifest":horon_network_adapters::Skill::template("blocked-pkg").unwrap()}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reply policy denied")
+    );
+
+    // Excluded agent bot2 retains all read surfaces.
+    call(&mut db, "bot2", 106, json!({"op":"history","room":"r"})).unwrap();
+    call(
+        &mut db,
+        "bot2",
+        106,
+        json!({"op":"read","room":"r","seq":1}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot2",
+        106,
+        json!({"op":"receipt","room":"r","seq":1}),
+    )
+    .unwrap();
+    let b2_pol = call(&mut db, "bot2", 106, json!({"op":"policy","room":"r"})).unwrap();
+    assert_eq!(b2_pol["effective"]["allowed_for_caller"], false);
+    call(
+        &mut db,
+        "bot2",
+        106,
+        json!({"op":"required_status","room":"r"}),
+    )
+    .unwrap();
+    call(&mut db, "bot2", 106, json!({"op":"status","room":"r"})).unwrap();
+
+    // Narrow thread 1 to bot0 only and verify bot1 is denied RunSkill.
+    call(
+        &mut db,
+        "admin",
+        107,
+        json!({"op":"set_policy","room":"r","thread":1,"responders":["bot0"]}),
+    )
+    .unwrap();
+    assert!(
+        call(
+            &mut db,
+            "bot1",
+            108,
+            json!({"op":"run_skill","room":"r","parent":1,"name":"echo-tool","version":"0.1.0","input":"hi"}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reply policy denied")
+    );
+
+    // Re-allowing bot2 does NOT resurrect its revoked permit.
+    call(
+        &mut db,
+        "admin",
+        109,
+        json!({"op":"set_policy","room":"r","thread":1,"responders":["all"]}),
+    )
+    .unwrap();
+    assert!(
+        call(
+            &mut db,
+            "bot2",
+            110,
+            reply(1, &revoked_lease, "try stale revoked permit"),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reservation")
+    );
+
+    // Non-owner human boundaries and narrowing invariant (room & thread).
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            120,
+            json!({"op":"set_policy","room":"r","responders":["bot0"]}),
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            120,
+            json!({"op":"clear_policy","room":"r"}),
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            120,
+            json!({"op":"policy_audit","room":"r"}),
+        )
+        .is_err()
+    );
+    // Room policy is ["bot0", "bot1"]: alice cannot widen to all or include bot2.
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            121,
+            json!({"op":"send","room":"r","text":"widen all","id":"a-w1","responders":["all"]}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("cannot widen")
+    );
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            121,
+            json!({"op":"send","room":"r","text":"widen bot2","id":"a-w2","responders":["bot0","bot2"]}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("cannot widen")
+    );
+    // Alice CAN narrow her own thread to ["bot0"], and then cannot widen a follow-up message in that thread to ["bot1"].
+    let alice_root = call(
+        &mut db,
+        "alice",
+        122,
+        json!({"op":"send","room":"r","text":"alice thread","id":"a-root"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "alice",
+        122,
+        json!({"op":"set_policy","room":"r","thread":alice_root,"responders":["bot0"]}),
+    )
+    .unwrap();
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            123,
+            json!({"op":"send","room":"r","parent":alice_root,"text":"widen beyond thread","id":"a-child-bad","responders":["bot1"]}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("cannot widen")
+    );
+    let alice_child = call(
+        &mut db,
+        "alice",
+        123,
+        json!({"op":"send","room":"r","parent":alice_root,"text":"valid child","id":"a-child-ok"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    // Bob (neither owner nor author) cannot set or clear alice's thread/message policy.
+    assert!(
+        call(
+            &mut db,
+            "bob",
+            124,
+            json!({"op":"set_policy","room":"r","thread":alice_root,"responders":["none"]}),
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mut db,
+            "bob",
+            124,
+            json!({"op":"clear_policy","room":"r","thread":alice_root}),
+        )
+        .is_err()
+    );
+    // Owner sets a restriction on alice's message; alice cannot modify or clear owner's override.
+    call(
+        &mut db,
+        "admin",
+        125,
+        json!({"op":"set_policy","room":"r","message":alice_child,"responders":["none"]}),
+    )
+    .unwrap();
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            125,
+            json!({"op":"set_policy","room":"r","message":alice_child,"responders":["bot0"]}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("only room owner can modify an owner-set policy")
+    );
+    assert!(
+        call(
+            &mut db,
+            "alice",
+            125,
+            json!({"op":"clear_policy","room":"r","message":alice_child}),
+        )
+        .is_err()
+    );
+
+    // Agents are denied all policy mutations, PolicyAudit, RetryRequired, and Send policy flags.
+    for op in [
+        json!({"op":"set_policy","room":"r","responders":["all"]}),
+        json!({"op":"clear_policy","room":"r"}),
+        json!({"op":"policy_audit","room":"r"}),
+        json!({"op":"retry_required","room":"r","seq":1}),
+        json!({"op":"send","room":"r","parent":1,"text":"x","id":"ag1","responders":["bot0"]}),
+        json!({"op":"send","room":"r","parent":1,"text":"x","id":"ag2","require_all":true}),
+    ] {
+        assert!(call(&mut db, "bot0", 130, op).is_err());
+    }
+
+    // Malformed inputs rejected cleanly.
+    for bad in [
+        json!({"op":"set_policy","room":"r","responders":[]}),
+        json!({"op":"set_policy","room":"r","responders":["all","bot0"]}),
+        json!({"op":"set_policy","room":"r","responders":["bad actor!"]}),
+        json!({"op":"set_policy","room":"r","responders":["admin"]}),
+        json!({"op":"set_policy","room":"r","thread":1,"message":1,"responders":["bot0"]}),
+        json!({"op":"clear_policy","room":"r","thread":1,"message":1}),
+        json!({"op":"policy","room":"r","thread":1,"message":1}),
+        json!({"op":"required_status","room":"r","thread":1,"message":1}),
+        json!({"op":"set_policy","room":"r","deadline":9}),
+        json!({"op":"set_policy","room":"r","deadline":3601}),
+        json!({"op":"set_policy","room":"r","max_retries":0}),
+        json!({"op":"set_policy","room":"r","max_retries":4}),
+        json!({"op":"set_policy","room":"r","responders":["none"],"require_all":true}),
+        json!({"op":"send","room":"r","text":"bad","id":"m-bad1","require_all":true,"no_require":true}),
+        json!({"op":"send","room":"r","text":"bad","id":"m-bad2","deadline":60}),
+        json!({"op":"send","room":"r","text":"bad","id":"m-bad3","require":["bot2"]}),
+    ] {
+        assert!(
+            call(&mut db, "admin", 135, bad.clone()).is_err(),
+            "expected malformed input rejection for {bad}"
+        );
+    }
+
+    // Expired deadline denies claim and late send without tripping the thread.
+    let exp_seq = call(
+        &mut db,
+        "admin",
+        200,
+        json!({"op":"send","room":"r","text":"short deadline","id":"exp-1","require":["bot0","bot1"],"deadline":10}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let bot0_early = call(
+        &mut db,
+        "bot0",
+        205,
+        json!({"op":"claim","room":"r","parent":exp_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert!(
+        call(
+            &mut db,
+            "bot1",
+            210,
+            json!({"op":"claim","room":"r","parent":exp_seq,"kind":"reply"}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("deadline expired")
+    );
+    assert!(
+        call(
+            &mut db,
+            "bot0",
+            210,
+            json!({"op":"send","room":"r","parent":exp_seq,"permit":bot0_early["permit"],"text":"too late","id":"late-b0"}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("deadline expired")
+    );
+    let exp_thread_status = call(&mut db, "admin", 210, json!({"op":"status","room":"r"})).unwrap();
+    let exp_row = exp_thread_status
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["root"] == exp_seq)
+        .unwrap();
+    assert!(exp_row["alert"].is_null());
+
+    // auto=1 thread budget, tokens, micros, and expires are NOT widened by follow-up --require.
+    let auto_root = call(
+        &mut db,
+        "admin",
+        250,
+        json!({"op":"send","room":"r","text":"auto thread","id":"auto-root"}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "admin",
+        250,
+        json!({"op":"approve","room":"r","root":auto_root,"turns":2,"depth":2,"ttl":60,"tokens":8192,"micros":20000}),
+    )
+    .unwrap();
+    let before_auto = call(&mut db, "admin", 250, json!({"op":"status","room":"r"}))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["root"] == auto_root)
+        .unwrap()
+        .clone();
+    call(
+        &mut db,
+        "admin",
+        251,
+        json!({"op":"send","room":"r","parent":auto_root,"text":"follow up require","id":"auto-req","require":["bot0","bot1"],"deadline":300,"max_retries":3}),
+    )
+    .unwrap();
+    let after_auto = call(&mut db, "admin", 251, json!({"op":"status","room":"r"}))
+        .unwrap()
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["root"] == auto_root)
+        .unwrap()
+        .clone();
+    assert_eq!(after_auto["remaining"], before_auto["remaining"]);
+    assert_eq!(after_auto["tokens"], before_auto["tokens"]);
+    assert_eq!(after_auto["micros"], before_auto["micros"]);
+    assert_eq!(after_auto["expires"], before_auto["expires"]);
+
+    // RetryRequired enforces hard ceiling of 5 total attempts even after human retries.
+    let ceil_seq = call(
+        &mut db,
+        "admin",
+        260,
+        json!({"op":"send","room":"r","text":"ceiling check","id":"ceil-1","require":["bot0","bot1"],"deadline":300,"max_retries":3}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    // Answer bot1 immediately so circuit threshold stays above bot0's 5 lease-expired attempts.
+    let ceil_b1 = call(
+        &mut db,
+        "bot1",
+        261,
+        json!({"op":"claim","room":"r","parent":ceil_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "bot1",
+        261,
+        json!({"op":"send","room":"r","parent":ceil_seq,"permit":ceil_b1["permit"],"text":"bot1 ceiling ack","id":"ceil-b1-ans"}),
+    )
+    .unwrap();
+    let mut clock = 261i64;
+    for attempt in 1..=5 {
+        let lease = call(
+            &mut db,
+            "bot0",
+            clock,
+            json!({"op":"claim","room":"r","parent":ceil_seq,"kind":"reply"}),
+        )
+        .unwrap();
+        assert_eq!(lease["attempt"], attempt);
+        clock += 120;
+        if attempt == 3 || attempt == 4 {
+            call(
+                &mut db,
+                "admin",
+                clock,
+                json!({"op":"retry_required","room":"r","seq":ceil_seq,"actor":"bot0","extend_deadline":300}),
+            )
+            .unwrap();
+        }
+    }
+    let ceil_err = call(
+        &mut db,
+        "admin",
+        clock,
+        json!({"op":"retry_required","room":"r","seq":ceil_seq,"actor":"bot0","extend_deadline":300}),
+    )
+    .unwrap_err();
+    assert!(
+        ceil_err.to_string().contains("maximum retry ceiling"),
+        "expected retry ceiling error, got: {ceil_err}"
+    );
+
+    // Role remove, Revoke, Stop, and quarantine cleanly close/fail required turns and policies.
+    let cleanup_seq = call(
+        &mut db,
+        "admin",
+        900,
+        json!({"op":"send","room":"r","text":"cleanup test","id":"clean-1","require":["bot0","bot1"],"deadline":300}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "bot0",
+        901,
+        json!({"op":"claim","room":"r","parent":cleanup_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    let backup_path = dir.path().join("quarantine-snap.db");
+    db.backup(&backup_path).unwrap();
+
+    call(
+        &mut db,
+        "admin",
+        902,
+        json!({"op":"role","room":"r","peer":"bot1","role":"reader"}),
+    )
+    .unwrap();
+    let after_role = call(
+        &mut db,
+        "admin",
+        902,
+        json!({"op":"required_status","room":"r","message":cleanup_seq}),
+    )
+    .unwrap();
+    let b1_turn = after_role["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["actor"] == "bot1")
+        .unwrap();
+    assert_eq!(b1_turn["status"], "failed");
+    let room_pol_after_role =
+        call(&mut db, "admin", 902, json!({"op":"policy","room":"r"})).unwrap();
+    assert_eq!(
+        room_pol_after_role["room_policy"]["responders"],
+        json!(["bot0"])
+    );
+
+    call(&mut db, "admin", 903, json!({"op":"revoke","id":"bot0"})).unwrap();
+    let after_revoke = call(
+        &mut db,
+        "admin",
+        903,
+        json!({"op":"required_status","room":"r","message":cleanup_seq}),
+    )
+    .unwrap();
+    let b0_turn = after_revoke["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["actor"] == "bot0")
+        .unwrap();
+    assert_eq!(b0_turn["status"], "failed");
+
+    call(
+        &mut db,
+        "admin",
+        904,
+        json!({"op":"stop","room":"r","root":cleanup_seq}),
+    )
+    .unwrap();
+    let after_stop = call(
+        &mut db,
+        "admin",
+        904,
+        json!({"op":"required_status","room":"r","message":cleanup_seq}),
+    )
+    .unwrap();
+    assert_eq!(after_stop["status"], "stopped");
+    assert_eq!(after_stop["closed_reason"], "human stop");
+
+    // Quarantine closes open required tasks and fails claimed turns cleanly.
+    let mut restored = Store::load(&backup_path, [17; 32]).unwrap();
+    restored.quarantine(&key("admin")).unwrap();
+    let after_q = call(
+        &mut restored,
+        "admin",
+        905,
+        json!({"op":"required_status","room":"r","message":cleanup_seq}),
+    )
+    .unwrap();
+    assert_eq!(after_q["status"], "stopped");
+    assert_eq!(after_q["closed_reason"], "restored: human review required");
+    let q_b0 = after_q["turns"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["actor"] == "bot0")
+        .unwrap();
+    assert_eq!(q_b0["status"], "failed");
+    assert_eq!(q_b0["last_error"], "restored: human review required");
+
+    // Future schema version (> 4) is rejected on both Store::load and Store::init.
+    let future_path = dir.path().join("future.db");
+    {
+        let _ = Store::init(&future_path, [55; 32], &key("admin")).unwrap();
+        let raw = rusqlite::Connection::open(&future_path).unwrap();
+        raw.execute_batch("PRAGMA user_version = 99;").unwrap();
+    }
+    let load_err = Store::load(&future_path, [55; 32])
+        .err()
+        .expect("future schema load must fail");
+    assert!(
+        load_err
+            .to_string()
+            .contains("newer than supported version 4"),
+        "unexpected load error: {load_err}"
+    );
+    let init_err = Store::init(&future_path, [55; 32], &key("admin"))
+        .err()
+        .expect("future schema init must fail");
+    assert!(
+        init_err
+            .to_string()
+            .contains("newer than supported version 4"),
+        "unexpected init error: {init_err}"
+    );
 }

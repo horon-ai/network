@@ -172,8 +172,25 @@ impl ContextTx<'_> {
                 attachment,
                 ciphertext,
                 epoch: client_epoch,
+                responders,
+                require_all,
+                require,
+                no_require,
+                deadline,
+                max_retries,
             } => {
                 self.member(&room, true)?;
+                if !self.human {
+                    ensure!(
+                        responders.is_none()
+                            && !require_all
+                            && require.is_none()
+                            && !no_require
+                            && deadline.is_none()
+                            && max_retries.is_none(),
+                        "requires a human key"
+                    );
+                }
                 let (room_e2ee, epoch, owner): (bool, i64, String) = db
                     .prepare_cached("SELECT e2ee, epoch, owner FROM rooms WHERE id=?1")?
                     .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
@@ -283,14 +300,34 @@ impl ContextTx<'_> {
                     .map(|p| self.root_of(&room, p).map(|r| r.0))
                     .transpose()?;
                 let mut keys = RoomKeyCache::new(self, &room);
+                let prepared_policy = if self.human {
+                    Some(self.prepare_send_policy(
+                        &room,
+                        parent,
+                        root,
+                        policy::SendPolicyOpts {
+                            responders,
+                            require_all,
+                            require,
+                            no_require,
+                            deadline,
+                            max_retries,
+                        },
+                    )?)
+                } else {
+                    None
+                };
                 if !self.human {
+                    let parent_seq = parent.context("agents cannot start threads")?;
                     let root = root.context("agents cannot start threads")?;
+                    self.ensure_responder_allowed(&room, Some(root), Some(parent_seq))?;
+                    self.check_required_send_deadline(parent_seq)?;
                     let permit = permit.context("claim a response before running an agent")?;
                     let ok: bool = db
                         .prepare_cached(
                             "SELECT EXISTS(SELECT 1 FROM permits p JOIN threads t ON t.root=p.root WHERE p.id=?1 AND p.actor=?2 AND p.parent=?3 AND p.kind='reply' AND p.status='open' AND p.stamp>?4 AND t.stopped IS NULL AND t.expires>?5)",
                         )?
-                        .query_row(params![permit, me, parent, self.at - 120, self.at], |r| {
+                        .query_row(params![permit, me, parent_seq, self.at - 120, self.at], |r| {
                             r.get(0)
                         })?;
                     ensure!(ok, "expired or invalid reply reservation");
@@ -308,7 +345,7 @@ impl ContextTx<'_> {
                             }
                         }
                     }
-                    self.finish(&permit, false)?;
+                    self.finish_for_send(&permit)?;
                 }
                 let seq: i64 = db
                     .prepare_cached(
@@ -329,7 +366,21 @@ impl ContextTx<'_> {
                     db.prepare_cached("INSERT INTO threads(root,expires) VALUES(?1,?2)")?
                         .execute(params![root, self.at + 300])?;
                 }
-                Ok(json!({"seq": seq, "root": root, "duplicate": false}))
+                if !self.human
+                    && let Some(parent_seq) = parent
+                {
+                    self.record_required_reply(parent_seq, seq)?;
+                }
+                let created_required = if let Some(prepared) = prepared_policy {
+                    self.apply_send_policy(&room, seq, root, prepared)?
+                } else {
+                    None
+                };
+                let mut response = json!({"seq": seq, "root": root, "duplicate": false});
+                if let Some(req_summary) = created_required {
+                    response["required"] = req_summary;
+                }
+                Ok(response)
             }
             History {
                 room,
@@ -372,7 +423,10 @@ impl ContextTx<'_> {
                 let replies = q
                     .query_map([seq], |r| r.get::<_, i64>(0))?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                Ok(json!({"accepted": seq, "read_by": readers, "replies": replies}))
+                let required = self.receipt_required_summary(seq)?;
+                Ok(
+                    json!({"accepted": seq, "read_by": readers, "replies": replies, "required": required}),
+                )
             }
             _ => unreachable!(),
         }
