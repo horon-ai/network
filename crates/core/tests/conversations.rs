@@ -6662,3 +6662,310 @@ fn retry_required_preserves_unselected_ceiling_actor_lease_expired_error() {
     assert_eq!(after_b["pending"], json!(["bot0"]), "{after_b}");
     assert_eq!(after_b["failed"], json!(["bot1"]), "{after_b}");
 }
+
+#[test]
+fn late_claim_on_expired_required_task_preserves_retry_and_expired_status() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("r9-1"), [38; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for id in ["bot0", "bot1", "bot2"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    let turn_of = |view: &Value, who: &str| -> Value {
+        view["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tr| tr["actor"] == who)
+            .unwrap()
+            .clone()
+    };
+
+    // Default-deadline (300s) root required task: auto=0, threads.expires == required_tasks.deadline == 400.
+    let seq1 = call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"send","room":"r","text":"r9-1 default deadline","id":"r9-1-root","require":["bot0","bot1"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Approved (auto=1) required task where th.expires (121) < tk.deadline (401).
+    let seq_auto = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"r9-1 auto","id":"r9-1-auto","require":["bot0","bot1"],"deadline":300}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"approve","room":"r","root":seq_auto,"turns":6,"depth":2,"ttl":20,"tokens":24576,"micros":60000}),
+    )
+    .unwrap();
+
+    // bot0 claims both tasks at t=105 and neither bot0 nor bot1 answers before deadline.
+    call(&mut db, "bot0", 105, claim(seq1)).unwrap();
+    call(&mut db, "bot0", 105, claim(seq_auto)).unwrap();
+
+    // Expired auto=1 thread (th.expires=121 < 131 < tk.deadline=401):
+    // late required bot1 claim must fail with deadline error without tripping.
+    let err_auto_req = call(&mut db, "bot1", 131, claim(seq_auto)).unwrap_err();
+    assert_eq!(
+        err_auto_req.to_string(),
+        "required reply deadline expired",
+        "auto=1 late required claim must fail with required deadline error"
+    );
+    // Non-required bot2 claim at t=132 trips auto=1 thread without mutating seq_auto's expired history.
+    let err_auto_other = call(&mut db, "bot2", 132, claim(seq_auto)).unwrap_err();
+    assert!(
+        err_auto_other.to_string().contains("expired"),
+        "auto=1 non-required claim must trip expired: {err_auto_other}"
+    );
+    let st_auto = call(
+        &mut db,
+        "admin",
+        132,
+        json!({"op":"required_status","room":"r","message":seq_auto}),
+    )
+    .unwrap();
+    assert_eq!(st_auto["status"], "expired", "{st_auto}");
+    assert!(st_auto["closed_reason"].is_null(), "{st_auto}");
+    assert_eq!(st_auto["expired"], json!(["bot0", "bot1"]), "{st_auto}");
+    assert_eq!(st_auto["failed"], json!([]), "{st_auto}");
+    assert_eq!(st_auto["stopped"], json!([]), "{st_auto}");
+    for who in ["bot0", "bot1"] {
+        let tr = turn_of(&st_auto, who);
+        assert_eq!(tr["status"], "expired", "{tr}");
+        assert!(tr["last_error"].is_null(), "{tr}");
+    }
+
+    // Expired auto=0 default-deadline thread (expires == deadline == 400):
+    // late required bot1 claim at t=401 must return Err without tripping threads.stopped.
+    let err_req = call(&mut db, "bot1", 401, claim(seq1)).unwrap_err();
+    assert_eq!(
+        err_req.to_string(),
+        "required reply deadline expired",
+        "late required claim must not trip thread"
+    );
+    // Non-required bot2 claim at t=401 must return Err("thread expired") without tripping threads.stopped.
+    let err_other = call(&mut db, "bot2", 401, claim(seq1)).unwrap_err();
+    assert_eq!(
+        err_other.to_string(),
+        "thread expired",
+        "non-required claim on auto=0 thread with open required task must not trip thread"
+    );
+
+    let st1 = call(
+        &mut db,
+        "admin",
+        402,
+        json!({"op":"required_status","room":"r","message":seq1}),
+    )
+    .unwrap();
+    assert_eq!(st1["status"], "expired", "{st1}");
+    assert!(st1["closed_reason"].is_null(), "{st1}");
+    assert_eq!(st1["expired"], json!(["bot0", "bot1"]), "{st1}");
+    assert_eq!(st1["failed"], json!([]), "{st1}");
+    assert_eq!(st1["stopped"], json!([]), "{st1}");
+    for who in ["bot0", "bot1"] {
+        let tr = turn_of(&st1, who);
+        assert_eq!(tr["status"], "expired", "{tr}");
+        assert!(tr["last_error"].is_null(), "{tr}");
+    }
+
+    // Human reopens via retry_required --extend-deadline at t=403 -> must succeed and extend threads.expires.
+    let reopened = call(
+        &mut db,
+        "admin",
+        403,
+        json!({"op":"retry_required","room":"r","seq":seq1,"extend_deadline":60}),
+    )
+    .unwrap();
+    assert_eq!(reopened["status"], "pending", "{reopened}");
+    assert!(reopened["closed_reason"].is_null(), "{reopened}");
+    assert_eq!(reopened["deadline"], 463, "{reopened}");
+    assert_eq!(reopened["pending"], json!(["bot0", "bot1"]), "{reopened}");
+
+    // bot1 can now claim and reply after deadline extension.
+    let permit = call(&mut db, "bot1", 404, claim(seq1)).unwrap();
+    call(
+        &mut db,
+        "bot1",
+        404,
+        json!({"op":"send","room":"r","parent":seq1,"permit":permit["permit"],"text":"late recovery answer","id":"r9-1-reply"}),
+    )
+    .unwrap();
+    let after_reply = call(
+        &mut db,
+        "admin",
+        404,
+        json!({"op":"required_status","room":"r","message":seq1}),
+    )
+    .unwrap();
+    assert_eq!(after_reply["answered"], json!(["bot1"]), "{after_reply}");
+    assert_eq!(after_reply["pending"], json!(["bot0"]), "{after_reply}");
+}
+
+#[test]
+fn trip_preserves_already_expired_required_task_history() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("r9-2"), [39; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for id in ["bot0", "bot1"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    let turn_of = |view: &Value, who: &str| -> Value {
+        view["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tr| tr["actor"] == who)
+            .unwrap()
+            .clone()
+    };
+
+    // Task 1 on auto=0 root=1 expires at t=120; bot0 claims at t=105 and never answers.
+    let seq1 = call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"send","room":"r","text":"r9-2 task1","id":"r9-2-t1","require":["bot0","bot1"],"deadline":20}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(seq1, 1);
+    call(&mut db, "bot0", 105, claim(seq1)).unwrap();
+
+    // At t=130, Task 1 is expired with no closed_reason and no turn errors.
+    let t1_before = call(
+        &mut db,
+        "admin",
+        130,
+        json!({"op":"required_status","room":"r","message":seq1}),
+    )
+    .unwrap();
+    assert_eq!(t1_before["status"], "expired", "{t1_before}");
+    assert!(t1_before["closed_reason"].is_null(), "{t1_before}");
+    assert_eq!(t1_before["expired"], json!(["bot0", "bot1"]), "{t1_before}");
+    assert_eq!(t1_before["failed"], json!([]), "{t1_before}");
+    for who in ["bot0", "bot1"] {
+        assert!(turn_of(&t1_before, who)["last_error"].is_null());
+    }
+
+    // At t=135, send active follow-up Task 2 (deadline=435), bot0 claims Task 2, then admin stops thread.
+    let seq2 = call(
+        &mut db,
+        "admin",
+        135,
+        json!({"op":"send","room":"r","parent":seq1,"text":"r9-2 task2","id":"r9-2-t2","require":["bot0","bot1"],"deadline":300}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(&mut db, "bot0", 135, claim(seq2)).unwrap();
+    call(
+        &mut db,
+        "admin",
+        135,
+        json!({"op":"stop","room":"r","root":seq1}),
+    )
+    .unwrap();
+
+    // Task 1 must keep its historical expired status and null closed_reason/last_error.
+    let t1_after = call(
+        &mut db,
+        "admin",
+        135,
+        json!({"op":"required_status","room":"r","message":seq1}),
+    )
+    .unwrap();
+    assert_eq!(t1_after["status"], "expired", "{t1_after}");
+    assert!(t1_after["closed_reason"].is_null(), "{t1_after}");
+    assert_eq!(t1_after["expired"], json!(["bot0", "bot1"]), "{t1_after}");
+    assert_eq!(t1_after["failed"], json!([]), "{t1_after}");
+    assert_eq!(t1_after["stopped"], json!([]), "{t1_after}");
+    for who in ["bot0", "bot1"] {
+        let tr = turn_of(&t1_after, who);
+        assert_eq!(tr["status"], "expired", "{tr}");
+        assert!(tr["last_error"].is_null(), "{tr}");
+    }
+
+    // Task 2 was active when stopped -> status="stopped", closed_reason="human stop".
+    let t2_after = call(
+        &mut db,
+        "admin",
+        135,
+        json!({"op":"required_status","room":"r","message":seq2}),
+    )
+    .unwrap();
+    assert_eq!(t2_after["status"], "stopped", "{t2_after}");
+    assert_eq!(t2_after["closed_reason"], "human stop", "{t2_after}");
+    assert_eq!(t2_after["failed"], json!(["bot0"]), "{t2_after}");
+    assert_eq!(t2_after["stopped"], json!(["bot1"]), "{t2_after}");
+    assert_eq!(turn_of(&t2_after, "bot0")["last_error"], "human stop");
+    assert!(turn_of(&t2_after, "bot1")["last_error"].is_null());
+
+    // Stopped thread still rejects retry_required on Task 1.
+    let retry_err = call(
+        &mut db,
+        "admin",
+        136,
+        json!({"op":"retry_required","room":"r","seq":seq1,"extend_deadline":60}),
+    )
+    .unwrap_err();
+    assert_eq!(
+        retry_err.to_string(),
+        "thread stopped, cannot retry required task"
+    );
+
+    // After Task 2's original deadline (t=500), Task 2 remains "stopped" (not flipped to "expired").
+    let t2_later = call(
+        &mut db,
+        "admin",
+        500,
+        json!({"op":"required_status","room":"r","message":seq2}),
+    )
+    .unwrap();
+    assert_eq!(t2_later["status"], "stopped", "{t2_later}");
+    assert_eq!(t2_later["closed_reason"], "human stop", "{t2_later}");
+    assert_eq!(t2_later["failed"], json!(["bot0"]), "{t2_later}");
+    assert_eq!(t2_later["stopped"], json!(["bot1"]), "{t2_later}");
+}

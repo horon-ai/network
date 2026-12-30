@@ -1360,12 +1360,40 @@ impl<D: SqlDb> ContextOp<'_, D> {
             &[SqlVal::from(root)],
         )?;
         self.db.exec(
-            "UPDATE required_tasks SET closed_reason=coalesce(closed_reason,?1) WHERE root=?2 AND completed_at IS NULL",
-            &[SqlVal::from(reason), SqlVal::from(root)],
+            "UPDATE required_turns \
+             SET status='failed', last_error=coalesce(last_error,?1) \
+             WHERE status='claimed' \
+               AND target_seq IN ( \
+                 SELECT tk.target_seq FROM required_tasks tk \
+                 JOIN threads th ON th.root = tk.root \
+                 WHERE tk.root=?2 \
+                   AND tk.completed_at IS NULL \
+                   AND tk.closed_reason IS NULL \
+                   AND tk.deadline > ?3 \
+                   AND NOT (th.auto = 1 AND th.expires <= ?3) \
+               )",
+            &[
+                SqlVal::from(reason),
+                SqlVal::from(root),
+                SqlVal::from(self.at),
+            ],
         )?;
         self.db.exec(
-            "UPDATE required_turns SET status='failed', last_error=coalesce(last_error,?1) WHERE status='claimed' AND target_seq IN (SELECT target_seq FROM required_tasks WHERE root=?2 AND completed_at IS NULL)",
-            &[SqlVal::from(reason), SqlVal::from(root)],
+            "UPDATE required_tasks \
+             SET closed_reason=?1 \
+             WHERE root=?2 \
+               AND completed_at IS NULL \
+               AND closed_reason IS NULL \
+               AND deadline > ?3 \
+               AND NOT EXISTS( \
+                 SELECT 1 FROM threads th \
+                 WHERE th.root = required_tasks.root AND th.auto = 1 AND th.expires <= ?3 \
+               )",
+            &[
+                SqlVal::from(reason),
+                SqlVal::from(root),
+                SqlVal::from(self.at),
+            ],
         )?;
         Ok(json!({"error": reason, "root": root, "escalate": "human"}))
     }
@@ -2830,27 +2858,6 @@ impl<D: SqlDb> ContextOp<'_, D> {
         let micros = t.col(6)?.as_i64()?;
 
         ensure!(stopped.is_none(), "thread stopped, hand off to a human");
-        if self.at >= expires {
-            return self.trip(root, "expired");
-        }
-        let from_human = self
-            .db
-            .exec(
-                "SELECT human FROM actors WHERE id=?1",
-                &[SqlVal::from(peer.as_str())],
-            )?
-            .single()?
-            .col(0)?
-            .as_bool()?;
-        ensure!(
-            auto || (from_human && kind == "reply"),
-            "human approval required for this thread"
-        );
-        let hops = self.message_hops(parent, depth + 1)?;
-        if hops > depth {
-            return self.trip(root, "hop limit");
-        }
-
         let required_slot = if kind == "reply" {
             self.db
                 .exec(
@@ -2876,10 +2883,57 @@ impl<D: SqlDb> ContextOp<'_, D> {
         } else {
             None
         };
+        if let Some(ref slot) = required_slot {
+            let effective_deadline = if auto {
+                slot.deadline.min(expires)
+            } else {
+                slot.deadline
+            };
+            ensure!(slot.closed_reason.is_none(), "required task closed");
+            ensure!(
+                self.at < effective_deadline,
+                "required reply deadline expired"
+            );
+        }
+        if self.at >= expires {
+            if !auto {
+                let has_open_required = self
+                    .db
+                    .exec(
+                        "SELECT EXISTS( \
+                             SELECT 1 FROM required_tasks \
+                             WHERE root=?1 AND completed_at IS NULL AND closed_reason IS NULL \
+                         )",
+                        &[SqlVal::from(root)],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_bool()?;
+                if has_open_required {
+                    bail!("thread expired");
+                }
+            }
+            return self.trip(root, "expired");
+        }
+        let from_human = self
+            .db
+            .exec(
+                "SELECT human FROM actors WHERE id=?1",
+                &[SqlVal::from(peer.as_str())],
+            )?
+            .single()?
+            .col(0)?
+            .as_bool()?;
+        ensure!(
+            auto || (from_human && kind == "reply"),
+            "human approval required for this thread"
+        );
+        let hops = self.message_hops(parent, depth + 1)?;
+        if hops > depth {
+            return self.trip(root, "hop limit");
+        }
 
         if let Some(slot) = required_slot {
-            ensure!(slot.closed_reason.is_none(), "required task closed");
-            ensure!(self.at < slot.deadline, "required reply deadline expired");
             ensure!(slot.status != "answered", "required reply already answered");
 
             let has_active_open = self
@@ -3834,17 +3888,21 @@ impl<D: SqlDb> ContextOp<'_, D> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let stopped_reason = if task.completed_at.is_some() {
-            None
-        } else {
-            task.closed_reason.or(task.thread_stopped)
-        };
         let effective_deadline = if task.thread_auto {
             task.deadline.min(task.thread_expires)
         } else {
             task.deadline
         };
         let past_deadline = self.at >= effective_deadline;
+        let stopped_reason = if task.completed_at.is_some() {
+            None
+        } else if task.closed_reason.is_some() {
+            task.closed_reason
+        } else if past_deadline {
+            None
+        } else {
+            task.thread_stopped
+        };
 
         let mut answered = Vec::new();
         let mut pending = Vec::new();
@@ -12089,5 +12147,464 @@ mod tests {
         assert_eq!(b1_b["last_error"], "permit lease expired", "{b1_b}");
         assert_eq!(after_b["pending"], json!(["bot0"]), "{after_b}");
         assert_eq!(after_b["failed"], json!(["bot1"]), "{after_b}");
+    }
+
+    #[test]
+    fn round9_bug_r9_1_late_claim_preserves_retry_and_expired_status_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+        let bot1 = Identity::generate();
+        let bot2 = Identity::generate();
+
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1), ("bot2", &bot2)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                100,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            100,
+        );
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1), ("bot2", &bot2)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"r","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                id,
+                json!({"op":"join","room":"r"}),
+                100,
+            );
+        }
+
+        let turn_of = |view: &Value, who: &str| -> Value {
+            view["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tr| tr["actor"] == who)
+                .unwrap()
+                .clone()
+        };
+
+        // Default-deadline (300s) root required task: auto=0, threads.expires == required_tasks.deadline == 400.
+        let (m1, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"r9-1 default deadline","id":"r9-1-w-root","require":["bot0","bot1"]}),
+            100,
+        );
+        let seq1 = m1["result"]["seq"].as_i64().unwrap();
+
+        // Approved (auto=1) required task where th.expires (121) < tk.deadline (401).
+        let (ma, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"r9-1 auto","id":"r9-1-w-auto","require":["bot0","bot1"],"deadline":300}),
+            101,
+        );
+        let seq_auto = ma["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"approve","room":"r","root":seq_auto,"turns":6,"depth":2,"ttl":20,"tokens":24576,"micros":60000}),
+            101,
+        );
+
+        // bot0 claims both at t=105 and neither bot0 nor bot1 answers before deadline.
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq1,"kind":"reply"}),
+            105,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq_auto,"kind":"reply"}),
+            105,
+        );
+
+        // Expired auto=1 thread: late bot1 claim returns deadline error without tripping;
+        // bot2 non-required claim at t=132 trips thread without mutating seq_auto's expired history.
+        let (auto_req_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &bot1,
+            "bot1",
+            json!({"op":"claim","room":"r","parent":seq_auto,"kind":"reply"}),
+            131,
+        );
+        assert_eq!(
+            auto_req_resp["error"], "required reply deadline expired",
+            "{auto_req_resp}"
+        );
+        let (auto_other_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &bot2,
+            "bot2",
+            json!({"op":"claim","room":"r","parent":seq_auto,"kind":"reply"}),
+            132,
+        );
+        assert_eq!(
+            auto_other_resp["error"]["error"], "expired",
+            "{auto_other_resp}"
+        );
+        let (st_auto_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq_auto}),
+            132,
+        );
+        let st_auto = &st_auto_resp["result"];
+        assert_eq!(st_auto["status"], "expired", "{st_auto_resp}");
+        assert!(st_auto["closed_reason"].is_null(), "{st_auto_resp}");
+        assert_eq!(
+            st_auto["expired"],
+            json!(["bot0", "bot1"]),
+            "{st_auto_resp}"
+        );
+        assert_eq!(st_auto["failed"], json!([]), "{st_auto_resp}");
+        assert_eq!(st_auto["stopped"], json!([]), "{st_auto_resp}");
+        for who in ["bot0", "bot1"] {
+            let tr = turn_of(st_auto, who);
+            assert_eq!(tr["status"], "expired", "{tr}");
+            assert!(tr["last_error"].is_null(), "{tr}");
+        }
+
+        // Expired auto=0 default-deadline thread: late bot1 claim & non-required bot2 claim at t=401.
+        let (req_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &bot1,
+            "bot1",
+            json!({"op":"claim","room":"r","parent":seq1,"kind":"reply"}),
+            401,
+        );
+        assert_eq!(
+            req_resp["error"], "required reply deadline expired",
+            "{req_resp}"
+        );
+        let (other_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &bot2,
+            "bot2",
+            json!({"op":"claim","room":"r","parent":seq1,"kind":"reply"}),
+            401,
+        );
+        assert_eq!(other_resp["error"], "thread expired", "{other_resp}");
+
+        let (st1_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq1}),
+            402,
+        );
+        let st1 = &st1_resp["result"];
+        assert_eq!(st1["status"], "expired", "{st1_resp}");
+        assert!(st1["closed_reason"].is_null(), "{st1_resp}");
+        assert_eq!(st1["expired"], json!(["bot0", "bot1"]), "{st1_resp}");
+        assert_eq!(st1["failed"], json!([]), "{st1_resp}");
+        assert_eq!(st1["stopped"], json!([]), "{st1_resp}");
+        for who in ["bot0", "bot1"] {
+            let tr = turn_of(st1, who);
+            assert_eq!(tr["status"], "expired", "{tr}");
+            assert!(tr["last_error"].is_null(), "{tr}");
+        }
+
+        // Human reopens at t=403 -> must succeed and extend threads.expires.
+        let (reopened_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"retry_required","room":"r","seq":seq1,"extend_deadline":60}),
+            403,
+        );
+        let reopened = &reopened_resp["result"];
+        assert_eq!(reopened["status"], "pending", "{reopened_resp}");
+        assert!(reopened["closed_reason"].is_null(), "{reopened_resp}");
+        assert_eq!(reopened["deadline"], 463, "{reopened_resp}");
+        assert_eq!(
+            reopened["pending"],
+            json!(["bot0", "bot1"]),
+            "{reopened_resp}"
+        );
+
+        // bot1 can now claim and reply at t=404.
+        let (c_after, _) = sealed_json(
+            &store,
+            &relay,
+            &bot1,
+            "bot1",
+            json!({"op":"claim","room":"r","parent":seq1,"kind":"reply"}),
+            404,
+        );
+        let permit = c_after["result"]["permit"]
+            .as_str()
+            .unwrap_or_else(|| panic!("expected permit after retry: {c_after}"))
+            .to_owned();
+        let (reply_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &bot1,
+            "bot1",
+            json!({"op":"send","room":"r","parent":seq1,"permit":permit,"text":"late recovery answer","id":"r9-1-w-reply"}),
+            404,
+        );
+        assert!(reply_resp["result"]["seq"].is_i64(), "{reply_resp}");
+        let (after_reply_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq1}),
+            404,
+        );
+        assert_eq!(
+            after_reply_resp["result"]["answered"],
+            json!(["bot1"]),
+            "{after_reply_resp}"
+        );
+        assert_eq!(
+            after_reply_resp["result"]["pending"],
+            json!(["bot0"]),
+            "{after_reply_resp}"
+        );
+    }
+
+    #[test]
+    fn round9_bug_r9_2_trip_preserves_expired_required_task_history_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+        let bot1 = Identity::generate();
+
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                100,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            100,
+        );
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"r","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                id,
+                json!({"op":"join","room":"r"}),
+                100,
+            );
+        }
+
+        let turn_of = |view: &Value, who: &str| -> Value {
+            view["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|tr| tr["actor"] == who)
+                .unwrap()
+                .clone()
+        };
+
+        // Task 1 on auto=0 root=1 expires at t=120; bot0 claims at t=105 and never answers.
+        let (m1, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"r9-2 task1","id":"r9-2-w-t1","require":["bot0","bot1"],"deadline":20}),
+            100,
+        );
+        let seq1 = m1["result"]["seq"].as_i64().unwrap();
+        assert_eq!(seq1, 1);
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq1,"kind":"reply"}),
+            105,
+        );
+
+        let (t1_before_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq1}),
+            130,
+        );
+        let t1_before = &t1_before_resp["result"];
+        assert_eq!(t1_before["status"], "expired", "{t1_before_resp}");
+        assert!(t1_before["closed_reason"].is_null(), "{t1_before_resp}");
+        assert_eq!(
+            t1_before["expired"],
+            json!(["bot0", "bot1"]),
+            "{t1_before_resp}"
+        );
+        assert_eq!(t1_before["failed"], json!([]), "{t1_before_resp}");
+        for who in ["bot0", "bot1"] {
+            assert!(turn_of(t1_before, who)["last_error"].is_null());
+        }
+
+        // At t=135, send active Task 2 (deadline=435), bot0 claims Task 2, then admin stops thread.
+        let (m2, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","parent":seq1,"text":"r9-2 task2","id":"r9-2-w-t2","require":["bot0","bot1"],"deadline":300}),
+            135,
+        );
+        let seq2 = m2["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq2,"kind":"reply"}),
+            135,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"stop","room":"r","root":seq1}),
+            135,
+        );
+
+        // Task 1 keeps expired history.
+        let (t1_after_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq1}),
+            135,
+        );
+        let t1_after = &t1_after_resp["result"];
+        assert_eq!(t1_after["status"], "expired", "{t1_after_resp}");
+        assert!(t1_after["closed_reason"].is_null(), "{t1_after_resp}");
+        assert_eq!(
+            t1_after["expired"],
+            json!(["bot0", "bot1"]),
+            "{t1_after_resp}"
+        );
+        assert_eq!(t1_after["failed"], json!([]), "{t1_after_resp}");
+        assert_eq!(t1_after["stopped"], json!([]), "{t1_after_resp}");
+        for who in ["bot0", "bot1"] {
+            let tr = turn_of(t1_after, who);
+            assert_eq!(tr["status"], "expired", "{tr}");
+            assert!(tr["last_error"].is_null(), "{tr}");
+        }
+
+        // Task 2 reports stopped with closed_reason="human stop".
+        let (t2_after_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq2}),
+            135,
+        );
+        let t2_after = &t2_after_resp["result"];
+        assert_eq!(t2_after["status"], "stopped", "{t2_after_resp}");
+        assert_eq!(t2_after["closed_reason"], "human stop", "{t2_after_resp}");
+        assert_eq!(t2_after["failed"], json!(["bot0"]), "{t2_after_resp}");
+        assert_eq!(t2_after["stopped"], json!(["bot1"]), "{t2_after_resp}");
+        assert_eq!(turn_of(t2_after, "bot0")["last_error"], "human stop");
+        assert!(turn_of(t2_after, "bot1")["last_error"].is_null());
+
+        // Stopped thread still rejects retry_required on Task 1.
+        let (retry_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"retry_required","room":"r","seq":seq1,"extend_deadline":60}),
+            136,
+        );
+        assert_eq!(
+            retry_resp["error"], "thread stopped, cannot retry required task",
+            "{retry_resp}"
+        );
+
+        // After Task 2's original deadline (t=500), Task 2 remains "stopped".
+        let (t2_later_resp, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq2}),
+            500,
+        );
+        let t2_later = &t2_later_resp["result"];
+        assert_eq!(t2_later["status"], "stopped", "{t2_later_resp}");
+        assert_eq!(t2_later["closed_reason"], "human stop", "{t2_later_resp}");
+        assert_eq!(t2_later["failed"], json!(["bot0"]), "{t2_later_resp}");
+        assert_eq!(t2_later["stopped"], json!(["bot1"]), "{t2_later_resp}");
     }
 }

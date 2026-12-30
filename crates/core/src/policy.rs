@@ -340,14 +340,34 @@ impl ContextTx<'_> {
             .execute([root])?;
         self.db
             .prepare_cached(
-                "UPDATE required_tasks SET closed_reason=coalesce(closed_reason,?1) WHERE root=?2 AND completed_at IS NULL",
+                "UPDATE required_turns \
+                 SET status='failed', last_error=coalesce(last_error,?1) \
+                 WHERE status='claimed' \
+                   AND target_seq IN ( \
+                     SELECT tk.target_seq FROM required_tasks tk \
+                     JOIN threads th ON th.root = tk.root \
+                     WHERE tk.root=?2 \
+                       AND tk.completed_at IS NULL \
+                       AND tk.closed_reason IS NULL \
+                       AND tk.deadline > ?3 \
+                       AND NOT (th.auto = 1 AND th.expires <= ?3) \
+                   )",
             )?
-            .execute(params![reason, root])?;
+            .execute(params![reason, root, self.at])?;
         self.db
             .prepare_cached(
-                "UPDATE required_turns SET status='failed', last_error=coalesce(last_error,?1) WHERE status='claimed' AND target_seq IN (SELECT target_seq FROM required_tasks WHERE root=?2 AND completed_at IS NULL)",
+                "UPDATE required_tasks \
+                 SET closed_reason=?1 \
+                 WHERE root=?2 \
+                   AND completed_at IS NULL \
+                   AND closed_reason IS NULL \
+                   AND deadline > ?3 \
+                   AND NOT EXISTS( \
+                     SELECT 1 FROM threads th \
+                     WHERE th.root = required_tasks.root AND th.auto = 1 AND th.expires <= ?3 \
+                   )",
             )?
-            .execute(params![reason, root])?;
+            .execute(params![reason, root, self.at])?;
         Ok(json!({"error": reason, "root": root, "escalate": "human"}))
     }
 
@@ -1701,21 +1721,6 @@ impl ContextTx<'_> {
                 ))
             })?;
         ensure!(stopped.is_none(), "thread stopped, hand off to a human");
-        if self.at >= expires {
-            return self.trip(root, "expired");
-        }
-        let from_human: bool = db
-            .prepare_cached("SELECT human FROM actors WHERE id=?1")?
-            .query_row([peer], |r| r.get(0))?;
-        ensure!(
-            auto || (from_human && kind == "reply"),
-            "human approval required for this thread"
-        );
-        let hops = self.message_hops(parent, depth + 1)?;
-        if hops > depth {
-            return self.trip(root, "hop limit");
-        }
-
         let required_slot: Option<RequiredSlot> = if kind == "reply" {
             db.prepare_cached(
                 "SELECT rt.status, rt.attempts, tk.deadline, tk.max_retries, tk.closed_reason, \
@@ -1738,10 +1743,47 @@ impl ContextTx<'_> {
         } else {
             None
         };
+        if let Some(ref slot) = required_slot {
+            let effective_deadline = if auto {
+                slot.deadline.min(expires)
+            } else {
+                slot.deadline
+            };
+            ensure!(slot.closed_reason.is_none(), "required task closed");
+            ensure!(
+                self.at < effective_deadline,
+                "required reply deadline expired"
+            );
+        }
+        if self.at >= expires {
+            if !auto {
+                let has_open_required: bool = db
+                    .prepare_cached(
+                        "SELECT EXISTS( \
+                             SELECT 1 FROM required_tasks \
+                             WHERE root=?1 AND completed_at IS NULL AND closed_reason IS NULL \
+                         )",
+                    )?
+                    .query_row([root], |r| r.get(0))?;
+                if has_open_required {
+                    bail!("thread expired");
+                }
+            }
+            return self.trip(root, "expired");
+        }
+        let from_human: bool = db
+            .prepare_cached("SELECT human FROM actors WHERE id=?1")?
+            .query_row([peer], |r| r.get(0))?;
+        ensure!(
+            auto || (from_human && kind == "reply"),
+            "human approval required for this thread"
+        );
+        let hops = self.message_hops(parent, depth + 1)?;
+        if hops > depth {
+            return self.trip(root, "hop limit");
+        }
 
         if let Some(slot) = required_slot {
-            ensure!(slot.closed_reason.is_none(), "required task closed");
-            ensure!(self.at < slot.deadline, "required reply deadline expired");
             ensure!(slot.status != "answered", "required reply already answered");
 
             let has_active_open: bool = db
@@ -2552,17 +2594,21 @@ impl ContextTx<'_> {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let stopped_reason = if task.completed_at.is_some() {
-            None
-        } else {
-            task.closed_reason.or(task.thread_stopped)
-        };
         let effective_deadline = if task.thread_auto {
             task.deadline.min(task.thread_expires)
         } else {
             task.deadline
         };
         let past_deadline = self.at >= effective_deadline;
+        let stopped_reason = if task.completed_at.is_some() {
+            None
+        } else if task.closed_reason.is_some() {
+            task.closed_reason
+        } else if past_deadline {
+            None
+        } else {
+            task.thread_stopped
+        };
 
         let mut answered = Vec::new();
         let mut pending = Vec::new();
