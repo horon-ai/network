@@ -5,7 +5,7 @@ mod policy;
 mod skills;
 pub use action::{Action, Request};
 use anyhow::{Context, Result, bail, ensure};
-use horon_network_crypto::{derive, open, seal};
+use horon_network_crypto::{Public, WrappedRoomKey, derive, open, seal};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use std::{
@@ -14,12 +14,13 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 const STATEMENT_CACHE_CAPACITY: usize = 64;
 const PAGE_CACHE_KIB: i64 = -16_000;
 const REPLAY_RETENTION_SECS: i64 = 300;
 const MAX_QUERY_BYTES: usize = 256;
+const MAX_WRAPPED_KEY_BYTES: usize = 16 * 1024;
 
 const INDEXES_V1: &str = "
 CREATE INDEX IF NOT EXISTS replies ON messages(parent,seq) WHERE parent IS NOT NULL;
@@ -34,6 +35,31 @@ CREATE INDEX IF NOT EXISTS actor_rooms ON members(actor,room,role);
 CREATE INDEX IF NOT EXISTS filters_peer ON filters(peer,actor,mode);
 PRAGMA user_version = 2;
 ";
+
+const MIGRATION_V3_TABLE: &str = "
+CREATE TABLE IF NOT EXISTS room_keys(room TEXT NOT NULL REFERENCES rooms, epoch INTEGER NOT NULL, recipient TEXT NOT NULL REFERENCES actors, sender TEXT NOT NULL REFERENCES actors, wrapped BLOB NOT NULL, PRIMARY KEY(room,epoch,recipient));
+PRAGMA user_version = 3;
+";
+
+fn add_column_if_missing(
+    tx: &rusqlite::Transaction<'_>,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let exists: bool = tx
+        .prepare(&format!(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('{table}') WHERE name=?1)"
+        ))?
+        .query_row([column], |r| r.get(0))?;
+    if !exists {
+        tx.execute(
+            &format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"),
+            [],
+        )?;
+    }
+    Ok(())
+}
 
 pub fn now() -> i64 {
     SystemTime::now()
@@ -83,6 +109,11 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
     }
     if version < 2 {
         tx.execute_batch(INDEXES_V2)?;
+    }
+    if version < 3 {
+        add_column_if_missing(&tx, "actors", "public_key", "BLOB")?;
+        add_column_if_missing(&tx, "rooms", "e2ee", "INTEGER NOT NULL DEFAULT 0")?;
+        tx.execute_batch(MIGRATION_V3_TABLE)?;
     }
     tx.commit()?;
     Ok(())
@@ -159,8 +190,11 @@ impl Store {
         let tx = self.db.transaction()?;
         let check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(check == "ok", "invalid backup");
-        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; DELETE FROM installed; UPDATE actors SET fingerprint='revoked:'||id WHERE id!='admin';")?;
-        tx.execute("UPDATE actors SET fingerprint=?1 WHERE id='admin'", [admin])?;
+        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; DELETE FROM installed; DELETE FROM room_keys; UPDATE actors SET fingerprint='revoked:'||id, public_key=NULL WHERE id!='admin';")?;
+        tx.execute(
+            "UPDATE actors SET fingerprint=?1, public_key=NULL WHERE id='admin'",
+            [admin],
+        )?;
         tx.execute(
             "INSERT INTO audit(stamp,actor,action,outcome) VALUES(?1,'admin','restore','quarantined')",
             [now()],
@@ -169,6 +203,22 @@ impl Store {
         Ok(())
     }
     pub fn apply(&mut self, fingerprint: &str, req: Request, at: i64) -> Result<Value> {
+        self.apply_inner(fingerprint, None, req, at)
+    }
+
+    /// Applies an authenticated request and persists the verified sender [`Public`] key
+    /// so peers in E2EE rooms can wrap epoch keys directly to this participant.
+    pub fn apply_with_public(&mut self, public: &Public, req: Request, at: i64) -> Result<Value> {
+        self.apply_inner(&public.fingerprint(), Some(public), req, at)
+    }
+
+    fn apply_inner(
+        &mut self,
+        fingerprint: &str,
+        public: Option<&Public>,
+        req: Request,
+        at: i64,
+    ) -> Result<Value> {
         valid_id(&req.actor)?;
         valid_hash(&req.nonce)?;
         ensure!(
@@ -179,15 +229,20 @@ impl Store {
             .db
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let actor = req.actor.as_str();
-        let (human, current_status, seen): (bool, String, i64) = tx
+        let (human, current_status, seen, has_pub): (bool, String, i64, bool) = tx
             .prepare_cached(
-                "SELECT human, status, seen FROM actors WHERE id=?1 AND fingerprint=?2",
+                "SELECT human, status, seen, public_key IS NOT NULL FROM actors WHERE id=?1 AND fingerprint=?2",
             )?
             .query_row(params![actor, fingerprint], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
             })
             .optional()?
             .context("identity rejected")?;
+        if !has_pub && let Some(pub_key) = public {
+            let encoded = serde_json::to_vec(pub_key)?;
+            tx.prepare_cached("UPDATE actors SET public_key=?1 WHERE id=?2")?
+                .execute(params![encoded, actor])?;
+        }
         let pruned_replay = at > self.last_replay_prune;
         if pruned_replay {
             tx.prepare_cached("DELETE FROM replay WHERE stamp < ?1")?
@@ -324,8 +379,10 @@ impl ContextTx<'_> {
                 self.admin()?;
                 valid_hash(&fingerprint)?;
                 ensure!(
-                    db.prepare_cached("UPDATE actors SET fingerprint=?1 WHERE id=?2")?
-                        .execute(params![fingerprint, id])?
+                    db.prepare_cached(
+                        "UPDATE actors SET fingerprint=?1, public_key=NULL WHERE id=?2",
+                    )?
+                    .execute(params![fingerprint, id])?
                         == 1,
                     "unknown identity"
                 );
@@ -367,24 +424,25 @@ impl ContextTx<'_> {
             }
             Rooms => {
                 let mut q = db.prepare_cached(
-                    "SELECT room, role, direct FROM members JOIN rooms ON room=id WHERE actor=?1 ORDER BY room",
+                    "SELECT room, role, direct, e2ee FROM members JOIN rooms ON room=id WHERE actor=?1 ORDER BY room",
                 )?;
                 let rows = q
                     .query_map([me], |r| {
                         Ok(json!({
                             "room": r.get::<_, String>(0)?,
                             "role": r.get::<_, String>(1)?,
-                            "direct": r.get::<_, bool>(2)?
+                            "direct": r.get::<_, bool>(2)?,
+                            "e2ee": r.get::<_, bool>(3)?
                         }))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(json!(rows));
             }
-            Create { room } => {
+            Create { room, e2ee } => {
                 self.person()?;
                 valid_id(&room)?;
-                db.prepare_cached("INSERT INTO rooms(id,owner,direct) VALUES(?1,?2,0)")?
-                    .execute(params![room, me])?;
+                db.prepare_cached("INSERT INTO rooms(id,owner,direct,e2ee) VALUES(?1,?2,0,?3)")?
+                    .execute(params![room, me, e2ee])?;
                 db.prepare_cached("INSERT INTO members VALUES(?1,?2,'writer')")?
                     .execute(params![room, me])?;
             }
@@ -492,6 +550,101 @@ impl ContextTx<'_> {
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
                 return Ok(json!(rows));
+            }
+            Keys { room } => {
+                self.member(&room, false)?;
+                let (owner, owner_fp, epoch, e2ee): (String, String, i64, bool) = db
+                    .prepare_cached(
+                        "SELECT r.owner, a.fingerprint, r.epoch, r.e2ee FROM rooms r JOIN actors a ON a.id=r.owner WHERE r.id=?1",
+                    )?
+                    .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+                let mut mq = db.prepare_cached(
+                    "SELECT m.actor, a.fingerprint, m.role, a.public_key, EXISTS(SELECT 1 FROM room_keys rk WHERE rk.room=m.room AND rk.epoch=?2 AND rk.recipient=m.actor) \
+                     FROM members m JOIN actors a ON a.id=m.actor WHERE m.room=?1 ORDER BY m.actor",
+                )?;
+                let mut members = Vec::new();
+                for row in mq.query_map(params![room, epoch], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Option<Vec<u8>>>(3)?,
+                        r.get::<_, bool>(4)?,
+                    ))
+                })? {
+                    let (id, fp, role, raw_pub, has_current_key) = row?;
+                    let public = raw_pub
+                        .map(|b| serde_json::from_slice::<Value>(&b))
+                        .transpose()?;
+                    members.push(json!({
+                        "id": id,
+                        "fingerprint": fp,
+                        "role": role,
+                        "public": public,
+                        "has_current_key": has_current_key
+                    }));
+                }
+                let mut kq = db.prepare_cached(
+                    "SELECT rk.epoch, rk.sender, a.fingerprint, rk.wrapped FROM room_keys rk JOIN actors a ON a.id=rk.sender WHERE rk.room=?1 AND rk.recipient=?2 ORDER BY rk.epoch",
+                )?;
+                let mut wrapped_keys = Vec::new();
+                for row in kq.query_map(params![room, me], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, Vec<u8>>(3)?,
+                    ))
+                })? {
+                    let (k_epoch, sender, sender_fp, blob) = row?;
+                    let wrapped: Value = serde_json::from_slice(&blob)?;
+                    wrapped_keys.push(json!({
+                        "epoch": k_epoch,
+                        "sender": sender,
+                        "sender_fingerprint": sender_fp,
+                        "wrapped": wrapped
+                    }));
+                }
+                return Ok(json!({
+                    "room": room,
+                    "owner": owner,
+                    "owner_fingerprint": owner_fp,
+                    "e2ee": e2ee,
+                    "epoch": epoch,
+                    "members": members,
+                    "wrapped_keys": wrapped_keys
+                }));
+            }
+            PublishKey {
+                room,
+                epoch,
+                recipient,
+                wrapped,
+            } => {
+                self.owner(&room)?;
+                valid_id(&recipient)?;
+                let (room_epoch, e2ee): (i64, bool) = db
+                    .prepare_cached("SELECT epoch, e2ee FROM rooms WHERE id=?1")?
+                    .query_row([&room], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                ensure!(e2ee, "room is not E2EE enabled");
+                ensure!((1..=room_epoch).contains(&epoch), "invalid room key epoch");
+                let active_member: bool = db
+                    .prepare_cached(
+                        "SELECT EXISTS(SELECT 1 FROM members WHERE room=?1 AND actor=?2 AND role!='invited')",
+                    )?
+                    .query_row(params![room, recipient], |r| r.get(0))?;
+                ensure!(active_member, "recipient must be a joined room member");
+                let parsed: WrappedRoomKey = serde_json::from_value(wrapped)?;
+                let bytes = serde_json::to_vec(&parsed)?;
+                ensure!(
+                    bytes.len() <= MAX_WRAPPED_KEY_BYTES,
+                    "wrapped key too large"
+                );
+                db.prepare_cached(
+                    "INSERT OR REPLACE INTO room_keys(room,epoch,recipient,sender,wrapped) VALUES(?1,?2,?3,?4,?5)",
+                )?
+                .execute(params![room, epoch, recipient, me, bytes])?;
+                return Ok(json!({"room": room, "epoch": epoch, "recipient": recipient}));
             }
             Shutdown => {
                 self.admin()?;

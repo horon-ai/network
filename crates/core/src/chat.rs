@@ -46,6 +46,7 @@ struct MessageRow {
     root: i64,
     epoch: i64,
     payload: Vec<u8>,
+    client_id: String,
 }
 
 fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
@@ -57,6 +58,7 @@ fn read_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<MessageRow> {
         root: r.get(4)?,
         epoch: r.get(5)?,
         payload: r.get(6)?,
+        client_id: r.get(7)?,
     })
 }
 
@@ -94,13 +96,27 @@ fn decrypt_row(keys: &mut RoomKeyCache<'_, '_>, room: &str, row: MessageRow) -> 
         &aad(room, row.seq, &row.actor, row.parent, row.root),
         &row.payload,
     )?;
+    let untrusted: Value = serde_json::from_slice(&data)?;
+    if untrusted.get("e2ee") == Some(&Value::Bool(true)) {
+        return Ok(json!({
+            "actor": row.actor,
+            "seq": row.seq,
+            "time": row.stamp,
+            "parent": row.parent,
+            "root": row.root,
+            "epoch": row.epoch,
+            "client_id": row.client_id,
+            "e2ee": true,
+            "untrusted": untrusted,
+        }));
+    }
     Ok(json!({
         "actor": row.actor,
         "seq": row.seq,
         "time": row.stamp,
         "parent": row.parent,
         "root": row.root,
-        "untrusted": serde_json::from_slice::<Value>(&data)?,
+        "untrusted": untrusted,
     }))
 }
 
@@ -118,32 +134,60 @@ impl ContextTx<'_> {
                 permit,
                 link,
                 attachment,
+                ciphertext,
             } => {
                 self.member(&room, true)?;
-                ensure!(
-                    !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
-                    "send 1 to 8192 bytes of text without NUL"
-                );
-                ensure!(
-                    link.as_ref().is_none_or(|l| l.starts_with("https://")
-                        && l.len() > "https://".len()
-                        && l.len() <= 1024
-                        && !l.contains(char::is_whitespace)
-                        && !l.chars().any(char::is_control)),
-                    "only HTTPS link metadata is accepted"
-                );
-                ensure!(
-                    attachment.as_ref().is_none_or(|n| {
-                        let trimmed = n.trim();
-                        !trimmed.is_empty()
-                            && trimmed != "."
-                            && trimmed != ".."
-                            && !n.contains(['/', '\\', '\0'])
-                            && !n.chars().any(char::is_control)
-                            && n.len() <= 256
-                    }),
-                    "attachment must be a filename"
-                );
+                let room_e2ee: bool = db
+                    .prepare_cached("SELECT e2ee FROM rooms WHERE id=?1")?
+                    .query_row([&room], |r| r.get(0))?;
+                let data = if room_e2ee {
+                    ensure!(
+                        text.is_empty() && link.is_none() && attachment.is_none(),
+                        "E2EE room rejects plaintext; encrypt client-side"
+                    );
+                    let ct = ciphertext
+                        .as_deref()
+                        .context("E2EE room requires client-encrypted ciphertext")?;
+                    ensure!(
+                        ct.starts_with("e2ee_v1:")
+                            && ct.len() > "e2ee_v1:".len()
+                            && ct.len() <= 24_576
+                            && !ct.contains(char::is_whitespace)
+                            && !ct.chars().any(char::is_control),
+                        "invalid E2EE ciphertext envelope"
+                    );
+                    json!({"e2ee": true, "ciphertext": ct})
+                } else {
+                    ensure!(
+                        ciphertext.is_none(),
+                        "ciphertext is only accepted in E2EE rooms"
+                    );
+                    ensure!(
+                        !text.trim().is_empty() && text.len() <= 8192 && !text.contains('\0'),
+                        "send 1 to 8192 bytes of text without NUL"
+                    );
+                    ensure!(
+                        link.as_ref().is_none_or(|l| l.starts_with("https://")
+                            && l.len() > "https://".len()
+                            && l.len() <= 1024
+                            && !l.contains(char::is_whitespace)
+                            && !l.chars().any(char::is_control)),
+                        "only HTTPS link metadata is accepted"
+                    );
+                    ensure!(
+                        attachment.as_ref().is_none_or(|n| {
+                            let trimmed = n.trim();
+                            !trimmed.is_empty()
+                                && trimmed != "."
+                                && trimmed != ".."
+                                && !n.contains(['/', '\\', '\0'])
+                                && !n.chars().any(char::is_control)
+                                && n.len() <= 256
+                        }),
+                        "attachment must be a filename"
+                    );
+                    json!({"text": text, "link": link, "attachment": attachment})
+                };
                 if room.contains(':') {
                     let peer: String = db
                         .prepare_cached("SELECT actor FROM members WHERE room=?1 AND actor!=?2")?
@@ -152,10 +196,9 @@ impl ContextTx<'_> {
                 }
                 let id = id.context("provide a stable message ID for retries")?;
                 valid_id(&id)?;
-                let data = json!({"text": text, "link": link, "attachment": attachment});
                 if let Some((original, row)) = db
                     .prepare_cached(
-                        "SELECT room,seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE actor=?1 AND client_id=?2",
+                        "SELECT room,seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages WHERE actor=?1 AND client_id=?2",
                     )?
                     .query_row(params![me, id], |r| {
                         Ok((
@@ -168,6 +211,7 @@ impl ContextTx<'_> {
                                 root: r.get(5)?,
                                 epoch: r.get(6)?,
                                 payload: r.get(7)?,
+                                client_id: r.get(8)?,
                             },
                         ))
                     })
@@ -198,18 +242,18 @@ impl ContextTx<'_> {
                             r.get(0)
                         })?;
                     ensure!(ok, "expired or invalid reply reservation");
-                    let candidate = NormalizedText::new(&text);
-                    let mut recent = db.prepare_cached(
-                        "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages WHERE root=?1 ORDER BY seq DESC LIMIT 12",
-                    )?;
-                    for row in recent.query_map([root], read_row)? {
-                        let prior = decrypt_row(&mut keys, &room, row?)?;
-                        if candidate.matches(
-                            prior["untrusted"]["text"]
-                                .as_str()
-                                .context("invalid payload")?,
-                        ) {
-                            return self.trip(root, "echo or near duplicate");
+                    if !room_e2ee {
+                        let candidate = NormalizedText::new(&text);
+                        let mut recent = db.prepare_cached(
+                            "SELECT seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages WHERE root=?1 ORDER BY seq DESC LIMIT 12",
+                        )?;
+                        for row in recent.query_map([root], read_row)? {
+                            let prior = decrypt_row(&mut keys, &room, row?)?;
+                            if let Some(prior_text) = prior["untrusted"]["text"].as_str()
+                                && candidate.matches(prior_text)
+                            {
+                                return self.trip(root, "echo or near duplicate");
+                            }
                         }
                     }
                     self.finish(&permit, false)?;
@@ -242,7 +286,7 @@ impl ContextTx<'_> {
             } => {
                 self.member(&room, false)?;
                 let mut q = db.prepare_cached(
-                    "SELECT seq,actor,stamp,parent,root,epoch,payload FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
+                    "SELECT seq,actor,stamp,parent,root,epoch,payload,client_id FROM messages m WHERE room=?1 AND seq>?2 AND (?3 IS NULL OR root=?3) AND NOT EXISTS(SELECT 1 FROM filters f WHERE (f.actor=?4 AND f.peer=m.actor AND f.mode IN ('mute','block')) OR (f.peer=?4 AND f.actor=m.actor AND f.mode='block')) ORDER BY seq LIMIT 32",
                 )?;
                 let mut keys = RoomKeyCache::new(self, &room);
                 let mut rows = Vec::new();

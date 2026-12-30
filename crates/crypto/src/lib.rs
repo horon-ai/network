@@ -86,8 +86,12 @@ mod tests;
 
 const SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/request";
 const MANIFEST_SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/release-manifest";
+const E2EE_KEY_SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/e2ee-room-key";
 const REQUEST_KEY_SALT: &[u8] = b"horon-network/v1/request-key";
 const REPLY_KEY_SALT: &[u8] = b"horon-network/v1/reply-key";
+const E2EE_KEY_WRAP_SALT: &[u8] = b"horon-network/v1/e2ee-key-wrap";
+const E2EE_WRAP_AAD: &[u8] = b"horon-e2ee-wrap-v1";
+const E2EE_MSG_PREFIX: &str = "e2ee_v1:";
 const DERIVE_SALT: &[u8] = b"horon-network/v1/derive";
 const FINGERPRINT_LABEL: &[u8] = b"horon-network/v1/fingerprint";
 
@@ -99,6 +103,7 @@ const HEADER_LEN: usize = SIGNING_PUBLIC_LEN + KEM_PUBLIC_LEN + SIGNATURE_LEN;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const MIN_SEALED_PACKET_LEN: usize = NONCE_LEN + HEADER_LEN + TAG_LEN;
+const WRAPPED_ROOM_KEY_LEN: usize = NONCE_LEN + HEADER_LEN + 32 + TAG_LEN;
 
 /// Secret signing and decapsulation keys of one peer.
 ///
@@ -312,6 +317,16 @@ pub struct Packet {
     sealed: Vec<u8>,
 }
 
+/// An ML-DSA-65 signed, X-Wing encapsulated 32-byte E2EE room epoch key bound to
+/// a specific `(room, epoch, recipient)` tuple so the relay cannot read or retarget it.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WrappedRoomKey {
+    #[serde(with = "base64_bytes")]
+    kem: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    sealed: Vec<u8>,
+}
+
 /// Key for the single reply that belongs to one request.
 pub struct Session {
     reply_key: Zeroizing<[u8; 32]>,
@@ -489,6 +504,224 @@ pub fn verify_manifest(signer: &Public, payload: &[u8], signature: &[u8]) -> Res
         "invalid manifest signature"
     );
     Ok(())
+}
+
+/// Wraps a 32-byte E2EE room epoch key for `recipient` using X-Wing key encapsulation
+/// and a domain-separated ML-DSA-65 signature bound to `(room, epoch, recipient)`.
+pub fn wrap_room_key(
+    sender: &Identity,
+    recipient: &Public,
+    room: &str,
+    epoch: i64,
+    room_key: &[u8; 32],
+) -> Result<WrappedRoomKey> {
+    let room_len = u32::try_from(room.len()).context("room name too long")?;
+    let (kem, shared) = recipient.kem.encapsulate();
+    let shared = Zeroizing::new(shared);
+
+    let signing = &sender.public.encoded.signing;
+    let kem_public = &sender.public.encoded.kem;
+    let mu = e2ee_key_digest(
+        &sender.public,
+        recipient,
+        &kem,
+        signing,
+        kem_public,
+        room_len,
+        room.as_bytes(),
+        epoch,
+        room_key,
+    )?;
+    let signature = sender
+        .signing
+        .expanded_key()
+        .sign_mu_randomized(&mu, &mut SysRng)
+        .map_err(|_| anyhow!("signing room key failed"))?
+        .encode();
+
+    let wrap_key = e2ee_wrap_key(&shared, recipient, &kem, room.as_bytes(), epoch);
+    let sealed = seal_parts(
+        &wrap_key,
+        E2EE_WRAP_AAD,
+        &[signing, kem_public, &signature, room_key],
+    )?;
+    Ok(WrappedRoomKey {
+        kem: kem.to_vec(),
+        sealed,
+    })
+}
+
+/// Unwraps and authenticates a [`WrappedRoomKey`] addressed to `recipient` for `(room, epoch)`.
+///
+/// Returns the authenticated sender's [`Public`] identity (callers must verify its
+/// fingerprint matches the authorized room owner) and the zeroized 32-byte room epoch key.
+pub fn unwrap_room_key(
+    recipient: &Identity,
+    room: &str,
+    epoch: i64,
+    wrapped: &WrappedRoomKey,
+) -> Result<(Public, Zeroizing<[u8; 32]>)> {
+    let room_len = u32::try_from(room.len()).context("room name too long")?;
+    ensure!(
+        wrapped.sealed.len() == WRAPPED_ROOM_KEY_LEN,
+        "wrapped room key has invalid length"
+    );
+    let ciphertext =
+        Ciphertext::try_from(wrapped.kem.as_slice()).context("invalid KEM ciphertext length")?;
+    let shared = Zeroizing::new(
+        recipient
+            .kem
+            .try_decapsulate(&ciphertext)
+            .map_err(|_| anyhow!("decapsulation failed"))?,
+    );
+    let wrap_key = e2ee_wrap_key(
+        &shared,
+        &recipient.public,
+        &wrapped.kem,
+        room.as_bytes(),
+        epoch,
+    );
+    let mut sealed = Zeroizing::new(wrapped.sealed.clone());
+    let body_end = decrypt_in_place_raw(&wrap_key, E2EE_WRAP_AAD, &mut sealed)?;
+    let plaintext = &sealed[NONCE_LEN..body_end];
+    ensure!(
+        plaintext.len() == HEADER_LEN + 32,
+        "wrapped room key payload length mismatch"
+    );
+    let (header, key_slice) = plaintext.split_at(HEADER_LEN);
+    let (signing, rest) = header.split_at(SIGNING_PUBLIC_LEN);
+    let (kem_public, signature) = rest.split_at(KEM_PUBLIC_LEN);
+
+    let sender = Public::from_bytes(signing, kem_public)?;
+    let signature = Signature::<MlDsa65>::try_from(signature)
+        .map_err(|_| anyhow!("invalid room key signature"))?;
+    let mu = e2ee_key_digest(
+        &sender,
+        &recipient.public,
+        &wrapped.kem,
+        signing,
+        kem_public,
+        room_len,
+        room.as_bytes(),
+        epoch,
+        key_slice,
+    )?;
+    ensure!(
+        sender.signing.verify_mu(&mu, &signature),
+        "invalid room key signature"
+    );
+    let room_key: [u8; 32] = key_slice
+        .try_into()
+        .map_err(|_| anyhow!("invalid room key length"))?;
+    Ok((sender, Zeroizing::new(room_key)))
+}
+
+/// Encrypts a room message payload client-side under `room_key`, binding `(room, epoch, actor,
+/// client_id, parent)` in authenticated associated data so the relay cannot read or tamper with it.
+pub fn seal_e2ee_message(
+    room_key: &[u8; 32],
+    room: &str,
+    epoch: i64,
+    actor: &str,
+    client_id: &str,
+    parent: Option<i64>,
+    plain: &[u8],
+) -> Result<String> {
+    let msg_key = Zeroizing::new(derive(
+        room_key,
+        format!("horon/e2ee/v1/msg/{room}/{epoch}").as_bytes(),
+    ));
+    let aad = e2ee_message_aad(room, epoch, actor, client_id, parent);
+    let sealed = seal(&msg_key, &aad, plain)?;
+    Ok(format!(
+        "{E2EE_MSG_PREFIX}{}",
+        Base64::encode_string(&sealed)
+    ))
+}
+
+/// Decrypts an E2EE room message sealed by [`seal_e2ee_message`], failing if the key,
+/// metadata binding, or any ciphertext byte differs.
+pub fn open_e2ee_message(
+    room_key: &[u8; 32],
+    room: &str,
+    epoch: i64,
+    actor: &str,
+    client_id: &str,
+    parent: Option<i64>,
+    encoded: &str,
+) -> Result<Vec<u8>> {
+    let b64 = encoded
+        .strip_prefix(E2EE_MSG_PREFIX)
+        .context("unsupported E2EE ciphertext prefix")?;
+    let raw = Base64::decode_vec(b64).context("invalid E2EE ciphertext base64")?;
+    let msg_key = Zeroizing::new(derive(
+        room_key,
+        format!("horon/e2ee/v1/msg/{room}/{epoch}").as_bytes(),
+    ));
+    let aad = e2ee_message_aad(room, epoch, actor, client_id, parent);
+    open(&msg_key, &aad, &raw).context("E2EE message authentication failed")
+}
+
+fn e2ee_message_aad(
+    room: &str,
+    epoch: i64,
+    actor: &str,
+    client_id: &str,
+    parent: Option<i64>,
+) -> Vec<u8> {
+    format!("horon/e2ee/v1/aad/{room}/{epoch}/{actor}/{client_id}/{parent:?}").into_bytes()
+}
+
+fn e2ee_wrap_key(
+    shared: &[u8],
+    recipient: &Public,
+    kem: &[u8],
+    room: &[u8],
+    epoch: i64,
+) -> Zeroizing<[u8; 32]> {
+    let epoch_be = epoch.to_be_bytes();
+    kdf(
+        E2EE_KEY_WRAP_SALT,
+        shared,
+        &[&recipient.digest, kem, room, &epoch_be],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn e2ee_key_digest(
+    sender: &Public,
+    recipient: &Public,
+    kem: &[u8],
+    signing: &[u8],
+    kem_public: &[u8],
+    room_len: u32,
+    room: &[u8],
+    epoch: i64,
+    room_key: &[u8],
+) -> Result<ml_dsa::common::array::Array<u8, ml_dsa::common::typenum::U64>> {
+    let room_len_be = room_len.to_be_bytes();
+    let epoch_be = epoch.to_be_bytes();
+    sender
+        .signing
+        .compute_mu(
+            |hasher| {
+                for part in [
+                    &recipient.digest[..],
+                    kem,
+                    signing,
+                    kem_public,
+                    &room_len_be,
+                    room,
+                    &epoch_be,
+                    room_key,
+                ] {
+                    hasher.update(part);
+                }
+                Ok(())
+            },
+            E2EE_KEY_SIGNATURE_CONTEXT,
+        )
+        .map_err(|_| anyhow!("cannot hash room key wrap"))
 }
 
 fn hex_digest(bytes: &[u8; 32]) -> String {

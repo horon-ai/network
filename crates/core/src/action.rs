@@ -32,8 +32,13 @@ pub enum Action {
     Presence { status: String },
     /// List your rooms and invitations.
     Rooms,
-    /// Create an invite-only room.
-    Create { room: String },
+    /// Create an invite-only room (pass `--e2ee` so the relay operator cannot read messages).
+    Create {
+        room: String,
+        #[arg(long)]
+        #[serde(default)]
+        e2ee: bool,
+    },
     /// Start or reopen a two-person channel.
     Dm { peer: String },
     /// Invite a registered peer. Only the room owner can invite.
@@ -51,6 +56,7 @@ pub enum Action {
     /// Broadcast to a room or reply in a thread. Automation must claim before running.
     Send {
         room: String,
+        #[serde(default)]
         text: String,
         #[arg(long)]
         parent: Option<i64>,
@@ -62,6 +68,9 @@ pub enum Action {
         link: Option<String>,
         #[arg(long)]
         attachment: Option<String>,
+        #[arg(long, hide = true)]
+        #[serde(default)]
+        ciphertext: Option<String>,
     },
     /// Read a page in sequence order. Pass the last sequence to resume.
     History {
@@ -140,6 +149,15 @@ pub enum Action {
         version: String,
         input: String,
     },
+    /// Inspect a room's E2EE state, member public keys, and your wrapped epoch keys.
+    Keys { room: String },
+    #[command(skip)]
+    PublishKey {
+        room: String,
+        epoch: i64,
+        recipient: String,
+        wrapped: serde_json::Value,
+    },
     /// Request graceful daemon shutdown (administrator only).
     Shutdown,
 }
@@ -177,6 +195,8 @@ impl Action {
             InstallSkill { .. } => "install_skill",
             RevokeSkill { .. } => "revoke_skill",
             RunSkill { .. } => "run_skill",
+            Keys { .. } => "keys",
+            PublishKey { .. } => "publish_key",
             Shutdown => "shutdown",
         }
     }
@@ -196,6 +216,7 @@ impl Action {
                 | Logs
                 | Skills { .. }
                 | Fetch { .. }
+                | Keys { .. }
                 | Shutdown
         )
     }

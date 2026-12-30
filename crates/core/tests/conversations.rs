@@ -477,7 +477,7 @@ fn v1_database_upgrades_additively_to_v2_and_preserves_burst_presence_and_replay
     let version: i64 = raw
         .pragma_query_value(None, "user_version", |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 2);
+    assert_eq!(version, 3);
     for idx in ["actor_rooms", "filters_peer"] {
         let present: bool = raw
             .query_row(
@@ -488,6 +488,14 @@ fn v1_database_upgrades_additively_to_v2_and_preserves_burst_presence_and_replay
             .unwrap();
         assert!(present, "missing migrated index {idx}");
     }
+    let has_room_keys: bool = raw
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='room_keys')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(has_room_keys, "missing migrated room_keys table");
 
     // Burst calls within the same second flip offline -> online, keep replay/audit intact,
     // and record denied read-only actions cleanly.
@@ -518,4 +526,169 @@ fn v1_database_upgrades_additively_to_v2_and_preserves_burst_presence_and_replay
             .iter()
             .any(|row| row["action"] == "history" && row["result"] == "denied")
     );
+}
+
+#[test]
+fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
+    let dir = tempfile::tempdir().unwrap();
+    let admin = horon_network_crypto::Identity::generate();
+    let alice = horon_network_crypto::Identity::generate();
+    let mut db = Store::init(
+        &dir.path().join("e2ee.db"),
+        [29; 32],
+        &admin.public().fingerprint(),
+    )
+    .unwrap();
+
+    let send_req = |store: &mut Store,
+                    who: &horon_network_crypto::Identity,
+                    id: &str,
+                    t: i64,
+                    action: Value| {
+        let r = Request {
+            actor: id.into(),
+            nonce: hex::encode(random_key()),
+            time: t,
+            action: serde_json::from_value(action).unwrap(),
+        };
+        store.apply_with_public(&who.public(), r, t)
+    };
+
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        200,
+        json!({"op":"create","room":"vault","e2ee":true}),
+    )
+    .unwrap();
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        200,
+        json!({"op":"create","room":"plain","e2ee":false}),
+    )
+    .unwrap();
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        200,
+        json!({"op":"register","id":"alice","fingerprint":alice.public().fingerprint(),"human":true}),
+    )
+    .unwrap();
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        200,
+        json!({"op":"invite","room":"vault","peer":"alice"}),
+    )
+    .unwrap();
+    send_req(
+        &mut db,
+        &alice,
+        "alice",
+        200,
+        json!({"op":"join","room":"vault"}),
+    )
+    .unwrap();
+
+    // Fail-closed: E2EE room rejects plaintext text, and non-E2EE room rejects E2EE ciphertext.
+    assert!(
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            201,
+            json!({"op":"send","room":"vault","text":"leaked plaintext","id":"p1"})
+        )
+        .is_err()
+    );
+    let room_key = random_key();
+    let ct = horon_network_crypto::seal_e2ee_message(
+        &room_key,
+        "vault",
+        1,
+        "admin",
+        "c1",
+        None,
+        br#"{"text":"secret"}"#,
+    )
+    .unwrap();
+    assert!(
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            201,
+            json!({"op":"send","room":"plain","text":"","ciphertext":ct,"id":"p2"})
+        )
+        .is_err()
+    );
+
+    // Owner publishes wrapped room key; non-owner publish is rejected.
+    let wrapped =
+        horon_network_crypto::wrap_room_key(&admin, &alice.public(), "vault", 1, &room_key)
+            .unwrap();
+    assert!(
+        send_req(
+            &mut db,
+            &alice,
+            "alice",
+            202,
+            json!({"op":"publish_key","room":"vault","epoch":1,"recipient":"alice","wrapped":serde_json::to_value(&wrapped).unwrap()})
+        )
+        .is_err()
+    );
+    send_req(
+        &mut db,
+        &admin,
+        "admin",
+        202,
+        json!({"op":"publish_key","room":"vault","epoch":1,"recipient":"alice","wrapped":serde_json::to_value(&wrapped).unwrap()}),
+    )
+    .unwrap();
+
+    // Verified public keys and wrapped keys are returned by `keys`.
+    let keys = send_req(
+        &mut db,
+        &alice,
+        "alice",
+        203,
+        json!({"op":"keys","room":"vault"}),
+    )
+    .unwrap();
+    assert_eq!(keys["e2ee"], true);
+    assert_eq!(keys["wrapped_keys"].as_array().unwrap().len(), 1);
+    assert!(
+        keys["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|m| !m["public"].is_null())
+    );
+
+    // Ciphertext send + idempotent duplicate retry succeeds.
+    let sent = send_req(
+        &mut db,
+        &admin,
+        "admin",
+        204,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"id":"c1"}),
+    )
+    .unwrap();
+    assert_eq!(sent["seq"], 1);
+    assert_eq!(sent["duplicate"], false);
+    let dup = send_req(
+        &mut db,
+        &admin,
+        "admin",
+        205,
+        json!({"op":"send","room":"vault","text":"","ciphertext":ct,"id":"c1"}),
+    )
+    .unwrap();
+    assert_eq!(dup["seq"], 1);
+    assert_eq!(dup["duplicate"], true);
 }

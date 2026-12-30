@@ -41,3 +41,52 @@ fn recipient_cannot_forward_a_request_to_another_recipient() {
 
     assert!(accept(&second, forwarded).is_err());
 }
+
+#[test]
+fn wrapped_room_key_binds_room_epoch_recipient_and_domain() {
+    let owner = Identity::generate();
+    let alice = Identity::generate();
+    let mallory = Identity::generate();
+    let room_key = random_key();
+
+    let wrapped = wrap_room_key(&owner, &alice.public(), "vault", 1, &room_key).unwrap();
+    let (sender, unwrapped) = unwrap_room_key(&alice, "vault", 1, &wrapped).unwrap();
+    assert_eq!(sender, owner.public());
+    assert_eq!(*unwrapped, room_key);
+
+    // Wrong room, wrong epoch, wrong recipient, or cross-protocol replay into `accept` all fail.
+    assert!(unwrap_room_key(&alice, "other", 1, &wrapped).is_err());
+    assert!(unwrap_room_key(&alice, "vault", 2, &wrapped).is_err());
+    assert!(unwrap_room_key(&mallory, "vault", 1, &wrapped).is_err());
+    let cross_protocol = Packet {
+        kem: wrapped.kem.clone(),
+        sealed: wrapped.sealed.clone(),
+    };
+    assert!(accept(&alice, cross_protocol).is_err());
+}
+
+#[test]
+fn e2ee_message_authenticates_metadata_and_rejects_tampering() {
+    let room_key = random_key();
+    let ct = seal_e2ee_message(
+        &room_key,
+        "vault",
+        1,
+        "alice",
+        "msg-1",
+        None,
+        br#"{"text":"secret"}"#,
+    )
+    .unwrap();
+    assert!(ct.starts_with("e2ee_v1:"));
+    let plain = open_e2ee_message(&room_key, "vault", 1, "alice", "msg-1", None, &ct).unwrap();
+    assert_eq!(plain, br#"{"text":"secret"}"#);
+
+    // Swapping any authenticated metadata or key must fail decryption.
+    assert!(open_e2ee_message(&room_key, "other", 1, "alice", "msg-1", None, &ct).is_err());
+    assert!(open_e2ee_message(&room_key, "vault", 2, "alice", "msg-1", None, &ct).is_err());
+    assert!(open_e2ee_message(&room_key, "vault", 1, "bob", "msg-1", None, &ct).is_err());
+    assert!(open_e2ee_message(&room_key, "vault", 1, "alice", "msg-2", None, &ct).is_err());
+    assert!(open_e2ee_message(&room_key, "vault", 1, "alice", "msg-1", Some(1), &ct).is_err());
+    assert!(open_e2ee_message(&random_key(), "vault", 1, "alice", "msg-1", None, &ct).is_err());
+}
