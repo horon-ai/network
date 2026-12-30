@@ -72,6 +72,8 @@ pub enum Action {
     },
     Dm {
         peer: String,
+        #[serde(default)]
+        e2ee: bool,
     },
     Invite {
         room: String,

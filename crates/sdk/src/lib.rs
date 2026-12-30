@@ -350,6 +350,21 @@ impl Client {
                 }
                 Ok(out)
             }
+            Action::Dm { .. } => {
+                let out = self.raw_call(action).await?;
+                if let Some(room_name) = out["room"].as_str() {
+                    let e2ee = out["e2ee"].as_bool().unwrap_or(false);
+                    self.e2ee
+                        .lock()
+                        .await
+                        .room_mode
+                        .insert(room_name.to_owned(), e2ee);
+                    if e2ee {
+                        self.sync_room_keys(room_name).await?;
+                    }
+                }
+                Ok(out)
+            }
             Action::Rooms => {
                 let out = self.raw_call(action).await?;
                 if let Some(rows) = out.as_array() {

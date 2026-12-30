@@ -725,6 +725,55 @@ fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_sk
             .iter()
             .any(|m| m["id"] == "bot0")
     );
+
+    // Revoked identity is flagged in roster and cannot be re-invited or DMed.
+    let roster = call(&mut db, "admin", 105, json!({"op":"agents"})).unwrap();
+    let bot0_row = roster
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "bot0")
+        .unwrap();
+    assert_eq!(bot0_row["revoked"], true);
+    let bot1_row = roster
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == "bot1")
+        .unwrap();
+    assert_eq!(bot1_row["revoked"], false);
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            105,
+            json!({"op":"invite","room":"r","peer":"bot0"})
+        )
+        .is_err()
+    );
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            105,
+            json!({"op":"dm","peer":"bot0","e2ee":true})
+        )
+        .is_err()
+    );
+
+    // Plaintext DM refuses silent downgrade when caller later asks for `--e2ee`.
+    let plain_dm = call(&mut db, "admin", 105, json!({"op":"dm","peer":"bot1"})).unwrap();
+    assert_eq!(plain_dm["room"], "dm:admin:bot1");
+    assert_eq!(plain_dm["e2ee"], false);
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            105,
+            json!({"op":"dm","peer":"bot1","e2ee":true})
+        )
+        .is_err()
+    );
 }
 
 #[test]

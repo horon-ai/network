@@ -622,3 +622,124 @@ async fn unauthenticated_websocket_ping_flood_is_disconnected_without_exhausting
     ws_client.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn e2ee_direct_message_hides_plaintext_and_rejects_downgrade() {
+    let (dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let alice_id = Identity::generate();
+    let alice_fp = alice_id.public().fingerprint();
+    let bob_id = Identity::generate();
+    let bob_fp = bob_id.public().fingerprint();
+    let endpoint = Endpoint {
+        url: format!("http://{addr}"),
+        relay: relay_pub,
+    };
+    let admin = Client::new(endpoint.clone(), "admin".into(), admin_id).unwrap();
+    let alice = Client::new(endpoint, "alice".into(), alice_id).unwrap();
+
+    for (id, fp) in [("alice", alice_fp), ("bob", bob_fp)] {
+        admin
+            .call(Action::Register {
+                id: id.into(),
+                fingerprint: fp,
+                human: true,
+                capability: "chat".into(),
+            })
+            .await
+            .unwrap();
+    }
+    // Alice authenticates once so her verified X-Wing + ML-DSA public key is available.
+    alice.call(Action::Rooms).await.unwrap();
+
+    let dm = admin
+        .call(Action::Dm {
+            peer: "alice".into(),
+            e2ee: true,
+        })
+        .await
+        .unwrap();
+    let room = dm["room"].as_str().unwrap().to_owned();
+    assert_eq!(room, "dm:admin:alice");
+    assert_eq!(dm["e2ee"], true);
+
+    let dm_secret_1 = "E2EE-DM-SECRET-ONE-6612";
+    let dm_secret_2 = "E2EE-DM-REPLY-TWO-8834";
+    admin
+        .call(Action::Send {
+            room: room.clone(),
+            text: dm_secret_1.into(),
+            parent: None,
+            id: Some("dm-e2ee-1".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    let alice_hist = alice
+        .call(Action::History {
+            room: room.clone(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(alice_hist[0]["e2ee"], true);
+    assert_eq!(alice_hist[0]["decrypted"], true);
+    assert_eq!(alice_hist[0]["untrusted"]["text"], dm_secret_1);
+
+    alice
+        .call(Action::Send {
+            room: room.clone(),
+            text: dm_secret_2.into(),
+            parent: Some(1),
+            id: Some("dm-e2ee-2".into()),
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+        })
+        .await
+        .unwrap();
+    let admin_hist = admin
+        .call(Action::History {
+            room,
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(admin_hist[1]["decrypted"], true);
+    assert_eq!(admin_hist[1]["untrusted"]["text"], dm_secret_2);
+
+    // Opening a plaintext DM with Bob and later asking for `--e2ee` fails closed.
+    let plain_dm = admin
+        .call(Action::Dm {
+            peer: "bob".into(),
+            e2ee: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(plain_dm["e2ee"], false);
+    assert!(
+        admin
+            .call(Action::Dm {
+                peer: "bob".into(),
+                e2ee: true,
+            })
+            .await
+            .is_err()
+    );
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+
+    let raw_db = std::fs::read(dir.path().join("relay.db")).unwrap();
+    for secret in [dm_secret_1, dm_secret_2] {
+        assert!(
+            !raw_db.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "raw relay.db leaked E2EE DM secret {secret}"
+        );
+    }
+}

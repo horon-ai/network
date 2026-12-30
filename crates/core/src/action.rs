@@ -42,8 +42,13 @@ pub enum Action {
         #[serde(default)]
         e2ee: bool,
     },
-    /// Start or reopen a two-person channel.
-    Dm { peer: String },
+    /// Start or reopen a two-person channel (pass `--e2ee` so the relay operator cannot read messages).
+    Dm {
+        peer: String,
+        #[arg(long)]
+        #[serde(default)]
+        e2ee: bool,
+    },
     /// Invite a registered peer. Only the room owner can invite.
     Invite { room: String, peer: String },
     /// Accept an invitation as the selected identity.

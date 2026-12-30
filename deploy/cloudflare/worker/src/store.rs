@@ -976,12 +976,14 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .rows
                     .into_iter()
                     .map(|r| -> Result<Value> {
+                        let fp = r.col(1)?.as_str()?;
                         Ok(json!({
                             "id": r.col(0)?.as_str()?,
-                            "fingerprint": r.col(1)?.as_str()?,
+                            "fingerprint": fp,
                             "human": r.col(2)?.as_bool()?,
                             "capability": r.col(3)?.as_str()?,
                             "status": r.col(4)?.as_str()?,
+                            "revoked": fp.starts_with("revoked:"),
                         }))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1035,31 +1037,69 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 )?;
                 Ok(json!({"ok": true}))
             }
-            Dm { peer } => {
+            Dm { peer, e2ee } => {
                 self.person()?;
                 valid_id(&peer)?;
                 ensure!(peer != me && !self.blocked(&peer)?, "DM unavailable");
+                let peer_active = self
+                    .db
+                    .exec(
+                        "SELECT fingerprint NOT LIKE 'revoked:%' FROM actors WHERE id=?1",
+                        &[SqlVal::from(peer.as_str())],
+                    )?
+                    .optional()
+                    .and_then(|r| r.col(0).ok().and_then(|v| v.as_bool().ok()));
+                ensure!(peer_active == Some(true), "identity not found or revoked");
                 let mut pair = [me, peer.as_str()];
                 pair.sort();
                 let room = format!("dm:{}:{}", pair[0], pair[1]);
-                self.db.exec(
-                    "INSERT OR IGNORE INTO rooms(id,owner,direct) VALUES(?1,?2,1)",
-                    &[SqlVal::from(room.as_str()), SqlVal::from(me)],
-                )?;
+                let existing_e2ee = self
+                    .db
+                    .exec(
+                        "SELECT e2ee FROM rooms WHERE id=?1",
+                        &[SqlVal::from(room.as_str())],
+                    )?
+                    .optional()
+                    .and_then(|r| r.col(0).ok().and_then(|v| v.as_bool().ok()));
+                let effective_e2ee = match existing_e2ee {
+                    Some(false) if e2ee => bail!("direct message room already exists without E2EE"),
+                    Some(existing) => existing,
+                    None => {
+                        self.db.exec(
+                            "INSERT INTO rooms(id,owner,direct,e2ee) VALUES(?1,?2,1,?3)",
+                            &[
+                                SqlVal::from(room.as_str()),
+                                SqlVal::from(me),
+                                SqlVal::from(e2ee),
+                            ],
+                        )?;
+                        e2ee
+                    }
+                };
                 for who in pair {
                     self.db.exec(
                         "INSERT OR IGNORE INTO members VALUES(?1,?2,'writer')",
                         &[SqlVal::from(room.as_str()), SqlVal::from(who)],
                     )?;
                 }
-                Ok(json!({"room": room}))
+                Ok(json!({"room": room, "e2ee": effective_e2ee}))
             }
             Invite { room, peer } => {
                 self.owner(&room)?;
+                valid_id(&peer)?;
                 ensure!(
                     !self.blocked(&peer)? && !room.contains(':'),
                     "invitation denied"
                 );
+                let peer_active = self
+                    .db
+                    .exec(
+                        "SELECT fingerprint NOT LIKE 'revoked:%' FROM actors WHERE id=?1",
+                        &[SqlVal::from(peer.as_str())],
+                    )?
+                    .optional()
+                    .and_then(|r| r.col(0).ok().and_then(|v| v.as_bool().ok()));
+                ensure!(peer_active == Some(true), "identity not found or revoked");
                 self.db.exec(
                     "INSERT INTO members VALUES(?1,?2,'invited')",
                     &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
@@ -2322,5 +2362,61 @@ mod tests {
             now + 13,
         );
         assert_eq!(keys_after["result"]["epoch"], 2);
+
+        // Revoked Alice cannot be re-invited or DMed, and is flagged revoked in roster.
+        let (reinvite, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Invite {
+                room: "vault".into(),
+                peer: "alice".into(),
+            },
+            now + 14,
+        );
+        assert!(reinvite.get("error").is_some());
+        let (dm_revoked, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Dm {
+                peer: "alice".into(),
+                e2ee: true,
+            },
+            now + 15,
+        );
+        assert!(dm_revoked.get("error").is_some());
+
+        // Active human Bob can open an E2EE DM cleanly.
+        let bob = Identity::generate();
+        let (reg_bob, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Register {
+                id: "bob".into(),
+                fingerprint: bob.public().fingerprint(),
+                human: true,
+                capability: "chat".into(),
+            },
+            now + 16,
+        );
+        assert_eq!(reg_bob["result"]["ok"], true);
+        let (e2ee_dm, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Dm {
+                peer: "bob".into(),
+                e2ee: true,
+            },
+            now + 17,
+        );
+        assert_eq!(e2ee_dm["result"]["room"], "dm:admin:bob");
+        assert_eq!(e2ee_dm["result"]["e2ee"], true);
     }
 }

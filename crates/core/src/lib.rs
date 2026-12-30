@@ -454,12 +454,15 @@ impl ContextTx<'_> {
                 )?;
                 let rows = q
                     .query_map(params![self.at - 90, query], |r| {
+                        let fp: String = r.get(1)?;
+                        let revoked = fp.starts_with("revoked:");
                         Ok(json!({
                             "id": r.get::<_, String>(0)?,
-                            "fingerprint": r.get::<_, String>(1)?,
+                            "fingerprint": fp,
                             "human": r.get::<_, bool>(2)?,
                             "capability": r.get::<_, String>(3)?,
-                            "status": r.get::<_, String>(4)?
+                            "status": r.get::<_, String>(4)?,
+                            "revoked": revoked
                         }))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -497,28 +500,56 @@ impl ContextTx<'_> {
                 db.prepare_cached("INSERT INTO members VALUES(?1,?2,'writer')")?
                     .execute(params![room, me])?;
             }
-            Dm { peer } => {
+            Dm { peer, e2ee } => {
                 self.person()?;
                 valid_id(&peer)?;
                 ensure!(peer != me && !self.blocked(&peer)?, "DM unavailable");
+                let peer_active: Option<bool> = db
+                    .prepare_cached(
+                        "SELECT fingerprint NOT LIKE 'revoked:%' FROM actors WHERE id=?1",
+                    )?
+                    .query_row([&peer], |r| r.get(0))
+                    .optional()?;
+                ensure!(peer_active == Some(true), "identity not found or revoked");
                 let mut pair = [me, peer.as_str()];
                 pair.sort();
                 let room = format!("dm:{}:{}", pair[0], pair[1]);
-                db.prepare_cached("INSERT OR IGNORE INTO rooms(id,owner,direct) VALUES(?1,?2,1)")?
-                    .execute(params![room, me])?;
+                let existing_e2ee: Option<bool> = db
+                    .prepare_cached("SELECT e2ee FROM rooms WHERE id=?1")?
+                    .query_row([&room], |r| r.get(0))
+                    .optional()?;
+                let effective_e2ee = match existing_e2ee {
+                    Some(false) if e2ee => bail!("direct message room already exists without E2EE"),
+                    Some(existing) => existing,
+                    None => {
+                        db.prepare_cached(
+                            "INSERT INTO rooms(id,owner,direct,e2ee) VALUES(?1,?2,1,?3)",
+                        )?
+                        .execute(params![room, me, e2ee])?;
+                        e2ee
+                    }
+                };
                 let mut add =
                     db.prepare_cached("INSERT OR IGNORE INTO members VALUES(?1,?2,'writer')")?;
                 for who in pair {
                     add.execute(params![room, who])?;
                 }
-                return Ok(json!({"room": room}));
+                return Ok(json!({"room": room, "e2ee": effective_e2ee}));
             }
             Invite { room, peer } => {
                 self.owner(&room)?;
+                valid_id(&peer)?;
                 ensure!(
                     !self.blocked(&peer)? && !room.contains(':'),
                     "invitation denied"
                 );
+                let peer_active: Option<bool> = db
+                    .prepare_cached(
+                        "SELECT fingerprint NOT LIKE 'revoked:%' FROM actors WHERE id=?1",
+                    )?
+                    .query_row([&peer], |r| r.get(0))
+                    .optional()?;
+                ensure!(peer_active == Some(true), "identity not found or revoked");
                 db.prepare_cached("INSERT INTO members VALUES(?1,?2,'invited')")?
                     .execute(params![room, peer])?;
             }
