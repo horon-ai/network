@@ -99,6 +99,12 @@ impl ContextTx<'_> {
             }
             RevokeSkill { agent, digest } => {
                 self.admin()?;
+                valid_id(&agent)?;
+                valid_hash(
+                    digest
+                        .strip_prefix("sha256:")
+                        .context("expected sha256 digest")?,
+                )?;
                 db.prepare_cached("DELETE FROM installed WHERE actor=?1 AND digest=?2")?
                     .execute(params![agent, digest])?;
                 Ok(json!({"revoked": digest}))

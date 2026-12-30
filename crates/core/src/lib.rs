@@ -412,7 +412,7 @@ impl ContextTx<'_> {
                 )?
                 .execute([&id])?;
                 db.prepare_cached(
-                    "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1)",
+                    "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1 AND role!='invited')",
                 )?
                 .execute([id])?;
             }
@@ -431,7 +431,7 @@ impl ContextTx<'_> {
                 );
                 let rooms_rotated = db
                     .prepare_cached(
-                        "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1)",
+                        "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1 AND role!='invited')",
                     )?
                     .execute([&id])?;
                 db.prepare_cached("DELETE FROM members WHERE actor=?1")?
@@ -590,6 +590,7 @@ impl ContextTx<'_> {
                 .execute(params![peer, room])?;
             }
             Filter { peer, mode } => {
+                valid_id(&peer)?;
                 ensure!(
                     matches!(mode.as_str(), "mute" | "block" | "allow") && peer != me,
                     "choose a different peer and mute, block or allow"

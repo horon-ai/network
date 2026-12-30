@@ -702,6 +702,16 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
         )
         .is_err()
     );
+    assert!(
+        send_req(
+            &mut db,
+            &admin,
+            "admin",
+            202,
+            json!({"op":"publish_key","room":"vault","epoch":1,"recipient":"admin","wrapped":{"kem":"","sealed":""}})
+        )
+        .is_err()
+    );
     send_req(
         &mut db,
         &admin,
@@ -764,6 +774,15 @@ fn e2ee_room_rejects_plaintext_and_enforces_owner_key_publishing() {
 #[test]
 fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_skills() {
     let (_dir, mut db) = room(2);
+    // Pending invitation to a second room that bot0 never joined must not force an epoch rotation.
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r2"})).unwrap();
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"invite","room":"r2","peer":"bot0"}),
+    )
+    .unwrap();
     // Cannot revoke admin, and non-admins cannot revoke anyone.
     assert!(call(&mut db, "admin", 101, json!({"op":"revoke","id":"admin"})).is_err());
     assert!(call(&mut db, "bot0", 101, json!({"op":"revoke","id":"bot1"})).is_err());
@@ -772,6 +791,24 @@ fn revoke_blocks_authentication_removes_memberships_rotates_epochs_and_clears_sk
     let revoked = call(&mut db, "admin", 103, json!({"op":"revoke","id":"bot0"})).unwrap();
     assert_eq!(revoked["revoked"], "bot0");
     assert_eq!(revoked["rooms_rotated"], 1);
+    let r2_keys = call(&mut db, "admin", 103, json!({"op":"keys","room":"r2"})).unwrap();
+    assert_eq!(r2_keys["epoch"], 1);
+    assert!(
+        !r2_keys["members"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["id"] == "bot0")
+    );
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            103,
+            json!({"op":"revoke_skill","agent":"bot1","digest":"not-a-digest"})
+        )
+        .is_err()
+    );
 
     // Revoked actor can no longer authenticate or finish its previously open permit.
     assert!(call(&mut db, "bot0", 104, json!({"op":"rooms"})).is_err());
