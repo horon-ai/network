@@ -329,170 +329,119 @@ impl Client {
     ///   (such as right after creation, member removal, or rekey) and wraps it with X-Wing +
     ///   ML-DSA-65 for every active member whose verified public key is available.
     pub async fn sync_room_keys(&self, room: &str) -> Result<Value> {
-        let _sync_guard = self.sync_lock.lock().await;
-        let info = self
-            .raw_call(Action::Keys {
-                room: room.to_owned(),
-            })
-            .await?;
-        let e2ee = info["e2ee"].as_bool().unwrap_or(false);
-        let current_epoch = info["epoch"].as_i64().unwrap_or(1);
-        {
-            let mut cache = self.e2ee.lock().await;
-            cache.room_mode.insert(room.to_owned(), e2ee);
-            cache.room_epoch.insert(room.to_owned(), current_epoch);
-        }
-        if !e2ee {
-            return Ok(json!({
-                "room": room,
-                "e2ee": false,
-                "epoch": current_epoch,
-                "published": 0
-            }));
-        }
-
-        let owner = info["owner"].as_str().context("missing room owner")?;
-        let owner_fp = info["owner_fingerprint"]
-            .as_str()
-            .context("missing room owner fingerprint")?;
-
-        let mut loaded = 0usize;
-        {
-            let mut cache = self.e2ee.lock().await;
-            if cache.room_owner_fp.get(room).map(String::as_str) != Some(owner_fp) {
-                cache.keys.remove(room);
-                cache.unavailable_past_epochs.remove(room);
-                cache
-                    .room_owner_fp
-                    .insert(room.to_owned(), owner_fp.to_owned());
-            }
-            if let Some(entries) = info["wrapped_keys"].as_array() {
-                for entry in entries {
-                    let epoch = entry["epoch"].as_i64().context("missing key epoch")?;
-                    if cache
-                        .keys
-                        .get(room)
-                        .is_some_and(|epochs| epochs.contains_key(&epoch))
-                    {
-                        loaded += 1;
-                        continue;
-                    }
-                    let wrapped: WrappedRoomKey = serde_json::from_value(entry["wrapped"].clone())
-                        .map_err(|_| {
-                            anyhow::Error::new(Rejected("invalid wrapped room key".into()))
-                        })?;
-                    let (sender_pub, key) = unwrap_room_key(&self.identity, room, epoch, &wrapped)
-                        .map_err(|_| {
-                            anyhow::Error::new(Rejected(
-                                "wrapped room key failed cryptographic verification".into(),
-                            ))
-                        })?;
-                    ensure!(
-                        sender_pub.fingerprint() == owner_fp,
-                        Rejected("wrapped room key was not signed by the room owner".into())
-                    );
-                    cache
-                        .keys
-                        .entry(room.to_owned())
-                        .or_default()
-                        .insert(epoch, key);
-                    if let Some(unavail) = cache.unavailable_past_epochs.get_mut(room) {
-                        unavail.remove(&epoch);
-                    }
-                    loaded += 1;
-                }
-            }
-        }
-
-        if self.actor != owner {
-            return Ok(json!({
-                "room": room,
-                "e2ee": true,
-                "epoch": current_epoch,
-                "keys_loaded": loaded
-            }));
-        }
-
-        // Room owner persists its own wrapped epoch key FIRST before distributing to any other
-        // member, preventing split-brain keys if a crash or network drop interrupts sync mid-way.
-        let owner_has_key_on_relay = info["members"].as_array().is_some_and(|members| {
-            members.iter().any(|m| {
-                m["id"].as_str() == Some(self.actor.as_str())
-                    && m["has_current_key"].as_bool() == Some(true)
-            })
-        });
-        let epoch_key = {
-            let cache = self.e2ee.lock().await;
-            if let Some(existing) = cache
-                .keys
-                .get(room)
-                .and_then(|epochs| epochs.get(&current_epoch))
+        Box::pin(async move {
+            let _sync_guard = self.sync_lock.lock().await;
+            let info = self
+                .raw_call(Action::Keys {
+                    room: room.to_owned(),
+                })
+                .await?;
+            let e2ee = info["e2ee"].as_bool().unwrap_or(false);
+            let current_epoch = info["epoch"].as_i64().unwrap_or(1);
             {
-                Zeroizing::new(**existing)
-            } else {
-                Zeroizing::new(random_key())
+                let mut cache = self.e2ee.lock().await;
+                cache.room_mode.insert(room.to_owned(), e2ee);
+                cache.room_epoch.insert(room.to_owned(), current_epoch);
             }
-        };
+            if !e2ee {
+                return Ok(json!({
+                    "room": room,
+                    "e2ee": false,
+                    "epoch": current_epoch,
+                    "published": 0
+                }));
+            }
 
-        let mut published = 0usize;
-        if !owner_has_key_on_relay {
-            let wrapped_self = wrap_room_key(
-                &self.identity,
-                &self.identity.public(),
-                room,
-                current_epoch,
-                &epoch_key,
-            )?;
-            self.raw_call(Action::PublishKey {
-                room: room.to_owned(),
-                epoch: current_epoch,
-                recipient: self.actor.clone(),
-                wrapped: serde_json::to_value(&wrapped_self)?,
-            })
-            .await?;
-            self.e2ee
-                .lock()
-                .await
-                .keys
-                .entry(room.to_owned())
-                .or_default()
-                .insert(current_epoch, Zeroizing::new(*epoch_key));
-            published += 1;
-        }
+            let owner = info["owner"].as_str().context("missing room owner")?;
+            let owner_fp = info["owner_fingerprint"]
+                .as_str()
+                .context("missing room owner fingerprint")?;
 
-        let mut pending_members = Vec::new();
-        if let Some(members) = info["members"].as_array() {
-            for member in members {
-                let role = member["role"].as_str().unwrap_or("");
-                let member_id = member["id"].as_str().context("missing member id")?;
-                if member_id == self.actor
-                    || role == "invited"
-                    || member["has_current_key"].as_bool() == Some(true)
+            let mut loaded = 0usize;
+            {
+                let mut cache = self.e2ee.lock().await;
+                if cache.room_owner_fp.get(room).map(String::as_str) != Some(owner_fp) {
+                    cache.keys.remove(room);
+                    cache.unavailable_past_epochs.remove(room);
+                    cache
+                        .room_owner_fp
+                        .insert(room.to_owned(), owner_fp.to_owned());
+                }
+                if let Some(entries) = info["wrapped_keys"].as_array() {
+                    for entry in entries {
+                        let epoch = entry["epoch"].as_i64().context("missing key epoch")?;
+                        if cache
+                            .keys
+                            .get(room)
+                            .is_some_and(|epochs| epochs.contains_key(&epoch))
+                        {
+                            loaded += 1;
+                            continue;
+                        }
+                        let wrapped: WrappedRoomKey =
+                            serde_json::from_value(entry["wrapped"].clone()).map_err(|_| {
+                                anyhow::Error::new(Rejected("invalid wrapped room key".into()))
+                            })?;
+                        let (sender_pub, key) =
+                            unwrap_room_key(&self.identity, room, epoch, &wrapped).map_err(
+                                |_| {
+                                    anyhow::Error::new(Rejected(
+                                        "wrapped room key failed cryptographic verification".into(),
+                                    ))
+                                },
+                            )?;
+                        ensure!(
+                            sender_pub.fingerprint() == owner_fp,
+                            Rejected("wrapped room key was not signed by the room owner".into())
+                        );
+                        cache
+                            .keys
+                            .entry(room.to_owned())
+                            .or_default()
+                            .insert(epoch, key);
+                        if let Some(unavail) = cache.unavailable_past_epochs.get_mut(room) {
+                            unavail.remove(&epoch);
+                        }
+                        loaded += 1;
+                    }
+                }
+            }
+
+            if self.actor != owner {
+                return Ok(json!({
+                    "room": room,
+                    "e2ee": true,
+                    "epoch": current_epoch,
+                    "keys_loaded": loaded
+                }));
+            }
+
+            // Room owner persists its own wrapped epoch key FIRST before distributing to any other
+            // member, preventing split-brain keys if a crash or network drop interrupts sync mid-way.
+            let owner_has_key_on_relay = info["members"].as_array().is_some_and(|members| {
+                members.iter().any(|m| {
+                    m["id"].as_str() == Some(self.actor.as_str())
+                        && m["has_current_key"].as_bool() == Some(true)
+                })
+            });
+            let epoch_key = {
+                let cache = self.e2ee.lock().await;
+                if let Some(existing) = cache
+                    .keys
+                    .get(room)
+                    .and_then(|epochs| epochs.get(&current_epoch))
                 {
-                    continue;
+                    Zeroizing::new(**existing)
+                } else {
+                    Zeroizing::new(random_key())
                 }
-                let expected_fp = member["fingerprint"]
-                    .as_str()
-                    .context("missing member fingerprint")?;
-                if member["public"].is_null() {
-                    pending_members.push(member_id.to_owned());
-                    continue;
-                }
-                let recipient_pub: Public = serde_json::from_value(member["public"].clone())
-                    .map_err(|_| {
-                        anyhow::Error::new(Rejected(format!(
-                            "member '{member_id}' has an invalid public key"
-                        )))
-                    })?;
-                ensure!(
-                    recipient_pub.fingerprint() == expected_fp,
-                    Rejected(format!(
-                        "member '{member_id}' public key does not match pinned fingerprint"
-                    ))
-                );
-                let wrapped = wrap_room_key(
+            };
+
+            let mut published = 0usize;
+            if !owner_has_key_on_relay {
+                let wrapped_self = wrap_room_key(
                     &self.identity,
-                    &recipient_pub,
+                    &self.identity.public(),
                     room,
                     current_epoch,
                     &epoch_key,
@@ -500,21 +449,77 @@ impl Client {
                 self.raw_call(Action::PublishKey {
                     room: room.to_owned(),
                     epoch: current_epoch,
-                    recipient: member_id.to_owned(),
-                    wrapped: serde_json::to_value(&wrapped)?,
+                    recipient: self.actor.clone(),
+                    wrapped: serde_json::to_value(&wrapped_self)?,
                 })
                 .await?;
+                self.e2ee
+                    .lock()
+                    .await
+                    .keys
+                    .entry(room.to_owned())
+                    .or_default()
+                    .insert(current_epoch, Zeroizing::new(*epoch_key));
                 published += 1;
             }
-        }
 
-        Ok(json!({
-            "room": room,
-            "e2ee": true,
-            "epoch": current_epoch,
-            "published": published,
-            "pending_members": pending_members
-        }))
+            let mut pending_members = Vec::new();
+            if let Some(members) = info["members"].as_array() {
+                for member in members {
+                    let role = member["role"].as_str().unwrap_or("");
+                    let member_id = member["id"].as_str().context("missing member id")?;
+                    if member_id == self.actor
+                        || role == "invited"
+                        || member["has_current_key"].as_bool() == Some(true)
+                    {
+                        continue;
+                    }
+                    let expected_fp = member["fingerprint"]
+                        .as_str()
+                        .context("missing member fingerprint")?;
+                    if member["public"].is_null() {
+                        pending_members.push(member_id.to_owned());
+                        continue;
+                    }
+                    let recipient_pub: Public = serde_json::from_value(member["public"].clone())
+                        .map_err(|_| {
+                            anyhow::Error::new(Rejected(format!(
+                                "member '{member_id}' has an invalid public key"
+                            )))
+                        })?;
+                    ensure!(
+                        recipient_pub.fingerprint() == expected_fp,
+                        Rejected(format!(
+                            "member '{member_id}' public key does not match pinned fingerprint"
+                        ))
+                    );
+                    let wrapped = wrap_room_key(
+                        &self.identity,
+                        &recipient_pub,
+                        room,
+                        current_epoch,
+                        &epoch_key,
+                    )?;
+                    self.raw_call(Action::PublishKey {
+                        room: room.to_owned(),
+                        epoch: current_epoch,
+                        recipient: member_id.to_owned(),
+                        wrapped: serde_json::to_value(&wrapped)?,
+                    })
+                    .await?;
+                    published += 1;
+                }
+            }
+
+            Ok(json!({
+                "room": room,
+                "e2ee": true,
+                "epoch": current_epoch,
+                "published": published,
+                "pending_members": pending_members
+            }))
+        })
+        .await
     }
 
     /// Synchronizes room keys and reports whether this client can encrypt messages for `room`'s
@@ -564,8 +569,9 @@ impl Client {
     }
 
     pub async fn call(&self, action: Action) -> Result<Value> {
-        match action {
-            Action::Create { ref room, e2ee, .. } => {
+        Box::pin(async move {
+            match action {
+                Action::Create { ref room, e2ee, .. } => {
                 let room_name = room.clone();
                 let out = self.raw_call(action).await?;
                 self.e2ee
@@ -1005,45 +1011,51 @@ impl Client {
             }
             other => self.raw_call(other).await,
         }
+        })
+        .await
     }
 
     async fn raw_call(&self, mut action: Action) -> Result<Value> {
-        if let Action::Send { id, .. } = &mut action {
-            id.get_or_insert_with(random_id);
-        }
-        let retry_delays: &[u64] = if is_idempotent_for_retry(&action) {
-            HANDOVER_RETRY_DELAYS_MS
-        } else {
-            &[]
-        };
-        let mut delays = retry_delays.iter().copied();
-        loop {
-            let plain = Zeroizing::new(serde_json::to_vec(&Request {
-                actor: self.actor.clone(),
-                nonce: random_id(),
-                time: now(),
-                action: action.clone(),
-            })?);
-            let (packet, session) = request(&self.identity, &self.relay, &plain)?;
-            let payload = serde_json::to_vec(&packet)?;
-            ensure!(
-                payload.len() <= MAX_PACKET,
-                Rejected("request exceeds relay frame limit".into())
-            );
-            let exchanged = timeout(Duration::from_secs(15), self.exchange(payload, session)).await;
-            match exchanged {
-                Ok(Ok(decoded)) => return decoded,
-                Ok(Err(err)) => {
-                    if let Some(delay_ms) = delays.next() {
-                        let _ = err;
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        continue;
-                    }
-                    return Err(err);
-                }
-                Err(elapsed) => return Err(elapsed.into()),
+        Box::pin(async move {
+            if let Action::Send { id, .. } = &mut action {
+                id.get_or_insert_with(random_id);
             }
-        }
+            let retry_delays: &[u64] = if is_idempotent_for_retry(&action) {
+                HANDOVER_RETRY_DELAYS_MS
+            } else {
+                &[]
+            };
+            let mut delays = retry_delays.iter().copied();
+            loop {
+                let plain = Zeroizing::new(serde_json::to_vec(&Request {
+                    actor: self.actor.clone(),
+                    nonce: random_id(),
+                    time: now(),
+                    action: action.clone(),
+                })?);
+                let (packet, session) = request(&self.identity, &self.relay, &plain)?;
+                let payload = serde_json::to_vec(&packet)?;
+                ensure!(
+                    payload.len() <= MAX_PACKET,
+                    Rejected("request exceeds relay frame limit".into())
+                );
+                let exchanged =
+                    timeout(Duration::from_secs(15), self.exchange(payload, session)).await;
+                match exchanged {
+                    Ok(Ok(decoded)) => return decoded,
+                    Ok(Err(err)) => {
+                        if let Some(delay_ms) = delays.next() {
+                            let _ = err;
+                            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                            continue;
+                        }
+                        return Err(err);
+                    }
+                    Err(elapsed) => return Err(elapsed.into()),
+                }
+            }
+        })
+        .await
     }
     fn decode_reply(session: horon_network_crypto::Session, response: Vec<u8>) -> Result<Value> {
         let mut response = Zeroizing::new(response);
@@ -1062,93 +1074,96 @@ impl Client {
         payload: Vec<u8>,
         session: horon_network_crypto::Session,
     ) -> Result<Result<Value>> {
-        match &self.transport {
-            Transport::Ws {
-                ws_url,
-                tls,
-                proxy,
-                conn,
-            } => {
-                let mut guard = conn.lock().await;
-                let reusable = match guard.take() {
-                    Some(mut cached) if cached.last_used.elapsed() < WS_IDLE_REUSE => {
-                        if cached.stream.next().now_or_never().is_none() {
-                            Some(cached.stream)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                let mut ws = match reusable {
-                    Some(stream) => stream,
-                    None => {
-                        let config = WebSocketConfig::default()
-                            .max_frame_size(Some(MAX_REPLY))
-                            .max_message_size(Some(MAX_REPLY));
-                        net::connect_websocket_with_parts(
-                            ws_url,
-                            config,
-                            tls.clone(),
-                            proxy.as_ref(),
-                            CONNECT_TIMEOUT,
-                        )
-                        .await?
-                    }
-                };
-                ws.send(Message::Binary(payload.into())).await?;
-                let mut control_frames = 0u8;
-                while let Some(m) = ws.next().await {
-                    match m? {
-                        Message::Binary(bytes) => {
-                            ensure!(bytes.len() <= MAX_REPLY, "reply exceeds limit");
-                            // Validate and decrypt while still holding `guard` so a corrupt,
-                            // incomplete, or error-closing socket is never re-cached or handed
-                            // to a concurrent caller waiting on `conn.lock()`.
-                            let decoded = Self::decode_reply(session, bytes.to_vec());
-                            if decoded.is_ok() {
-                                *guard = Some(Box::new(WsConn {
-                                    stream: ws,
-                                    last_used: Instant::now(),
-                                }));
+        Box::pin(async move {
+            match &self.transport {
+                Transport::Ws {
+                    ws_url,
+                    tls,
+                    proxy,
+                    conn,
+                } => {
+                    let mut guard = conn.lock().await;
+                    let reusable = match guard.take() {
+                        Some(mut cached) if cached.last_used.elapsed() < WS_IDLE_REUSE => {
+                            if cached.stream.next().now_or_never().is_none() {
+                                Some(cached.stream)
+                            } else {
+                                None
                             }
-                            return Ok(decoded);
                         }
-                        Message::Ping(_) | Message::Pong(_) => {
-                            control_frames = control_frames.saturating_add(1);
-                            ensure!(
-                                control_frames <= 16,
-                                "relay sent excessive control frames before reply"
-                            );
-                            continue;
+                        _ => None,
+                    };
+                    let mut ws = match reusable {
+                        Some(stream) => stream,
+                        None => {
+                            let config = WebSocketConfig::default()
+                                .max_frame_size(Some(MAX_REPLY))
+                                .max_message_size(Some(MAX_REPLY));
+                            net::connect_websocket_with_parts(
+                                ws_url,
+                                config,
+                                tls.clone(),
+                                proxy.as_ref(),
+                                CONNECT_TIMEOUT,
+                            )
+                            .await?
                         }
-                        Message::Close(_) => bail!("relay closed session during restart"),
-                        _ => bail!("expected sealed binary frame"),
+                    };
+                    ws.send(Message::Binary(payload.into())).await?;
+                    let mut control_frames = 0u8;
+                    while let Some(m) = ws.next().await {
+                        match m? {
+                            Message::Binary(bytes) => {
+                                ensure!(bytes.len() <= MAX_REPLY, "reply exceeds limit");
+                                // Validate and decrypt while still holding `guard` so a corrupt,
+                                // incomplete, or error-closing socket is never re-cached or handed
+                                // to a concurrent caller waiting on `conn.lock()`.
+                                let decoded = Self::decode_reply(session, bytes.to_vec());
+                                if decoded.is_ok() {
+                                    *guard = Some(Box::new(WsConn {
+                                        stream: ws,
+                                        last_used: Instant::now(),
+                                    }));
+                                }
+                                return Ok(decoded);
+                            }
+                            Message::Ping(_) | Message::Pong(_) => {
+                                control_frames = control_frames.saturating_add(1);
+                                ensure!(
+                                    control_frames <= 16,
+                                    "relay sent excessive control frames before reply"
+                                );
+                                continue;
+                            }
+                            Message::Close(_) => bail!("relay closed session during restart"),
+                            _ => bail!("expected sealed binary frame"),
+                        }
                     }
+                    bail!("connection closed before reply");
                 }
-                bail!("connection closed before reply");
+                Transport::Http { rpc_url, http } => {
+                    let mut res = http
+                        .post(rpc_url)
+                        .header("Content-Type", "application/json")
+                        .body(payload)
+                        .send()
+                        .await?
+                        .error_for_status()?;
+                    if let Some(len) = res.content_length() {
+                        ensure!(len <= MAX_REPLY as u64, "reply exceeds limit");
+                    }
+                    let hint = res
+                        .content_length()
+                        .map_or(0, |len| (len as usize).min(MAX_REPLY));
+                    let mut out = Vec::with_capacity(hint);
+                    while let Some(chunk) = res.chunk().await? {
+                        ensure!(out.len() + chunk.len() <= MAX_REPLY, "reply exceeds limit");
+                        out.extend_from_slice(&chunk);
+                    }
+                    Ok(Self::decode_reply(session, out))
+                }
             }
-            Transport::Http { rpc_url, http } => {
-                let mut res = http
-                    .post(rpc_url)
-                    .header("Content-Type", "application/json")
-                    .body(payload)
-                    .send()
-                    .await?
-                    .error_for_status()?;
-                if let Some(len) = res.content_length() {
-                    ensure!(len <= MAX_REPLY as u64, "reply exceeds limit");
-                }
-                let hint = res
-                    .content_length()
-                    .map_or(0, |len| (len as usize).min(MAX_REPLY));
-                let mut out = Vec::with_capacity(hint);
-                while let Some(chunk) = res.chunk().await? {
-                    ensure!(out.len() + chunk.len() <= MAX_REPLY, "reply exceeds limit");
-                    out.extend_from_slice(&chunk);
-                }
-                Ok(Self::decode_reply(session, out))
-            }
-        }
+        })
+        .await
     }
 }

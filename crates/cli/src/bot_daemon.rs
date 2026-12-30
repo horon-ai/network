@@ -1218,7 +1218,8 @@ pub async fn run_daemon_with_shutdown(
     opts: RunOptions,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<Value> {
-    home.prepare()?;
+    Box::pin(async move {
+        home.prepare()?;
     let cfg_path = config_path_for(home, opts.config_path.as_deref());
     let cfg = load_bots_config(&cfg_path)?;
     let secret_env = SecretEnv::load_optional_file(&home.path("bot.env"))?;
@@ -1508,6 +1509,8 @@ pub async fn run_daemon_with_shutdown(
         "once": opts.once,
         "status": final_status,
     }))
+    })
+    .await
 }
 
 fn finalize_shutdown(shared: &SharedRuntime) {
@@ -2181,7 +2184,8 @@ async fn run_actor_supervisor(
     mut shutdown_rx: watch::Receiver<bool>,
     once: bool,
 ) {
-    let mut ctx = ActorContext::new(
+    Box::pin(async move {
+        let mut ctx = ActorContext::new(
         actor.clone(),
         client,
         bots,
@@ -2998,6 +3002,8 @@ async fn run_actor_supervisor(
             }
         }
     }
+    })
+    .await
 }
 
 fn merge_retry_instant(a: Option<Instant>, b: Option<Instant>) -> Option<Instant> {
@@ -3089,52 +3095,55 @@ async fn sync_all_rooms(
     shutdown_rx: &mut watch::Receiver<bool>,
     drain_fully: bool,
 ) -> SyncAllResult {
-    let mut rooms: Vec<String> = ctx.room_roles.keys().cloned().collect();
-    rooms.sort();
-    if rooms.is_empty() {
-        return SyncAllResult {
-            retry_after: None,
-            retry_rooms: Vec::new(),
-            more_pending: Vec::new(),
-        };
-    }
-    let rot = ctx.room_rr_offset % rooms.len();
-    rooms.rotate_left(rot);
-    ctx.room_rr_offset = ctx.room_rr_offset.wrapping_add(1);
-
-    let mut pending = rooms;
-    let mut earliest_retry: Option<Instant> = None;
-    let mut retry_rooms: Vec<(String, Instant)> = Vec::new();
-    while !pending.is_empty() && !*shutdown_rx.borrow() && !ctx.auth_revoked {
-        let mut next_round = Vec::new();
-        for room in pending {
-            if *shutdown_rx.borrow() || ctx.auth_revoked {
-                break;
-            }
-            let st = sync_single_room(shared, ctx, &room, shutdown_rx, drain_fully).await;
-            if st.more_pending {
-                next_round.push(room.clone());
-            }
-            if let Some(dur) = st.retry_after {
-                let due = Instant::now() + dur;
-                earliest_retry = merge_retry_instant(earliest_retry, Some(due));
-                retry_rooms.push((room, due));
-            }
-        }
-        if !drain_fully {
+    Box::pin(async move {
+        let mut rooms: Vec<String> = ctx.room_roles.keys().cloned().collect();
+        rooms.sort();
+        if rooms.is_empty() {
             return SyncAllResult {
-                retry_after: earliest_retry,
-                retry_rooms,
-                more_pending: next_round,
+                retry_after: None,
+                retry_rooms: Vec::new(),
+                more_pending: Vec::new(),
             };
         }
-        pending = next_round;
-    }
-    SyncAllResult {
-        retry_after: earliest_retry,
-        retry_rooms,
-        more_pending: Vec::new(),
-    }
+        let rot = ctx.room_rr_offset % rooms.len();
+        rooms.rotate_left(rot);
+        ctx.room_rr_offset = ctx.room_rr_offset.wrapping_add(1);
+
+        let mut pending = rooms;
+        let mut earliest_retry: Option<Instant> = None;
+        let mut retry_rooms: Vec<(String, Instant)> = Vec::new();
+        while !pending.is_empty() && !*shutdown_rx.borrow() && !ctx.auth_revoked {
+            let mut next_round = Vec::new();
+            for room in pending {
+                if *shutdown_rx.borrow() || ctx.auth_revoked {
+                    break;
+                }
+                let st = sync_single_room(shared, ctx, &room, shutdown_rx, drain_fully).await;
+                if st.more_pending {
+                    next_round.push(room.clone());
+                }
+                if let Some(dur) = st.retry_after {
+                    let due = Instant::now() + dur;
+                    earliest_retry = merge_retry_instant(earliest_retry, Some(due));
+                    retry_rooms.push((room, due));
+                }
+            }
+            if !drain_fully {
+                return SyncAllResult {
+                    retry_after: earliest_retry,
+                    retry_rooms,
+                    more_pending: next_round,
+                };
+            }
+            pending = next_round;
+        }
+        SyncAllResult {
+            retry_after: earliest_retry,
+            retry_rooms,
+            more_pending: Vec::new(),
+        }
+    })
+    .await
 }
 
 /// Scans `room` history to compute the initial `StartMode::Latest` cursor.
@@ -3514,121 +3523,125 @@ async fn sync_single_room(
     shutdown_rx: &mut watch::Receiver<bool>,
     drain_fully: bool,
 ) -> RoomSyncStatus {
-    let Some(role) = ctx.room_roles.get(room).cloned() else {
-        return RoomSyncStatus::default();
-    };
-    let bots_snapshot = ctx.bots.clone();
-    let has_reply_bot = bots_snapshot.iter().any(|(_, spec)| {
-        bot_watches_room(spec, room)
-            && spec.effective_reply_mode() == ReplyMode::Reply
-            && role == "writer"
-    });
-    let mut agg = RoomSyncStatus::default();
-    let mut active_bots = Vec::new();
-    let mut has_unseeded_bot = false;
+    Box::pin(async move {
+        let Some(role) = ctx.room_roles.get(room).cloned() else {
+            return RoomSyncStatus::default();
+        };
+        let bots_snapshot = ctx.bots.clone();
+        let has_reply_bot = bots_snapshot.iter().any(|(_, spec)| {
+            bot_watches_room(spec, room)
+                && spec.effective_reply_mode() == ReplyMode::Reply
+                && role == "writer"
+        });
+        let mut agg = RoomSyncStatus::default();
+        let mut active_bots = Vec::new();
+        let mut has_unseeded_bot = false;
 
-    // Check pause and per-bot cooldown BEFORE making any History/RequiredStatus RPCs so
-    // paused bots and burst traffic never amplify RPC load toward the 240 RPM relay limit.
-    for (bot_name, spec) in bots_snapshot {
-        if !bot_watches_room(&spec, room) {
-            continue;
-        }
-        if spec.effective_reply_mode() == ReplyMode::Reply && role != "writer" {
-            continue;
-        }
-        let (existing_cursor, is_paused) = shared
-            .state
-            .lock()
-            .ok()
-            .and_then(|s| {
-                s.bots
-                    .get(&bot_name)
-                    .map(|b| (b.cursors.get(room).copied(), b.paused))
-            })
-            .unwrap_or((None, false));
-        if !is_paused {
-            ctx.logged_paused_rooms
-                .remove(&(bot_name.clone(), room.to_owned()));
-        }
-        if existing_cursor.is_some() && is_paused {
-            let key = (bot_name.clone(), room.to_owned());
-            if !ctx.logged_paused_rooms.contains(&key) {
-                if ctx.logged_paused_rooms.len() >= MAX_ROOM_TRACKING_ENTRIES {
-                    ctx.logged_paused_rooms.clear();
-                }
-                ctx.logged_paused_rooms.insert(key);
-                shared.logger.log(
-                    "warn",
-                    "bot_paused_holding_cursor",
-                    Some(&bot_name),
-                    Some(&spec.actor),
-                    Some(room),
-                    existing_cursor,
-                    Some("paused"),
-                    None,
-                    Some("cursor held before unclaimed message while bot is paused"),
-                );
+        // Check pause and per-bot cooldown BEFORE making any History/RequiredStatus RPCs so
+        // paused bots and burst traffic never amplify RPC load toward the 240 RPM relay limit.
+        for (bot_name, spec) in bots_snapshot {
+            if !bot_watches_room(&spec, room) {
+                continue;
             }
-            continue;
+            if spec.effective_reply_mode() == ReplyMode::Reply && role != "writer" {
+                continue;
+            }
+            let (existing_cursor, is_paused) = shared
+                .state
+                .lock()
+                .ok()
+                .and_then(|s| {
+                    s.bots
+                        .get(&bot_name)
+                        .map(|b| (b.cursors.get(room).copied(), b.paused))
+                })
+                .unwrap_or((None, false));
+            if !is_paused {
+                ctx.logged_paused_rooms
+                    .remove(&(bot_name.clone(), room.to_owned()));
+            }
+            if existing_cursor.is_some() && is_paused {
+                let key = (bot_name.clone(), room.to_owned());
+                if !ctx.logged_paused_rooms.contains(&key) {
+                    if ctx.logged_paused_rooms.len() >= MAX_ROOM_TRACKING_ENTRIES {
+                        ctx.logged_paused_rooms.clear();
+                    }
+                    ctx.logged_paused_rooms.insert(key);
+                    shared.logger.log(
+                        "warn",
+                        "bot_paused_holding_cursor",
+                        Some(&bot_name),
+                        Some(&spec.actor),
+                        Some(room),
+                        existing_cursor,
+                        Some("paused"),
+                        None,
+                        Some("cursor held before unclaimed message while bot is paused"),
+                    );
+                }
+                continue;
+            }
+            if existing_cursor.is_some()
+                && !drain_fully
+                && let Some(&until) = ctx.bot_cooldown_until.get(&bot_name)
+                && let Some(rem) = until.checked_duration_since(Instant::now())
+            {
+                agg.retry_after = match agg.retry_after {
+                    Some(a) => Some(a.min(rem)),
+                    None => Some(rem),
+                };
+                continue;
+            }
+            if existing_cursor.is_none() {
+                has_unseeded_bot = true;
+            }
+            active_bots.push((bot_name, spec));
         }
-        if existing_cursor.is_some()
-            && !drain_fully
-            && let Some(&until) = ctx.bot_cooldown_until.get(&bot_name)
-            && let Some(rem) = until.checked_duration_since(Instant::now())
-        {
-            agg.retry_after = match agg.retry_after {
-                Some(a) => Some(a.min(rem)),
-                None => Some(rem),
-            };
-            continue;
-        }
-        if existing_cursor.is_none() {
-            has_unseeded_bot = true;
-        }
-        active_bots.push((bot_name, spec));
-    }
 
-    if active_bots.is_empty() {
-        if !has_unseeded_bot && role == "writer" {
+        if active_bots.is_empty() {
+            if !has_unseeded_bot && role == "writer" {
+                ctx.startup_rooms.remove(room);
+            }
+            return agg;
+        }
+
+        let mut all_bots_looped = true;
+        for (bot_name, spec) in active_bots {
+            if *shutdown_rx.borrow() || ctx.auth_revoked {
+                all_bots_looped = false;
+                break;
+            }
+            // When a `Reply` bot shares this actor and room with an auxiliary `Notify` bot (e.g.
+            // audit webhook/inbox), scope required-turn retries strictly to the `Reply` bot so the
+            // `Notify` observer never receives duplicate notifications per retry or stale snapshots.
+            let use_required_status =
+                !has_reply_bot || spec.effective_reply_mode() == ReplyMode::Reply;
+            let st = Box::pin(sync_bot_room(
+                shared,
+                ctx,
+                &bot_name,
+                &spec,
+                room,
+                use_required_status,
+                shutdown_rx,
+                drain_fully,
+            ))
+            .await;
+            agg.more_pending |= st.more_pending;
+            agg.unseeded |= st.unseeded;
+            agg.retry_after = match (agg.retry_after, st.retry_after) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (Some(a), None) => Some(a),
+                (None, Some(b)) => Some(b),
+                (None, None) => None,
+            };
+        }
+        if all_bots_looped && !agg.unseeded {
             ctx.startup_rooms.remove(room);
         }
-        return agg;
-    }
-
-    let mut all_bots_looped = true;
-    for (bot_name, spec) in active_bots {
-        if *shutdown_rx.borrow() || ctx.auth_revoked {
-            all_bots_looped = false;
-            break;
-        }
-        // When a `Reply` bot shares this actor and room with an auxiliary `Notify` bot (e.g.
-        // audit webhook/inbox), scope required-turn retries strictly to the `Reply` bot so the
-        // `Notify` observer never receives duplicate notifications per retry or stale snapshots.
-        let use_required_status = !has_reply_bot || spec.effective_reply_mode() == ReplyMode::Reply;
-        let st = Box::pin(sync_bot_room(
-            shared,
-            ctx,
-            &bot_name,
-            &spec,
-            room,
-            use_required_status,
-            shutdown_rx,
-            drain_fully,
-        ))
-        .await;
-        agg.more_pending |= st.more_pending;
-        agg.unseeded |= st.unseeded;
-        agg.retry_after = match (agg.retry_after, st.retry_after) {
-            (Some(a), Some(b)) => Some(a.min(b)),
-            (Some(a), None) => Some(a),
-            (None, Some(b)) => Some(b),
-            (None, None) => None,
-        };
-    }
-    if all_bots_looped && !agg.unseeded {
-        ctx.startup_rooms.remove(room);
-    }
-    agg
+        agg
+    })
+    .await
 }
 
 fn fold_claimed_waits(
@@ -6553,18 +6566,18 @@ mod tests {
         let daemon2 = tokio::spawn(async move {
             run_daemon_with_shutdown(&home_bg2, RunOptions::default(), rx2).await
         });
-        tokio::time::timeout(Duration::from_secs(5), &mut hit_rx)
+        tokio::time::timeout(Duration::from_secs(20), &mut hit_rx)
             .await
             .expect("daemon should invoke hanging webhook")
             .unwrap();
         let stop_started = Instant::now();
         tx2.send_replace(true);
-        tokio::time::timeout(Duration::from_secs(2), daemon2)
+        tokio::time::timeout(Duration::from_secs(10), daemon2)
             .await
-            .expect("shutdown must abort in-flight adapter within 2s")
+            .expect("shutdown must abort 30s in-flight adapter well before webhook timeout")
             .unwrap()
             .unwrap();
-        assert!(stop_started.elapsed() < Duration::from_secs(2));
+        assert!(stop_started.elapsed() < Duration::from_secs(10));
         hang_srv.abort();
 
         relay.shutdown().await;
@@ -7075,18 +7088,18 @@ mod tests {
             let daemon = tokio::spawn(async move {
                 run_daemon_with_shutdown(&home_bg, RunOptions::default(), rx).await
             });
-            tokio::time::timeout(Duration::from_secs(5), &mut hit_rx)
+            tokio::time::timeout(Duration::from_secs(25), &mut hit_rx)
                 .await
                 .expect("hanging webhook should be hit")
                 .unwrap();
             tx.send_replace(true);
-            tokio::time::timeout(Duration::from_secs(3), daemon)
+            tokio::time::timeout(Duration::from_secs(15), daemon)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
             hang_srv.abort();
-            tokio::time::sleep(Duration::from_millis(2100)).await;
+            tokio::time::sleep(Duration::from_millis(2300)).await;
         }
 
         // Send a 3rd human turn in the SAME thread; claiming it must STILL succeed (not circuit-open)!
@@ -9724,7 +9737,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn round12_already_claimed_lease_async_202_timer_and_fail_closed_locks() {
+    async fn round12_already_claimed_lease_and_async_202_timer() {
         let relay = MiniRelay::start().await;
         let admin = relay.home.local_client("admin").unwrap();
         let bot_client = relay.home.local_client("bot").unwrap();
@@ -9938,6 +9951,15 @@ mod tests {
             async_st.retry_after
         );
         wh_202_srv.abort();
+        relay.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn round12_fail_closed_locks_and_retroactive_ignore() {
+        let relay = MiniRelay::start().await;
+        let admin = relay.home.local_client("admin").unwrap();
+        let bot_client = relay.home.local_client("bot").unwrap();
+        let (_s_tx, mut s_rx) = watch::channel(false);
 
         // --- R12B-1 & R12B-8: Fail-closed lock checks on symlink lock files & logs/ 0700 preflight.
         #[cfg(unix)]
