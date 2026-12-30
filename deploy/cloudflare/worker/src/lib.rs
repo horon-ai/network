@@ -1,5 +1,6 @@
 #![deny(unsafe_code)]
 
+pub mod events_wire;
 pub mod protocol;
 pub mod skill;
 pub mod sql_db;
