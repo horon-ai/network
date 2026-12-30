@@ -100,10 +100,14 @@ fn command(program: &str, workdir: &Path) -> Command {
     command.current_dir(workdir);
     for (name, _) in std::env::vars_os() {
         let lossy = name.to_string_lossy();
-        if lossy
-            .get(..14)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("HORON_NETWORK_"))
-        {
+        let blocked = ["HORON_NETWORK_", "HORON_RELAY_", "HORON_RELEASE_"]
+            .iter()
+            .any(|prefix| {
+                lossy
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+            });
+        if blocked {
             command.env_remove(name);
         }
     }
@@ -169,7 +173,9 @@ fn parse_omo_result(output: &Output) -> Result<(String, bool)> {
         {
             // The ID becomes a command argument.
             ensure!(
-                !session.starts_with('-')
+                !session.is_empty()
+                    && session.len() <= 128
+                    && !session.starts_with('-')
                     && session
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-'),
@@ -274,5 +280,9 @@ mod tests {
         );
         let option = r#"{"sessionId":"--all","success":true}"#;
         assert!(parse_omo_result(&output(option)).is_err());
+        let empty = r#"{"sessionId":"","success":true}"#;
+        assert!(parse_omo_result(&output(empty)).is_err());
+        let oversized = format!(r#"{{"sessionId":"{}","success":true}}"#, "a".repeat(129));
+        assert!(parse_omo_result(&output(&oversized)).is_err());
     }
 }

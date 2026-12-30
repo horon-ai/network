@@ -47,6 +47,10 @@ pub async fn adapter(
         .await?;
     let msg = &page[0];
     ensure!(msg["seq"] == parent, "parent missing or filtered");
+    ensure!(
+        msg["e2ee"] != true || msg["decrypted"] == true,
+        "parent message is end-to-end encrypted and cannot be decrypted; ask the room owner to run sync-keys"
+    );
     let prompt = msg["untrusted"]["text"].as_str().context("missing text")?;
     let permit = reserve(&client, room, parent, "reply").await?;
     let config = home.path("plugins.json");
@@ -97,7 +101,11 @@ pub async fn tool(
 async fn handle(home: &Home, client: &Client, name: &str, args: Value) -> Result<Value> {
     let s = |k: &str| args[k].as_str().context("missing string argument");
     let query = args["query"].as_str().map(String::from);
-    let parent = || args["parent"].as_i64().context("parent required");
+    let parent = || -> Result<i64> {
+        let p = args["parent"].as_i64().context("parent required")?;
+        ensure!(p > 0, "use a positive message sequence");
+        Ok(p)
+    };
     let action = match name {
         "rooms" => Action::Rooms,
         "agents" => Action::Agents { query },

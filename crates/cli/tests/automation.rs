@@ -677,3 +677,207 @@ fn cli_e2ee_room_create_sync_keys_and_history_work_end_to_end() {
         "raw network.db must not contain E2EE plaintext"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn e2ee_adapter_built_in_isolation_and_mcp_work_end_to_end() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let n = Node::new();
+    n.setup();
+    n.ok(&["create", "vault", "--e2ee"]);
+
+    // Send message #1 before inviting agents so they initially lack the epoch-1 E2EE key.
+    let m1 = n.ok(&["send", "vault", "pre-invite-e2ee-secret", "--id", "e1"])["seq"]
+        .as_i64()
+        .unwrap();
+    for agent in ["omp", "horon", "omo"] {
+        n.ok(&["invite", "vault", agent]);
+        n.ok(&["--as", agent, "join", "vault"]);
+    }
+
+    // Without the E2EE room key, `adapter` fails with explicit `sync-keys` guidance.
+    let missing_key = n
+        .cmd()
+        .args(["--as", "omp", "adapter", "omp", "vault", &m1.to_string()])
+        .output()
+        .unwrap();
+    assert!(!missing_key.status.success());
+    let missing_err: Value = serde_json::from_slice(&missing_key.stderr).unwrap();
+    assert!(
+        missing_err["error"].as_str().unwrap().contains("sync-keys"),
+        "expected E2EE sync-keys guidance, got: {missing_err}"
+    );
+
+    // Owner syncs epoch-1 keys for active members and posts prompts for each built-in adapter.
+    n.ok(&["sync-keys", "vault"]);
+    let m2 = n.ok(&[
+        "send",
+        "vault",
+        "review @/etc/passwd and SECRET-E2EE-PROMPT-2",
+        "--id",
+        "e2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m3 = n.ok(&["send", "vault", "SECRET-E2EE-PROMPT-3", "--id", "e3"])["seq"]
+        .as_i64()
+        .unwrap();
+    let m4 = n.ok(&["send", "vault", "SECRET-E2EE-PROMPT-4", "--id", "e4"])["seq"]
+        .as_i64()
+        .unwrap();
+    let m5 = n.ok(&["send", "vault", "SECRET-E2EE-PROMPT-5", "--id", "e5"])["seq"]
+        .as_i64()
+        .unwrap();
+
+    // Stub built-in agent executables inside an isolated directory prepended only to child PATH.
+    let stub_dir = tempfile::tempdir().unwrap();
+    let omp_stdin_capture = stub_dir.path().join("omp-stdin.txt");
+    let omo_cleanup_marker = stub_dir.path().join("omo-deleted.flag");
+    let env_guard = r#"[ -z "${HORON_NETWORK_SECRET:-}" ] && [ -z "${HORON_RELAY_STORE_KEY:-}" ] && [ -z "${HORON_RELEASE_SIGNING_KEY:-}" ] || { echo leaked-secret >&2; exit 9; }"#;
+
+    let write_stub = |name: &str, body: &str| {
+        let path = stub_dir.path().join(name);
+        fs::write(&path, format!("#!/bin/sh\nset -eu\n{env_guard}\n{body}\n")).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_stub(
+        "omp",
+        "cat > \"$OMP_STDIN_CAPTURE\"\nprintf 'OMP-E2EE-REPLY-991\\n'",
+    );
+    write_stub(
+        "horon-agent",
+        "printf '{\"text\":\"HORON-E2EE-REPLY-992\"}\\n'",
+    );
+    write_stub(
+        "oh-my-opencode",
+        "printf '{\"sessionId\":\"ses_e2ee_1\",\"success\":true}\\n'",
+    );
+    write_stub(
+        "opencode",
+        r#"if [ "$1" = "export" ] && [ "$2" = "ses_e2ee_1" ]; then
+  printf '{"messages":[{"info":{"role":"assistant"},"parts":[{"type":"text","text":"OMO-E2EE-REPLY-993"}]}]}\n'
+elif [ "$1" = "session" ] && [ "$2" = "delete" ] && [ "$3" = "ses_e2ee_1" ]; then
+  touch "$OMO_CLEANUP_MARKER"
+else
+  exit 7
+fi"#,
+    );
+
+    let child_path = format!(
+        "{}:{}",
+        stub_dir.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    for (actor, kind, parent) in [
+        ("omp", "omp", m2),
+        ("horon", "horon-agent", m3),
+        ("omo", "omo", m4),
+    ] {
+        let out = n
+            .cmd()
+            .env("PATH", &child_path)
+            .env("HORON_NETWORK_SECRET", "must-not-leak-1")
+            .env("HORON_RELAY_STORE_KEY", "must-not-leak-2")
+            .env("HORON_RELEASE_SIGNING_KEY", "must-not-leak-3")
+            .env("OMP_STDIN_CAPTURE", &omp_stdin_capture)
+            .env("OMO_CLEANUP_MARKER", &omo_cleanup_marker)
+            .args(["--as", actor, "adapter", kind, "vault", &parent.to_string()])
+            .output()
+            .unwrap();
+        let parsed = decode(out);
+        assert!(parsed["seq"].as_i64().unwrap() > parent);
+    }
+
+    // Verify `@file` mention neutralization and `omo` temporary session deletion.
+    let captured = fs::read_to_string(&omp_stdin_capture).unwrap();
+    assert!(
+        captured.starts_with("Reply to the message below.\n\n"),
+        "expected fixed prompt prefix, got: {captured}"
+    );
+    assert!(
+        captured.contains("\u{200b}@/etc/passwd"),
+        "expected neutralized @file mention, got: {captured}"
+    );
+    assert!(
+        omo_cleanup_marker.is_file(),
+        "omo adapter must delete its temporary opencode session after export"
+    );
+
+    // Verify MCP bridge decrypts E2EE history, rejects `parent: 0`, and encrypts replies.
+    let mut child = n
+        .cmd()
+        .args(["--as", "omp", "mcp"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut stdout = BufReader::new(child.stdout.take().unwrap());
+
+    let hist = rpc(
+        &mut stdin,
+        &mut stdout,
+        1,
+        "tools/call",
+        json!({"name": "history", "arguments": {"room": "vault", "after": 0}}),
+    );
+    assert_eq!(hist["result"]["isError"], false);
+    let hist_text = hist["result"]["content"][0]["text"].as_str().unwrap();
+    for expected in [
+        "OMP-E2EE-REPLY-991",
+        "HORON-E2EE-REPLY-992",
+        "OMO-E2EE-REPLY-993",
+        "SECRET-E2EE-PROMPT-5",
+    ] {
+        assert!(
+            hist_text.contains(expected),
+            "MCP E2EE history missing {expected}: {hist_text}"
+        );
+    }
+
+    let zero_parent = rpc(
+        &mut stdin,
+        &mut stdout,
+        2,
+        "tools/call",
+        json!({"name": "send", "arguments": {"room": "vault", "parent": 0, "text": "invalid"}}),
+    );
+    assert_eq!(zero_parent["result"]["isError"], true);
+
+    let mcp_reply = rpc(
+        &mut stdin,
+        &mut stdout,
+        3,
+        "tools/call",
+        json!({"name": "send", "arguments": {"room": "vault", "parent": m5, "text": "MCP-E2EE-REPLY-994"}}),
+    );
+    assert_eq!(mcp_reply["result"]["isError"], false);
+
+    drop(stdin);
+    assert!(child.wait().unwrap().success());
+
+    // Admin reads the decrypted MCP reply, while raw SQLite on disk contains zero plaintext.
+    let final_hist = n.ok(&["history", "vault", "--after", "0"]);
+    assert!(
+        final_hist
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["untrusted"]["text"] == "MCP-E2EE-REPLY-994")
+    );
+    let raw_db = fs::read(n.home.join("network.db")).unwrap();
+    for secret in [
+        "SECRET-E2EE-PROMPT-2",
+        "OMP-E2EE-REPLY-991",
+        "HORON-E2EE-REPLY-992",
+        "OMO-E2EE-REPLY-993",
+        "MCP-E2EE-REPLY-994",
+    ] {
+        assert!(
+            !raw_db.windows(secret.len()).any(|w| w == secret.as_bytes()),
+            "raw network.db leaked E2EE text {secret}"
+        );
+    }
+}
