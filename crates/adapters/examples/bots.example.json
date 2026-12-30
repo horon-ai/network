@@ -47,7 +47,7 @@
       "rooms": ["general"],
       "driver": {
         "type": "inbox",
-        "path": "/tmp/horon-muse-inbox.jsonl"
+        "path": "/var/lib/horon-network/inbox/muse.jsonl"
       },
       "reply_mode": "notify",
       "trigger": "human",

@@ -21,46 +21,100 @@ const MAX_LOCAL_JSON_BYTES: usize = 1024 * 1024;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_STATE_BYTES: usize = 64 * 1024;
 
-pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
-    let meta =
-        fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
+fn validate_relay_endpoint_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
     ensure!(
-        !meta.file_type().is_symlink() && meta.is_file(),
-        "local file must be a regular non-symlink file: {}",
-        path.display()
+        !trimmed.is_empty() && !trimmed.contains('\\') && !trimmed.chars().any(char::is_control),
+        "relay URL must be a single line without backslashes or control characters"
     );
-    ensure!(
-        meta.len() <= MAX_LOCAL_JSON_BYTES as u64,
-        "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
-        path.display()
-    );
-    let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
-    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let fmeta = file.metadata()?;
+    if let Some(socket) = trimmed.strip_prefix("unix:") {
         ensure!(
-            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
-            "local file changed concurrently or resolved through symlink: {}",
-            path.display()
+            socket.starts_with('/') && !socket.chars().any(char::is_control),
+            "use an absolute Unix socket path"
+        );
+        return Ok(trimmed.to_owned());
+    }
+    if let Some((_, rest)) = trimmed.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        ensure!(
+            !authority.contains('@'),
+            "relay URL must not embed credentials or userinfo"
         );
     }
-    file.take(MAX_LOCAL_JSON_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .with_context(|| format!("cannot open {}", path.display()))?;
+    let parsed = reqwest::Url::parse(trimmed).context("invalid relay endpoint URL")?;
     ensure!(
-        bytes.len() <= MAX_LOCAL_JSON_BYTES,
-        "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
-        path.display()
+        matches!(parsed.scheme(), "http" | "https" | "ws" | "wss")
+            && parsed.host_str().is_some_and(|h| !h.is_empty())
+            && parsed.username().is_empty()
+            && parsed.password().is_none()
+            && parsed.query().is_none()
+            && parsed.fragment().is_none(),
+        "relay URL must use http/https/ws/wss with a host and without credentials, query, or fragment"
     );
-    serde_json::from_slice(&bytes).context("invalid local file")
+    Ok(parsed.as_str().trim_end_matches('/').to_owned())
+}
+
+pub fn read<T: DeserializeOwned>(path: &Path) -> Result<T> {
+    for attempt in 0..3u8 {
+        let meta = fs::symlink_metadata(path)
+            .with_context(|| format!("cannot inspect {}", path.display()))?;
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_file(),
+            "local file must be a regular non-symlink file: {}",
+            path.display()
+        );
+        ensure!(
+            meta.len() <= MAX_LOCAL_JSON_BYTES as u64,
+            "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+            path.display()
+        );
+        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file(),
+                "local file must be a regular non-symlink file: {}",
+                path.display()
+            );
+            if fmeta.ino() != meta.ino() || fmeta.dev() != meta.dev() {
+                if attempt < 2
+                    && let Ok(fresh) = fs::symlink_metadata(path)
+                    && !fresh.file_type().is_symlink()
+                    && fresh.is_file()
+                {
+                    continue;
+                }
+                bail!(
+                    "local file changed concurrently or resolved through symlink: {}",
+                    path.display()
+                );
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = attempt;
+        let mut bytes = Vec::with_capacity((meta.len() as usize).min(MAX_LOCAL_JSON_BYTES));
+        file.take(MAX_LOCAL_JSON_BYTES as u64 + 1)
+            .read_to_end(&mut bytes)
+            .with_context(|| format!("cannot open {}", path.display()))?;
+        ensure!(
+            bytes.len() <= MAX_LOCAL_JSON_BYTES,
+            "local file exceeds {MAX_LOCAL_JSON_BYTES} bytes: {}",
+            path.display()
+        );
+        return serde_json::from_slice(&bytes).context("invalid local file");
+    }
+    bail!(
+        "local file changed concurrently or resolved through symlink: {}",
+        path.display()
+    )
 }
 fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     let meta =
         fs::symlink_metadata(path).with_context(|| format!("cannot inspect {}", path.display()))?;
     ensure!(
-        meta.is_file(),
+        !meta.file_type().is_symlink() && meta.is_file(),
         "secret file must be a regular file, not a symlink: {}",
         path.display()
     );
@@ -78,12 +132,26 @@ fn read_secret_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
         "secret file exceeds {MAX_SECRET_BYTES} bytes: {}",
         path.display()
     );
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fmeta = file.metadata()?;
+        ensure!(
+            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+            "secret file changed concurrently or resolved through symlink: {}",
+            path.display()
+        );
+        ensure!(
+            fmeta.permissions().mode() & 0o077 == 0,
+            "secret file must be private (chmod 600): {}",
+            path.display()
+        );
+    }
     let mut bytes = Zeroizing::new(Vec::with_capacity(
         (meta.len() as usize).min(MAX_SECRET_BYTES),
     ));
-    File::open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?
-        .take(MAX_SECRET_BYTES as u64 + 1)
+    file.take(MAX_SECRET_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("cannot open {}", path.display()))?;
     ensure!(
@@ -207,11 +275,11 @@ impl Home {
     pub fn resolved_endpoint(&self, url_override: Option<&str>) -> Result<Endpoint> {
         let mut ep = self.endpoint()?;
         if let Some(url) = url_override.filter(|u| !u.trim().is_empty()) {
-            ep.url = url.trim().to_owned();
+            ep.url = validate_relay_endpoint_url(url)?;
         } else if let Ok(url) = std::env::var("HORON_NETWORK_URL")
             && !url.trim().is_empty()
         {
-            ep.url = url.trim().to_owned();
+            ep.url = validate_relay_endpoint_url(&url)?;
         }
         Ok(ep)
     }
@@ -306,6 +374,16 @@ impl Home {
             if let Some(meta) = prior_meta {
                 ensure!(
                     fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                    "lock file changed concurrently or resolved through symlink: {}",
+                    path.display()
+                );
+            } else {
+                let cur = fs::symlink_metadata(&path)?;
+                ensure!(
+                    !cur.file_type().is_symlink()
+                        && cur.is_file()
+                        && fmeta.ino() == cur.ino()
+                        && fmeta.dev() == cur.dev(),
                     "lock file changed concurrently or resolved through symlink: {}",
                     path.display()
                 );
@@ -700,7 +778,7 @@ impl Home {
         bail!("daemon failed its signed readiness check")
     }
     pub fn is_daemon_stopped(&self) -> bool {
-        self.exclusive("daemon.lock").is_ok() && self.exclusive("daemon-handover.lock").is_ok()
+        !self.is_lock_held("daemon.lock") && !self.is_lock_held("daemon-handover.lock")
     }
     pub async fn stop_if_running(&self) -> Result<()> {
         if self.is_daemon_stopped() {
@@ -796,7 +874,7 @@ impl Home {
         let pending = path.with_extension("next.key");
         let next = secret(&pending)?;
         let fingerprint = next.public().fingerprint();
-        let replacement = Client::new(self.endpoint()?, id.into(), next)?;
+        let replacement = Client::new(self.resolved_endpoint(None)?, id.into(), next)?;
         if replacement
             .call(Action::Status { room: None })
             .await

@@ -205,7 +205,18 @@ impl Client {
                 bail!("use a loopback URL on this platform")
             }
         } else {
-            let url = reqwest::Url::parse(&endpoint.url)?;
+            ensure!(
+                !endpoint.url.chars().any(char::is_control),
+                "relay URL must not contain control characters"
+            );
+            if let Some((_, rest)) = raw_url.split_once("://") {
+                let authority = rest.split('/').next().unwrap_or(rest);
+                ensure!(
+                    !authority.contains('@'),
+                    "use a relay URL without credentials or userinfo"
+                );
+            }
+            let url = reqwest::Url::parse(raw_url)?;
             ensure!(
                 matches!(url.scheme(), "http" | "https" | "ws" | "wss")
                     && url.host_str().is_some_and(|h| !h.is_empty())
@@ -216,6 +227,7 @@ impl Client {
                     && url.fragment().is_none(),
                 "use a relay URL with a host and without credentials, backslashes, query or fragment"
             );
+            let normalized_base = url.as_str().trim_end_matches('/');
             if matches!(url.scheme(), "ws" | "wss") {
                 let (tls, proxy) = match net_env {
                     Some((ca_env, proxy_env)) => {
@@ -233,7 +245,7 @@ impl Client {
                     }
                 };
                 Transport::Ws {
-                    ws_url: format!("{raw_url}/v1/ws"),
+                    ws_url: format!("{normalized_base}/v1/ws"),
                     tls,
                     proxy,
                     conn: Mutex::new(None),
@@ -253,7 +265,7 @@ impl Client {
                     .tcp_nodelay(true)
                     .build()?;
                 Transport::Http {
-                    rpc_url: format!("{raw_url}/v1/rpc"),
+                    rpc_url: format!("{normalized_base}/v1/rpc"),
                     http,
                 }
             }

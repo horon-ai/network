@@ -951,3 +951,366 @@ fn unix_permissions_and_symlinks_are_enforced_for_bots_json_and_bot_env() {
             .contains("non-symlink")
     );
 }
+
+#[tokio::test]
+async fn round2_adapter_security_secret_env_http_semantics_and_inbox_dedup() {
+    let http = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap();
+
+    // R2A-1: HTTP drivers must reject HORON_* secret env names (blocks process secret exfil).
+    for spec in [
+        base_spec(
+            "oa",
+            BotDriver::Openai {
+                base_url: "https://api.x.ai/v1".into(),
+                model: "grok-4.7".into(),
+                api_key_env: Some("HORON_STORE_KEY".into()),
+                extra_headers_env: BTreeMap::new(),
+                max_tokens: Some(128),
+                temperature: None,
+            },
+        ),
+        base_spec(
+            "an",
+            BotDriver::Anthropic {
+                base_url: "https://api.anthropic.com".into(),
+                model: "claude-sonnet-4-5".into(),
+                api_key_env: "horon_relay_identity".into(),
+                max_tokens: 128,
+                anthropic_version: "2023-06-01".into(),
+            },
+        ),
+        base_spec(
+            "wh",
+            BotDriver::Webhook {
+                url: "https://hooks.example.com/in".into(),
+                auth_bearer_env: Some("HORON_ADMIN_KEY".into()),
+                hmac_secret_env: None,
+                headers_env: BTreeMap::new(),
+            },
+        ),
+    ] {
+        assert!(
+            validate_bot_spec("b", &spec)
+                .unwrap_err()
+                .to_string()
+                .contains("protected Horon")
+        );
+    }
+
+    // R2A-10: Reserved/framing/X-Horon-* headers, Openai max_tokens=0, args NUL, and .bat. bypass.
+    let mut bad_hdr = BTreeMap::new();
+    bad_hdr.insert("X-Horon-Signature-256".into(), "TOK".into());
+    assert!(
+        validate_bot_spec(
+            "b",
+            &base_spec(
+                "b",
+                BotDriver::Webhook {
+                    url: "https://hooks.example.com/in".into(),
+                    auth_bearer_env: None,
+                    hmac_secret_env: None,
+                    headers_env: bad_hdr,
+                },
+            )
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("reserved HTTP header")
+    );
+    assert!(
+        validate_bot_spec(
+            "b",
+            &base_spec(
+                "b",
+                BotDriver::Openai {
+                    base_url: "https://api.x.ai/v1".into(),
+                    model: "grok-4.7".into(),
+                    api_key_env: None,
+                    extra_headers_env: BTreeMap::new(),
+                    max_tokens: Some(0),
+                    temperature: None,
+                },
+            )
+        )
+        .is_err()
+    );
+    assert!(
+        validate_bot_spec(
+            "b",
+            &base_spec(
+                "b",
+                BotDriver::Command {
+                    command: fixture_binary().with_file_name("evil.bat."),
+                    args: vec![],
+                    env: vec![],
+                    input_format: CommandInputFormat::Text,
+                },
+            )
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("batch file")
+    );
+    // Header newline rejected pre-claim in validate_invocation.
+    let crlf_env = SecretEnv::from_pairs([("BAD_TOK", "abc\r\nX-Inject: 1")]);
+    assert!(
+        validate_invocation(
+            &base_spec(
+                "b",
+                BotDriver::Anthropic {
+                    base_url: "https://api.anthropic.com".into(),
+                    model: "claude-sonnet-4-5".into(),
+                    api_key_env: "BAD_TOK".into(),
+                    max_tokens: 128,
+                    anthropic_version: "2023-06-01".into(),
+                },
+            ),
+            &sample_event("b", "b", "hi"),
+            &crlf_env,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("invalid HTTP header")
+    );
+
+    // R2A-8: SecretEnv strips UTF-8 BOM, supports export\t, quoted inline # comments, escapes,
+    // and rejects bare CR.
+    let tmp = tempfile::tempdir().unwrap();
+    let env_file = tmp.path().join("bom.env");
+    std::fs::write(
+        &env_file,
+        "\u{feff}export\tXAI_API_KEY=\"sk-\\\"123\\\"\" # prod\nSINGLE='val#keep' # note\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&env_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let parsed_env = SecretEnv::load_optional_file(&env_file).unwrap();
+    assert_eq!(
+        parsed_env
+            .get_file_only("XAI_API_KEY")
+            .as_deref()
+            .map(String::as_str),
+        Some("sk-\"123\"")
+    );
+    assert_eq!(
+        parsed_env
+            .get_file_only("SINGLE")
+            .as_deref()
+            .map(String::as_str),
+        Some("val#keep")
+    );
+    let cr_file = tmp.path().join("cr.env");
+    std::fs::write(&cr_file, "A=1\rB=2\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&cr_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert!(SecretEnv::load_optional_file(&cr_file).is_err());
+
+    // R2A-3: Anthropic normalizes leading assistant + consecutive user turns so messages[0] is user.
+    let (an_url, an_rx, an_srv) = spawn_http_mock(
+        200,
+        "",
+        json!({"content":[{"type":"text","text":"normalized ok"}]}).to_string(),
+    )
+    .await;
+    let mut ev = sample_event("claude-duet", "duet", "latest question");
+    ev.history = vec![
+        ContextMessage {
+            seq: 1,
+            actor: "duet".into(),
+            text: "earlier assistant msg".into(),
+            parent: None,
+            time: Some(1),
+        },
+        ContextMessage {
+            seq: 2,
+            actor: "alice".into(),
+            text: "user turn 1".into(),
+            parent: None,
+            time: Some(2),
+        },
+        ContextMessage {
+            seq: 3,
+            actor: "bob".into(),
+            text: "user turn 2".into(),
+            parent: None,
+            time: Some(3),
+        },
+    ];
+    let ok_env = SecretEnv::from_pairs([("TOK", "valid-token")]);
+    let an_spec = base_spec(
+        "duet",
+        BotDriver::Anthropic {
+            base_url: an_url,
+            model: "claude-sonnet-4-5".into(),
+            api_key_env: "TOK".into(),
+            max_tokens: 128,
+            anthropic_version: "2023-06-01".into(),
+        },
+    );
+    assert_eq!(
+        invoke_bot(&an_spec, &ev, &http, &ok_env, None)
+            .await
+            .unwrap(),
+        BotOutcome::Reply("normalized ok".into())
+    );
+    an_srv.await.unwrap();
+    let captured_an = an_rx.lock().unwrap()[0].clone();
+    let (_, an_body_raw) = captured_an.split_once("\r\n\r\n").unwrap();
+    let an_body: Value = serde_json::from_str(an_body_raw).unwrap();
+    let msgs = an_body["messages"].as_array().unwrap();
+    assert_eq!(msgs.len(), 1);
+    assert_eq!(msgs[0]["role"], "user");
+    assert!(
+        msgs[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("earlier assistant msg")
+    );
+
+    // R2A-7 & R2A-9: OpenAI preserves query strings (Azure), avoids /chat/completions duplication,
+    // and excludes reasoning/thinking parts from public replies.
+    let (oa_url, oa_rx, oa_srv) = spawn_http_mock(
+        200,
+        "",
+        json!({
+            "choices": [{
+                "message": {
+                    "content": [
+                        {"type": "reasoning", "text": "INTERNAL_CHAIN_OF_THOUGHT"},
+                        {"type": "text", "text": "public answer"}
+                    ]
+                }
+            }]
+        })
+        .to_string(),
+    )
+    .await;
+    let oa_spec = base_spec(
+        "grok",
+        BotDriver::Openai {
+            base_url: format!(
+                "{oa_url}/openai/deployments/grok/chat/completions?api-version=2024-06-01"
+            ),
+            model: "grok-4.7".into(),
+            api_key_env: Some("TOK".into()),
+            extra_headers_env: BTreeMap::new(),
+            max_tokens: Some(128),
+            temperature: None,
+        },
+    );
+    assert_eq!(
+        invoke_bot(
+            &oa_spec,
+            &sample_event("grok", "grok", "hi"),
+            &http,
+            &ok_env,
+            None
+        )
+        .await
+        .unwrap(),
+        BotOutcome::Reply("public answer".into())
+    );
+    oa_srv.await.unwrap();
+    let captured_oa = oa_rx.lock().unwrap()[0].clone();
+    let request_line = captured_oa.lines().next().unwrap_or("");
+    assert!(
+        request_line.contains("/openai/deployments/grok/chat/completions?api-version=2024-06-01"),
+        "unexpected request line: {request_line}"
+    );
+
+    // R2A-6: Webhook 202 empty body -> Notified, 202 {"accepted":true,"reply":null} -> Notified,
+    // 202 {"accepted":true,"text":"sync"} -> Reply("sync").
+    for (body, expected) in [
+        ("", BotOutcome::Notified),
+        (r#"{"accepted":true,"reply":null}"#, BotOutcome::Notified),
+        (
+            r#"{"accepted":true,"text":"sync"}"#,
+            BotOutcome::Reply("sync".into()),
+        ),
+    ] {
+        let (wh_url, _, wh_srv) = spawn_http_mock(202, "", body.to_owned()).await;
+        let wh_spec = base_spec(
+            "wb",
+            BotDriver::Webhook {
+                url: wh_url,
+                auth_bearer_env: None,
+                hmac_secret_env: None,
+                headers_env: BTreeMap::new(),
+            },
+        );
+        assert_eq!(
+            invoke_bot(
+                &wh_spec,
+                &sample_event("wb", "wb", "hi"),
+                &http,
+                &ok_env,
+                None
+            )
+            .await
+            .unwrap(),
+            expected
+        );
+        wh_srv.await.unwrap();
+    }
+
+    // R2A-4 & R2A-2: Inbox deduplicates repeated delivery_id on wake retry and enforces 0600 on Unix.
+    let inbox_path = tmp.path().join("private-inbox").join("muse.jsonl");
+    let mut inbox_spec = base_spec(
+        "muse",
+        BotDriver::Inbox {
+            path: inbox_path.clone(),
+            wake_command: Some(fixture_binary()),
+            wake_args: vec!["fail".into()],
+            wake_env: vec![],
+        },
+    );
+    inbox_spec.reply_mode = Some(ReplyMode::Notify);
+    let inbox_ev = sample_event("muse", "muse", "wake retry test");
+    assert!(
+        invoke_bot(&inbox_spec, &inbox_ev, &http, &ok_env, None)
+            .await
+            .is_err()
+    );
+    assert!(
+        invoke_bot(&inbox_spec, &inbox_ev, &http, &ok_env, None)
+            .await
+            .is_err()
+    );
+    let lines: Vec<String> = std::fs::read_to_string(&inbox_path)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "failing wake_command retries must not append duplicate inbox JSONL lines"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&inbox_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            invoke_bot(
+                &inbox_spec,
+                &sample_event("muse", "muse", "second"),
+                &http,
+                &ok_env,
+                None
+            )
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("chmod 600")
+        );
+    }
+}

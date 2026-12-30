@@ -27,12 +27,39 @@ impl Agent {
         }
     }
 
+    pub fn passes_prompt_as_argv(self) -> bool {
+        matches!(self, Self::Horon | Self::Omo)
+    }
+
+    pub fn prompt_fits_argv(prompt: &str) -> bool {
+        let message = format!(
+            "Reply to the message below.\n\n{}",
+            neutralize_mentions(prompt)
+        );
+        #[cfg(windows)]
+        {
+            // Stay safely below Windows CreateProcessW's 32,767 UTF-16 character limit.
+            message.encode_utf16().count() <= 28_000
+        }
+        #[cfg(not(windows))]
+        {
+            // Stay safely below Linux MAX_ARG_STRLEN (128 KiB) even after UTF-8 mention neutralization.
+            message.len() <= 100_000
+        }
+    }
+
     pub async fn run(self, workdir: &Path, prompt: &str) -> Result<String> {
         // The fixed first line keeps a message from being read as a command.
         let message = format!(
             "Reply to the message below.\n\n{}",
             neutralize_mentions(prompt)
         );
+        if self.passes_prompt_as_argv() {
+            ensure!(
+                Self::prompt_fits_argv(prompt),
+                "prompt exceeds OS command-line argument length limit"
+            );
+        }
         match self {
             Self::Horon => {
                 let mut command = command("horon-agent", workdir);

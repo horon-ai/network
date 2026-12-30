@@ -84,9 +84,7 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
     );
     // Windows runs batch files through `cmd.exe`, which is a shell.
     ensure!(
-        !plugin.command.extension().is_some_and(|extension| {
-            extension.eq_ignore_ascii_case("bat") || extension.eq_ignore_ascii_case("cmd")
-        }),
+        !crate::bot::is_windows_batch_path(&plugin.command),
         "plugin command must not be a batch file"
     );
     ensure!(
@@ -95,6 +93,13 @@ async fn load(path: &Path, kind: &str) -> Result<Plugin> {
             .iter()
             .all(|name| !name.is_empty() && !name.contains(['=', '\0'])),
         "plugin env must list variable names"
+    );
+    ensure!(
+        plugin
+            .env
+            .iter()
+            .all(|name| !crate::bot::is_protected_horon_env(name)),
+        "plugin env cannot forward protected HORON_* environment variables"
     );
     ensure!(
         plugin
@@ -117,7 +122,9 @@ pub(crate) async fn run(config: &Path, kind: &str, workdir: &Path, prompt: &str)
         .into_iter()
         .chain(plugin.env.iter().map(String::as_str))
     {
-        if let Some(value) = std::env::var_os(name) {
+        if !crate::bot::is_protected_horon_env(name)
+            && let Some(value) = std::env::var_os(name)
+        {
             command.env(name, value);
         }
     }

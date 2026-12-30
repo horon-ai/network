@@ -9,13 +9,14 @@ use crate::agents::Agent;
 use crate::process::execute;
 use crate::{MAX_PROMPT_BYTES, MAX_RESPONSE_BYTES};
 use anyhow::{Context, Result, anyhow, bail, ensure};
+use reqwest::header::HeaderValue;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     fs::{self, File, OpenOptions},
-    io::{Read, Write},
+    io::{Read, Seek, SeekFrom, Write},
     net::IpAddr,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -362,10 +363,24 @@ impl SecretEnv {
             meta.len() <= MAX_ENV_FILE_BYTES,
             "bot env file exceeds {MAX_ENV_FILE_BYTES} bytes"
         );
+        let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let fmeta = file.metadata()?;
+            ensure!(
+                fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                "bot env file changed concurrently or resolved through symlink: {}",
+                path.display()
+            );
+            ensure!(
+                fmeta.permissions().mode() & 0o077 == 0,
+                "bot env file must be private (chmod 600): {}",
+                path.display()
+            );
+        }
         let mut raw = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
-        File::open(path)
-            .with_context(|| format!("cannot open {}", path.display()))?
-            .take(MAX_ENV_FILE_BYTES + 1)
+        file.take(MAX_ENV_FILE_BYTES + 1)
             .read_to_end(&mut raw)
             .with_context(|| format!("cannot read {}", path.display()))?;
         ensure!(
@@ -380,31 +395,38 @@ impl SecretEnv {
     }
 
     fn parse(text: &str) -> Result<Self> {
+        let stripped = text.strip_prefix('\u{feff}').unwrap_or(text);
         let mut vars = BTreeMap::new();
-        for (idx, raw_line) in text.lines().enumerate() {
+        for (idx, raw_line) in stripped.lines().enumerate() {
+            let line_no = idx + 1;
+            ensure!(
+                !raw_line.contains('\r'),
+                "bot env contains bare carriage return at line {line_no}"
+            );
             let line = raw_line.trim();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            let body = line.strip_prefix("export ").map(str::trim).unwrap_or(line);
+            let body = if let Some(rest) = line.strip_prefix("export") {
+                if rest.starts_with([' ', '\t']) {
+                    rest.trim_start_matches([' ', '\t'])
+                } else {
+                    line
+                }
+            } else {
+                line
+            };
             let Some((raw_key, raw_val)) = body.split_once('=') else {
-                bail!("invalid bot env entry at line {}", idx + 1);
+                bail!("invalid bot env entry at line {line_no}");
             };
             let key = raw_key.trim();
             validate_env_name(key)?;
-            let mut val = raw_val.trim();
-            if val.len() >= 2
-                && ((val.starts_with('"') && val.ends_with('"'))
-                    || (val.starts_with('\'') && val.ends_with('\'')))
-            {
-                val = &val[1..val.len() - 1];
-            }
+            let parsed_val = parse_env_value(raw_val.trim(), line_no)?;
             ensure!(
-                !val.contains('\0'),
-                "bot env value contains NUL at line {}",
-                idx + 1
+                !parsed_val.contains(['\0', '\r', '\n']),
+                "bot env value contains invalid control character at line {line_no}"
             );
-            vars.insert(key.to_owned(), Zeroizing::new(val.to_owned()));
+            vars.insert(key.to_owned(), Zeroizing::new(parsed_val));
         }
         Ok(Self { vars })
     }
@@ -416,6 +438,15 @@ impl SecretEnv {
             return Some(Zeroizing::new((**val).clone()));
         }
         std::env::var(name).ok().map(Zeroizing::new)
+    }
+
+    /// Resolves `name` for external bot adapters, refusing protected `HORON_*` variables.
+    #[must_use]
+    pub fn get_for_adapter(&self, name: &str) -> Option<Zeroizing<String>> {
+        if is_blocked_env(name) {
+            return None;
+        }
+        self.get(name)
     }
 
     /// Resolves `name` ONLY from this `SecretEnv` map (ignoring process env).
@@ -470,10 +501,24 @@ pub fn load_bots_config(path: &Path) -> Result<BotConfigFile> {
         meta.len() <= MAX_BOTS_CONFIG_BYTES,
         "bot config exceeds {MAX_BOTS_CONFIG_BYTES} bytes"
     );
+    let file = File::open(path).with_context(|| format!("cannot open {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fmeta = file.metadata()?;
+        ensure!(
+            fmeta.is_file() && fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+            "bot config changed concurrently or resolved through symlink: {}",
+            path.display()
+        );
+        ensure!(
+            fmeta.permissions().mode() & 0o077 == 0,
+            "bot config must be private (chmod 600): {}",
+            path.display()
+        );
+    }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
-    File::open(path)
-        .with_context(|| format!("cannot open {}", path.display()))?
-        .take(MAX_BOTS_CONFIG_BYTES + 1)
+    file.take(MAX_BOTS_CONFIG_BYTES + 1)
         .read_to_end(&mut bytes)
         .with_context(|| format!("cannot read {}", path.display()))?;
     parse_bots_config_bytes(&bytes)
@@ -588,8 +633,16 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
                 "bot `{name}` unknown built-in agent kind `{kind}`"
             );
         }
-        BotDriver::Ndjson { command, env, .. } | BotDriver::Command { command, env, .. } => {
+        BotDriver::Ndjson {
+            command, args, env, ..
+        }
+        | BotDriver::Command {
+            command, args, env, ..
+        } => {
             validate_command_path(command, name)?;
+            for arg in args {
+                ensure!(!arg.contains('\0'), "bot `{name}` argument contains NUL");
+            }
             for var in env {
                 validate_subprocess_env_name(var, name)?;
             }
@@ -599,8 +652,8 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
             model,
             api_key_env,
             extra_headers_env,
+            max_tokens,
             temperature,
-            ..
         } => {
             validate_http_endpoint(base_url, "openai base_url")?;
             ensure!(
@@ -610,11 +663,17 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
                 "bot `{name}` openai model must be a non-empty single line"
             );
             if let Some(env_name) = api_key_env {
-                validate_env_name(env_name)?;
+                validate_subprocess_env_name(env_name, name)?;
             }
             for (header_name, env_name) in extra_headers_env {
                 validate_header_name(header_name)?;
-                validate_env_name(env_name)?;
+                validate_subprocess_env_name(env_name, name)?;
+            }
+            if let Some(limit) = max_tokens {
+                ensure!(
+                    (1..=1_000_000).contains(limit),
+                    "bot `{name}` openai max_tokens must be between 1 and 1000000"
+                );
             }
             if let Some(temp) = temperature {
                 ensure!(
@@ -637,14 +696,16 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
                     && !model.chars().any(char::is_control),
                 "bot `{name}` anthropic model must be a non-empty single line"
             );
-            validate_env_name(api_key_env)?;
+            validate_subprocess_env_name(api_key_env, name)?;
             ensure!(
                 (1..=65_536).contains(max_tokens),
                 "bot `{name}` anthropic max_tokens must be between 1 and 65536"
             );
             ensure!(
                 !anthropic_version.trim().is_empty()
-                    && !anthropic_version.chars().any(char::is_control),
+                    && anthropic_version.len() <= 64
+                    && !anthropic_version.chars().any(char::is_control)
+                    && HeaderValue::try_from(anthropic_version.as_str()).is_ok(),
                 "bot `{name}` invalid anthropic_version"
             );
         }
@@ -656,21 +717,21 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
         } => {
             validate_http_endpoint(url, "webhook url")?;
             if let Some(env_name) = auth_bearer_env {
-                validate_env_name(env_name)?;
+                validate_subprocess_env_name(env_name, name)?;
             }
             if let Some(env_name) = hmac_secret_env {
-                validate_env_name(env_name)?;
+                validate_subprocess_env_name(env_name, name)?;
             }
             for (header_name, env_name) in headers_env {
                 validate_header_name(header_name)?;
-                validate_env_name(env_name)?;
+                validate_subprocess_env_name(env_name, name)?;
             }
         }
         BotDriver::Inbox {
             path,
             wake_command,
+            wake_args,
             wake_env,
-            ..
         } => {
             ensure!(
                 spec.reply_mode != Some(ReplyMode::Reply),
@@ -682,6 +743,12 @@ pub fn validate_bot_spec(name: &str, spec: &BotSpec) -> Result<()> {
             );
             if let Some(cmd) = wake_command {
                 validate_command_path(cmd, name)?;
+            }
+            for arg in wake_args {
+                ensure!(
+                    !arg.contains('\0'),
+                    "bot `{name}` wake_args entry contains NUL"
+                );
             }
             for var in wake_env {
                 validate_subprocess_env_name(var, name)?;
@@ -769,6 +836,14 @@ fn default_plugin_path(name: &str) -> PathBuf {
     }
 }
 
+fn default_inbox_path(filename: &str) -> PathBuf {
+    if let Some(home) = std::env::home_dir() {
+        return home.join(".horon-network").join("inbox").join(filename);
+    }
+    let base = fs::canonicalize(std::env::temp_dir()).unwrap_or_else(|_| std::env::temp_dir());
+    base.join("horon-network-inbox").join(filename)
+}
+
 /// Builds a ready-to-customize `(bot_name, BotSpec)` preset for the named bot or driver.
 pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(String, BotSpec)> {
     validate_identifier(actor, "bot actor")?;
@@ -818,7 +893,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "muse" => base(
             BotDriver::Inbox {
-                path: std::env::temp_dir().join("horon-muse-inbox.jsonl"),
+                path: default_inbox_path("muse.jsonl"),
                 wake_command: None,
                 wake_args: Vec::new(),
                 wake_env: Vec::new(),
@@ -902,7 +977,7 @@ pub fn preset_bot(preset: &str, actor: &str, rooms: Vec<String>) -> Result<(Stri
         ),
         "inbox" => base(
             BotDriver::Inbox {
-                path: std::env::temp_dir().join("horon-bot-inbox.jsonl"),
+                path: default_inbox_path("inbox.jsonl"),
                 wake_command: None,
                 wake_args: Vec::new(),
                 wake_env: Vec::new(),
@@ -931,12 +1006,45 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
         event.text.len() <= MAX_PROMPT_BYTES,
         "incoming message exceeds {MAX_PROMPT_BYTES} bytes"
     );
+    if let Some(sys) = &event.system_prompt {
+        ensure!(
+            !sys.contains('\0') && sys.len() <= MAX_SYSTEM_PROMPT_BYTES,
+            "system_prompt exceeds {MAX_SYSTEM_PROMPT_BYTES} bytes or contains NUL"
+        );
+    }
+    for item in &event.history {
+        ensure!(
+            !item.text.contains('\0') && !item.actor.contains('\0'),
+            "history entry contains NUL"
+        );
+    }
+    let require_header_secret = |var: &str, prefix: Option<&str>| -> Result<()> {
+        let val = env
+            .get_for_adapter(var)
+            .filter(|v| !v.trim().is_empty())
+            .with_context(|| format!("missing required secret environment variable `{var}`"))?;
+        let candidate = match prefix {
+            Some(p) => format!("{p}{}", val.trim()),
+            None => val.trim().to_owned(),
+        };
+        HeaderValue::try_from(candidate.as_str()).map_err(|_| {
+            anyhow!("secret environment variable `{var}` contains invalid HTTP header characters")
+        })?;
+        Ok(())
+    };
     match &spec.driver {
+        BotDriver::Builtin { kind } => {
+            let agent = Agent::from_kind(kind).context("unknown built-in agent kind")?;
+            let _ = format_bounded_text_prompt(event, agent.passes_prompt_as_argv())?;
+        }
+        BotDriver::Command {
+            input_format: CommandInputFormat::Text,
+            ..
+        } => {
+            let _ = format_bounded_text_prompt(event, false)?;
+        }
         BotDriver::Anthropic { api_key_env, .. } => {
-            ensure!(
-                env.has_non_empty(api_key_env),
-                "missing required secret environment variable `{api_key_env}`"
-            );
+            require_header_secret(api_key_env, None)?;
         }
         BotDriver::Openai {
             api_key_env,
@@ -944,16 +1052,10 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
             ..
         } => {
             if let Some(var) = api_key_env {
-                ensure!(
-                    env.has_non_empty(var),
-                    "missing required secret environment variable `{var}`"
-                );
+                require_header_secret(var, Some("Bearer "))?;
             }
             for var in extra_headers_env.values() {
-                ensure!(
-                    env.has_non_empty(var),
-                    "missing required secret environment variable `{var}`"
-                );
+                require_header_secret(var, None)?;
             }
         }
         BotDriver::Webhook {
@@ -963,22 +1065,17 @@ pub fn validate_invocation(spec: &BotSpec, event: &BotEvent, env: &SecretEnv) ->
             ..
         } => {
             if let Some(var) = auth_bearer_env {
-                ensure!(
-                    env.has_non_empty(var),
-                    "missing required secret environment variable `{var}`"
-                );
+                require_header_secret(var, Some("Bearer "))?;
             }
             if let Some(var) = hmac_secret_env {
                 ensure!(
-                    env.has_non_empty(var),
+                    env.get_for_adapter(var)
+                        .is_some_and(|v| !v.trim().is_empty()),
                     "missing required secret environment variable `{var}`"
                 );
             }
             for var in headers_env.values() {
-                ensure!(
-                    env.has_non_empty(var),
-                    "missing required secret environment variable `{var}`"
-                );
+                require_header_secret(var, None)?;
             }
         }
         _ => {}
@@ -1030,11 +1127,7 @@ async fn invoke_inner(
         BotDriver::Builtin { kind } => {
             let agent = Agent::from_kind(kind).context("unknown built-in agent kind")?;
             let workdir = tempfile::tempdir().context("cannot create adapter working directory")?;
-            let formatted = format_text_prompt(event);
-            ensure!(
-                formatted.len() <= MAX_PROMPT_BYTES,
-                "formatted prompt exceeds {MAX_PROMPT_BYTES} bytes"
-            );
+            let formatted = format_bounded_text_prompt(event, agent.passes_prompt_as_argv())?;
             let text = agent.run(workdir.path(), &formatted).await?;
             Ok(if reply_mode == ReplyMode::Notify {
                 BotOutcome::Notified
@@ -1080,7 +1173,7 @@ async fn invoke_inner(
             let workdir = tempfile::tempdir().context("cannot create adapter working directory")?;
             let cmd = build_subprocess_command(command, args, env_names, workdir.path(), env);
             let payload = match input_format {
-                CommandInputFormat::Text => format_text_prompt(event).into_bytes(),
+                CommandInputFormat::Text => format_bounded_text_prompt(event, false)?.into_bytes(),
                 CommandInputFormat::Json => {
                     let mut bytes = serde_json::to_vec(event)?;
                     bytes.push(b'\n');
@@ -1103,7 +1196,7 @@ async fn invoke_inner(
             max_tokens,
             temperature,
         } => {
-            let url = format!("{}/chat/completions", base_url.trim_end_matches('/'));
+            let url = build_openai_chat_url(base_url)?;
             let mut messages = Vec::new();
             if let Some(sys) = &event.system_prompt {
                 messages.push(json!({"role": "system", "content": sys}));
@@ -1137,7 +1230,7 @@ async fn invoke_inner(
             let mut req = http.post(&url).header("Content-Type", "application/json");
             if let Some(var) = api_key_env {
                 let token = env
-                    .get(var)
+                    .get_for_adapter(var)
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| format!("missing secret env `{var}`"))?;
                 req = req.header("Authorization", format!("Bearer {}", token.trim()));
@@ -1166,35 +1259,13 @@ async fn invoke_inner(
             max_tokens,
             anthropic_version,
         } => {
-            let trimmed = base_url.trim_end_matches('/');
-            let url = if trimmed.ends_with("/v1/messages") {
-                trimmed.to_owned()
-            } else if trimmed.ends_with("/v1") {
-                format!("{trimmed}/messages")
-            } else {
-                format!("{trimmed}/v1/messages")
-            };
+            let url = build_anthropic_messages_url(base_url)?;
             let api_key = env
-                .get(api_key_env)
+                .get_for_adapter(api_key_env)
                 .filter(|v| !v.trim().is_empty())
                 .with_context(|| format!("missing secret env `{api_key_env}`"))?;
 
-            let mut messages = Vec::new();
-            for item in &event.history {
-                let role = if item.actor == event.bot_actor {
-                    "assistant"
-                } else {
-                    "user"
-                };
-                messages.push(json!({
-                    "role": role,
-                    "content": format!("[{} #{}] {}", item.actor, item.seq, item.text),
-                }));
-            }
-            messages.push(json!({
-                "role": "user",
-                "content": format!("[{} in {} #{}] {}", event.sender, event.room, event.seq, event.text),
-            }));
+            let messages = build_anthropic_messages(event);
             let mut body = json!({
                 "model": model,
                 "max_tokens": max_tokens,
@@ -1270,14 +1341,14 @@ async fn invoke_inner(
                 .header("X-Horon-Timestamp", timestamp.to_string());
             if let Some(var) = auth_bearer_env {
                 let token = env
-                    .get(var)
+                    .get_for_adapter(var)
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| format!("missing secret env `{var}`"))?;
                 req = req.header("Authorization", format!("Bearer {}", token.trim()));
             }
             if let Some(var) = hmac_secret_env {
                 let secret = env
-                    .get(var)
+                    .get_for_adapter(var)
                     .filter(|v| !v.trim().is_empty())
                     .with_context(|| format!("missing secret env `{var}`"))?;
                 let sig = sign_webhook_payload(secret.as_bytes(), timestamp, &payload);
@@ -1294,17 +1365,33 @@ async fn invoke_inner(
             if reply_mode == ReplyMode::Notify {
                 return Ok(BotOutcome::Notified);
             }
-            if status.as_u16() == 204 || bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            if status.as_u16() == 204 {
+                return Ok(BotOutcome::Ignore);
+            }
+            if status.as_u16() == 202 {
+                if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+                    return Ok(BotOutcome::Notified);
+                }
+                let parsed: Value = serde_json::from_slice(&bytes)
+                    .map_err(|_| anyhow!("webhook returned non-JSON body"))?;
+                if parsed["ignore"] == true {
+                    return Ok(BotOutcome::Ignore);
+                }
+                if let Some(text) = parsed["reply"].as_str().or_else(|| parsed["text"].as_str()) {
+                    return Ok(BotOutcome::Reply(text.to_owned()));
+                }
+                if parsed["accepted"] == true {
+                    return Ok(BotOutcome::Notified);
+                }
+                bail!("webhook 202 response missing `accepted: true`, `reply`, or `ignore: true`");
+            }
+            if bytes.iter().all(|b| b.is_ascii_whitespace()) {
                 return Ok(BotOutcome::Ignore);
             }
             let parsed: Value = serde_json::from_slice(&bytes)
                 .map_err(|_| anyhow!("webhook returned non-JSON body"))?;
             if parsed["ignore"] == true {
                 return Ok(BotOutcome::Ignore);
-            }
-            if status.as_u16() == 202 && parsed["accepted"] == true && parsed.get("reply").is_none()
-            {
-                return Ok(BotOutcome::Notified);
             }
             if let Some(text) = parsed["reply"].as_str().or_else(|| parsed["text"].as_str()) {
                 return Ok(BotOutcome::Reply(text.to_owned()));
@@ -1317,7 +1404,12 @@ async fn invoke_inner(
             wake_args,
             wake_env,
         } => {
-            let line = append_inbox_event(path, event)?;
+            let inbox_path = path.clone();
+            let event_cloned = event.clone();
+            let line =
+                tokio::task::spawn_blocking(move || append_inbox_event(&inbox_path, &event_cloned))
+                    .await
+                    .context("inbox append worker panicked")??;
             if let Some(cmd_path) = wake_command {
                 let workdir =
                     tempfile::tempdir().context("cannot create wake working directory")?;
@@ -1368,34 +1460,55 @@ fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
     if let Some(parent) = path.parent()
         && !parent.as_os_str().is_empty()
     {
-        if !parent.exists() {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true);
+        match fs::symlink_metadata(parent) {
+            Ok(parent_meta) => {
+                ensure!(
+                    !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
+                    "inbox parent must be a real directory, not a symlink"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                let mut builder = fs::DirBuilder::new();
+                builder.recursive(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::DirBuilderExt;
+                    builder.mode(0o700);
+                }
+                builder
+                    .create(parent)
+                    .with_context(|| format!("cannot create inbox dir {}", parent.display()))?;
+                let parent_meta = fs::symlink_metadata(parent)?;
+                ensure!(
+                    !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
+                    "inbox parent must be a real directory, not a symlink"
+                );
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    let prior_meta = match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_file(),
+                "inbox path must be a regular non-symlink file"
+            );
             #[cfg(unix)]
             {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
+                use std::os::unix::fs::PermissionsExt;
+                ensure!(
+                    meta.permissions().mode() & 0o077 == 0,
+                    "inbox file must be private (chmod 600): {}",
+                    path.display()
+                );
             }
-            builder
-                .create(parent)
-                .with_context(|| format!("cannot create inbox dir {}", parent.display()))?;
+            Some(meta)
         }
-        let parent_meta = fs::symlink_metadata(parent)?;
-        ensure!(
-            !parent_meta.file_type().is_symlink() && parent_meta.is_dir(),
-            "inbox parent must be a real directory, not a symlink"
-        );
-    }
-    match fs::symlink_metadata(path) {
-        Ok(meta) => ensure!(
-            !meta.file_type().is_symlink() && meta.is_file(),
-            "inbox path must be a regular non-symlink file"
-        ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
         Err(err) => return Err(err.into()),
-    }
+    };
     let mut options = OpenOptions::new();
-    options.create(true).append(true);
+    options.create(true).read(true).append(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -1404,9 +1517,47 @@ fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
     let mut file = options
         .open(path)
         .with_context(|| format!("cannot open inbox {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let fmeta = file.metadata()?;
+        ensure!(
+            fmeta.is_file(),
+            "inbox path must be a regular non-symlink file"
+        );
+        ensure!(
+            fmeta.permissions().mode() & 0o077 == 0,
+            "inbox file must be private (chmod 600): {}",
+            path.display()
+        );
+        if let Some(ref meta) = prior_meta {
+            ensure!(
+                fmeta.ino() == meta.ino() && fmeta.dev() == meta.dev(),
+                "inbox file changed concurrently or resolved through symlink"
+            );
+        } else {
+            let cur = fs::symlink_metadata(path)?;
+            ensure!(
+                !cur.file_type().is_symlink()
+                    && cur.is_file()
+                    && fmeta.ino() == cur.ino()
+                    && fmeta.dev() == cur.dev(),
+                "inbox file changed concurrently or resolved through symlink"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = prior_meta;
+
+    // Exclusive lock serializes multi-bot writes and protects tail deduplication on wake retries.
+    file.lock()
+        .with_context(|| format!("cannot lock inbox {}", path.display()))?;
+
+    let delivery_id = format!("{}:{}:{}", event.room, event.seq, event.bot_actor);
     let mut line = serde_json::to_string(&json!({
         "protocol": 1,
         "event": "message",
+        "delivery_id": delivery_id,
         "bot_name": event.bot_name,
         "bot_actor": event.bot_actor,
         "room": event.room,
@@ -1421,21 +1572,45 @@ fn append_inbox_event(path: &Path, event: &BotEvent) -> Result<String> {
         "history": event.history,
     }))?;
     line.push('\n');
+
+    // Deduplicate against recent tail entries so retrying a failing wake_command never appends twice.
+    const TAIL_DEDUP_BYTES: u64 = 64 * 1024;
+    let file_len = file.metadata()?.len();
+    if file_len > 0 {
+        let start = file_len.saturating_sub(TAIL_DEDUP_BYTES);
+        file.seek(SeekFrom::Start(start))?;
+        let mut tail_bytes = Vec::new();
+        std::io::Read::by_ref(&mut file)
+            .take(TAIL_DEDUP_BYTES)
+            .read_to_end(&mut tail_bytes)?;
+        let tail_str = String::from_utf8_lossy(&tail_bytes);
+        let already_written = tail_str.lines().any(|existing| {
+            serde_json::from_str::<Value>(existing)
+                .ok()
+                .and_then(|v| v["delivery_id"].as_str().map(str::to_owned))
+                .is_some_and(|id| id == delivery_id)
+        });
+        if already_written {
+            return Ok(line);
+        }
+    }
+
+    file.seek(SeekFrom::End(0))?;
     file.write_all(line.as_bytes())?;
     file.sync_data()?;
     Ok(line)
 }
 
-fn format_text_prompt(event: &BotEvent) -> String {
+fn format_text_prompt_with_history(event: &BotEvent, history: &[ContextMessage]) -> String {
     let mut out = String::new();
     if let Some(sys) = &event.system_prompt {
         out.push_str("System instructions:\n");
         out.push_str(sys.trim());
         out.push_str("\n\n");
     }
-    if !event.history.is_empty() {
+    if !history.is_empty() {
         out.push_str("Recent room context:\n");
-        for item in &event.history {
+        for item in history {
             out.push_str(&format!(
                 "- [{} #{}]: {}\n",
                 item.actor, item.seq, item.text
@@ -1448,6 +1623,154 @@ fn format_text_prompt(event: &BotEvent) -> String {
         event.room, event.sender, event.seq, event.text
     ));
     out
+}
+
+fn format_bounded_text_prompt(event: &BotEvent, check_argv_limit: bool) -> Result<String> {
+    for skip in 0..=event.history.len() {
+        let candidate = format_text_prompt_with_history(event, &event.history[skip..]);
+        if candidate.len() <= MAX_PROMPT_BYTES
+            && (!check_argv_limit || Agent::prompt_fits_argv(&candidate))
+        {
+            return Ok(candidate);
+        }
+    }
+    bail!("formatted prompt exceeds allowed size or OS command-line argument limit")
+}
+
+fn build_openai_chat_url(base_url: &str) -> Result<String> {
+    let mut url = reqwest::Url::parse(base_url).map_err(|_| anyhow!("invalid openai base_url"))?;
+    let trimmed = url.path().trim_end_matches('/');
+    if !trimmed.ends_with("/chat/completions") {
+        let next = format!("{trimmed}/chat/completions");
+        url.set_path(&next);
+    }
+    Ok(url.to_string())
+}
+
+fn build_anthropic_messages_url(base_url: &str) -> Result<String> {
+    let mut url =
+        reqwest::Url::parse(base_url).map_err(|_| anyhow!("invalid anthropic base_url"))?;
+    let trimmed = url.path().trim_end_matches('/');
+    let next = if trimmed.ends_with("/v1/messages") {
+        None
+    } else if trimmed.ends_with("/v1") {
+        Some(format!("{trimmed}/messages"))
+    } else {
+        Some(format!("{trimmed}/v1/messages"))
+    };
+    if let Some(path) = next {
+        url.set_path(&path);
+    }
+    Ok(url.to_string())
+}
+
+fn build_anthropic_messages(event: &BotEvent) -> Vec<Value> {
+    let mut leading_assistant = Vec::new();
+    let mut merged: Vec<(&'static str, String)> = Vec::new();
+
+    for item in &event.history {
+        let role = if item.actor == event.bot_actor {
+            "assistant"
+        } else {
+            "user"
+        };
+        let content = format!("[{} #{}] {}", item.actor, item.seq, item.text);
+        if merged.is_empty() && role == "assistant" {
+            leading_assistant.push(content);
+            continue;
+        }
+        if let Some((last_role, last_content)) = merged.last_mut()
+            && *last_role == role
+        {
+            last_content.push_str("\n\n");
+            last_content.push_str(&content);
+        } else {
+            merged.push((role, content));
+        }
+    }
+
+    let current = format!(
+        "[{} in {} #{}] {}",
+        event.sender, event.room, event.seq, event.text
+    );
+    if let Some((last_role, last_content)) = merged.last_mut()
+        && *last_role == "user"
+    {
+        last_content.push_str("\n\n");
+        last_content.push_str(&current);
+    } else {
+        merged.push(("user", current));
+    }
+
+    if !leading_assistant.is_empty()
+        && let Some((_, first_user)) = merged.first_mut()
+    {
+        let prefix = format!(
+            "[Earlier assistant context]\n{}\n\n",
+            leading_assistant.join("\n")
+        );
+        first_user.insert_str(0, &prefix);
+    }
+
+    merged
+        .into_iter()
+        .map(|(role, content)| json!({"role": role, "content": content}))
+        .collect()
+}
+
+fn parse_env_value(raw: &str, line_no: usize) -> Result<String> {
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let Some(end) = rest.find('\'') else {
+            bail!("unterminated single-quoted value in bot env at line {line_no}");
+        };
+        let trailing = rest[end + 1..].trim();
+        ensure!(
+            trailing.is_empty() || trailing.starts_with('#'),
+            "unexpected trailing characters after single-quoted value at line {line_no}"
+        );
+        return Ok(rest[..end].to_owned());
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut out = String::with_capacity(rest.len());
+        let mut chars = rest.char_indices();
+        let mut closed_at = None;
+        while let Some((idx, ch)) = chars.next() {
+            match ch {
+                '\\' => {
+                    let Some((_, esc)) = chars.next() else {
+                        bail!("dangling escape in bot env at line {line_no}");
+                    };
+                    match esc {
+                        '"' => out.push('"'),
+                        '\\' => out.push('\\'),
+                        't' => out.push('\t'),
+                        'n' | 'r' => {
+                            bail!("escaped newline not allowed in bot env value at line {line_no}");
+                        }
+                        other => {
+                            out.push('\\');
+                            out.push(other);
+                        }
+                    }
+                }
+                '"' => {
+                    closed_at = Some(idx);
+                    break;
+                }
+                other => out.push(other),
+            }
+        }
+        let Some(end) = closed_at else {
+            bail!("unterminated double-quoted value in bot env at line {line_no}");
+        };
+        let trailing = rest[end + 1..].trim();
+        ensure!(
+            trailing.is_empty() || trailing.starts_with('#'),
+            "unexpected trailing characters after double-quoted value at line {line_no}"
+        );
+        return Ok(out);
+    }
+    Ok(raw.to_owned())
 }
 
 fn build_subprocess_command(
@@ -1481,7 +1804,7 @@ fn apply_env_headers(
 ) -> Result<reqwest::RequestBuilder> {
     for (header_name, env_name) in headers_env {
         let val = env
-            .get(env_name)
+            .get_for_adapter(env_name)
             .filter(|v| !v.trim().is_empty())
             .with_context(|| format!("missing header secret env `{env_name}`"))?;
         req = req.header(header_name.as_str(), val.trim());
@@ -1523,7 +1846,11 @@ fn extract_openai_text(parsed: &Value) -> Option<String> {
         return Some(content.to_owned());
     }
     if let Some(parts) = parsed["choices"][0]["message"]["content"].as_array() {
-        let joined: String = parts.iter().filter_map(|p| p["text"].as_str()).collect();
+        let joined: String = parts
+            .iter()
+            .filter(|p| matches!(p["type"].as_str(), Some("text" | "output_text")))
+            .filter_map(|p| p["text"].as_str())
+            .collect();
         if !joined.is_empty() {
             return Some(joined);
         }
@@ -1560,6 +1887,20 @@ fn validate_room_name(room: &str) -> Result<()> {
     Ok(())
 }
 
+pub(crate) fn is_windows_batch_path(command: &Path) -> bool {
+    let Some(name) = command.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let trimmed = name.trim_end_matches(['.', ' ']);
+    trimmed
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd"))
+}
+
+pub(crate) fn is_protected_horon_env(name: &str) -> bool {
+    is_blocked_env(name)
+}
+
 fn validate_command_path(command: &Path, bot_name: &str) -> Result<()> {
     ensure!(
         command.is_absolute(),
@@ -1570,22 +1911,21 @@ fn validate_command_path(command: &Path, bot_name: &str) -> Result<()> {
         "bot `{bot_name}` command contains control characters"
     );
     ensure!(
-        !command.extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("bat") || ext.eq_ignore_ascii_case("cmd")
-        }),
+        !is_windows_batch_path(command),
         "bot `{bot_name}` command must not be a batch file"
     );
     Ok(())
 }
 
 fn validate_env_name(name: &str) -> Result<()> {
+    let mut bytes = name.bytes();
+    let first_ok = bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+    let rest_ok = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
     ensure!(
-        !name.is_empty()
-            && name.len() <= 128
-            && !name.contains(['=', '\0'])
-            && !name.chars().any(char::is_control)
-            && !name.chars().any(char::is_whitespace),
-        "environment variable entry must be a variable name, not a value"
+        !name.is_empty() && name.len() <= 128 && first_ok && rest_ok,
+        "environment variable entry must be an ASCII identifier ([A-Za-z_][A-Za-z0-9_]*)"
     );
     Ok(())
 }
@@ -1645,6 +1985,26 @@ fn validate_header_name(name: &str) -> Result<()> {
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
         "invalid HTTP header name"
     );
+    let lower = name.to_ascii_lowercase();
+    const RESERVED_HEADERS: [&str; 13] = [
+        "host",
+        "content-length",
+        "transfer-encoding",
+        "connection",
+        "keep-alive",
+        "te",
+        "trailer",
+        "upgrade",
+        "proxy-authorization",
+        "content-type",
+        "authorization",
+        "x-api-key",
+        "anthropic-version",
+    ];
+    ensure!(
+        !RESERVED_HEADERS.contains(&lower.as_str()) && !lower.starts_with("x-horon-"),
+        "reserved HTTP header `{name}` cannot be overridden in bot config"
+    );
     Ok(())
 }
 
@@ -1661,9 +2021,19 @@ fn is_loopback_host(host: &str) -> bool {
 
 fn validate_http_endpoint(raw: &str, label: &str) -> Result<()> {
     ensure!(
-        !raw.trim().is_empty() && !raw.contains('\\') && !raw.chars().any(char::is_control),
-        "{label} must be a single-line URL without backslashes"
+        !raw.is_empty()
+            && raw == raw.trim()
+            && !raw.contains('\\')
+            && !raw.chars().any(char::is_control),
+        "{label} must be a single-line URL without leading/trailing spaces or backslashes"
     );
+    if let Some((_, rest)) = raw.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or(rest);
+        ensure!(
+            !authority.contains('@'),
+            "{label} must not embed credentials or userinfo in the URL"
+        );
+    }
     let parsed = reqwest::Url::parse(raw).map_err(|_| anyhow!("invalid {label}"))?;
     let host = parsed
         .host_str()

@@ -525,7 +525,10 @@ pub fn init_bot_config(
     force: bool,
 ) -> Result<Value> {
     home.prepare()?;
-    let (bot_name, spec) = preset_bot(preset, actor, rooms)?;
+    let (bot_name, mut spec) = preset_bot(preset, actor, rooms)?;
+    if let horon_network_adapters::bot::BotDriver::Inbox { ref mut path, .. } = spec.driver {
+        *path = home.path("inbox").join(format!("{bot_name}.jsonl"));
+    }
     let cfg_path = config_path_for(home, config_override);
     let mut cfg = match fs::symlink_metadata(&cfg_path) {
         Ok(_) => load_bots_config(&cfg_path)?,
@@ -656,6 +659,33 @@ pub async fn doctor_bots(
     let mut issues = Vec::new();
     let mut bot_checks = serde_json::Map::new();
 
+    match fs::symlink_metadata(&home.0) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                issues.push(format!(
+                    "home path must be a real non-symlink directory: {}",
+                    home.0.display()
+                ));
+            }
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    issues.push(format!(
+                        "home directory must be private (chmod 700): {}",
+                        home.0.display()
+                    ));
+                }
+            }
+        }
+        Err(err) => {
+            issues.push(format!(
+                "home directory unavailable ({}): {err}",
+                home.0.display()
+            ));
+        }
+    }
+
     let cfg = match load_bots_config(&cfg_path) {
         Ok(c) => Some(c),
         Err(err) => {
@@ -748,9 +778,11 @@ pub async fn doctor_bots(
                                     });
                                 }
                                 Err(err) => {
+                                    let detail = sanitize_detail(&err.to_string());
+                                    issues.push(format!("/v1/events push probe failed: {detail}"));
                                     push_support = json!({
                                         "mode": "error",
-                                        "reason": sanitize_detail(&err.to_string()),
+                                        "reason": detail,
                                     });
                                 }
                             }
@@ -863,7 +895,7 @@ impl SharedRuntime {
     }
 }
 
-async fn shutdown_signal() {
+pub(crate) async fn shutdown_signal() {
     #[cfg(unix)]
     if let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
     {

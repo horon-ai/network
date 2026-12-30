@@ -92,11 +92,40 @@ impl Default for ServiceOptions {
     }
 }
 
+/// Normalizes `.`, `..`, trailing separators, and Windows ASCII casing before hashing a home path.
+fn normalize_path_for_hash(path: &Path) -> String {
+    use std::path::Component;
+    let abs = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut normalized = PathBuf::new();
+    for comp in abs.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    normalized.push(comp.as_os_str());
+                }
+            }
+            other => normalized.push(other.as_os_str()),
+        }
+    }
+    let mut text = normalized.to_string_lossy().into_owned();
+    while text.len() > 1 && (text.ends_with('/') || text.ends_with('\\')) {
+        if cfg!(windows) && text.len() == 3 && text.as_bytes()[1] == b':' {
+            break;
+        }
+        text.pop();
+    }
+    if cfg!(windows) {
+        text.make_ascii_lowercase();
+    }
+    text
+}
+
 /// Deterministic 12-hex-char identifier bound to a specific Horon Network home directory.
 #[must_use]
 pub fn home_hash(home: &Path) -> String {
-    let abs = std::path::absolute(home).unwrap_or_else(|_| home.to_path_buf());
-    let digest = Sha256::digest(abs.to_string_lossy().as_bytes());
+    let normalized = normalize_path_for_hash(home);
+    let digest = Sha256::digest(normalized.as_bytes());
     hex::encode(digest)[..12].to_owned()
 }
 
@@ -128,18 +157,47 @@ fn validate_clean_path(path: &Path, label: &str) -> Result<PathBuf> {
 }
 
 fn ensure_non_symlink_parent(dir: &Path) -> Result<()> {
-    if !dir.exists() {
-        Home::private_dir(dir)?;
-        return Ok(());
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "service directory must be a real directory, not a symlink: {}",
+                dir.display()
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            Home::private_dir(dir)?;
+            let meta = fs::symlink_metadata(dir)
+                .with_context(|| format!("cannot inspect service directory {}", dir.display()))?;
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "service directory must be a real directory, not a symlink: {}",
+                dir.display()
+            );
+            Ok(())
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("cannot inspect service directory {}", dir.display()))
+        }
     }
-    let meta = fs::symlink_metadata(dir)
-        .with_context(|| format!("cannot inspect service directory {}", dir.display()))?;
-    ensure!(
-        !meta.file_type().is_symlink() && meta.is_dir(),
-        "service directory must be a real directory, not a symlink: {}",
-        dir.display()
-    );
-    Ok(())
+}
+
+fn verify_non_symlink_parent_readonly(dir: &Path) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "service directory must be a real directory, not a symlink: {}",
+                dir.display()
+            );
+            Ok(())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => {
+            Err(err).with_context(|| format!("cannot inspect service directory {}", dir.display()))
+        }
+    }
 }
 
 fn ensure_non_symlink_target(path: &Path) -> Result<()> {
@@ -205,25 +263,31 @@ fn collect_process_service_env() -> (BTreeMap<String, String>, Vec<String>) {
 }
 
 fn default_service_dir(home: &Home, platform: ServicePlatform) -> Result<PathBuf> {
-    match platform {
-        ServicePlatform::MacOsLaunchAgent => Ok(std::env::home_dir()
+    let dir = match platform {
+        ServicePlatform::MacOsLaunchAgent => std::env::home_dir()
             .context("cannot resolve user home directory for LaunchAgents")?
             .join("Library")
-            .join("LaunchAgents")),
+            .join("LaunchAgents"),
         ServicePlatform::LinuxSystemdUser => {
-            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-                && !xdg.trim().is_empty()
-            {
-                return Ok(PathBuf::from(xdg).join("systemd").join("user"));
+            if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+                let trimmed = xdg.trim();
+                let candidate = Path::new(trimmed);
+                if !trimmed.is_empty() && candidate.is_absolute() {
+                    return validate_clean_path(
+                        &candidate.join("systemd").join("user"),
+                        "service directory",
+                    );
+                }
             }
-            Ok(std::env::home_dir()
+            std::env::home_dir()
                 .context("cannot resolve user home directory for systemd")?
                 .join(".config")
                 .join("systemd")
-                .join("user"))
+                .join("user")
         }
-        ServicePlatform::WindowsTaskHelper => Ok(home.0.clone()),
-    }
+        ServicePlatform::WindowsTaskHelper => home.0.clone(),
+    };
+    validate_clean_path(&dir, "service directory")
 }
 
 pub fn manifest_path(home: &Home, opts: &ServiceOptions) -> Result<PathBuf> {
@@ -237,7 +301,13 @@ pub fn manifest_path(home: &Home, opts: &ServiceOptions) -> Result<PathBuf> {
             dir.join(format!("{}.plist", launchd_label(&home_abs)))
         }
         ServicePlatform::LinuxSystemdUser => dir.join(systemd_unit_name(&home_abs)),
-        ServicePlatform::WindowsTaskHelper => dir.join("install-bot-task.ps1"),
+        ServicePlatform::WindowsTaskHelper => {
+            if opts.service_dir.is_some() {
+                dir.join(format!("install-bot-task-{}.ps1", home_hash(&home_abs)))
+            } else {
+                dir.join("install-bot-task.ps1")
+            }
+        }
     })
 }
 
@@ -256,7 +326,23 @@ fn xml_escape(input: &str) -> String {
     out
 }
 
-fn systemd_escape(input: &str) -> String {
+fn systemd_exec_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn systemd_env_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
     out.push('"');
     for ch in input.chars() {
@@ -275,8 +361,54 @@ fn systemd_path_escape(input: &str) -> String {
     input.replace('%', "%%")
 }
 
+/// Escapes all five PowerShell single-quote delimiters (`'`, U+2018, U+2019, U+201A, U+201B).
 fn powershell_single_quote(input: &str) -> String {
-    format!("'{}'", input.replace('\'', "''"))
+    let mut out = String::with_capacity(input.len() + 2);
+    out.push('\'');
+    for ch in input.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Quotes one argument for Win32 `CommandLineToArgvW` (used by Windows Task Scheduler `-Argument`).
+fn win32_quote_arg(arg: &str) -> String {
+    let mut out = String::with_capacity(arg.len() + 2);
+    out.push('"');
+    let mut backslashes = 0usize;
+    for ch in arg.chars() {
+        match ch {
+            '\\' => {
+                backslashes += 1;
+            }
+            '"' => {
+                for _ in 0..(backslashes * 2 + 1) {
+                    out.push('\\');
+                }
+                out.push('"');
+                backslashes = 0;
+            }
+            other => {
+                for _ in 0..backslashes {
+                    out.push('\\');
+                }
+                backslashes = 0;
+                out.push(other);
+            }
+        }
+    }
+    for _ in 0..(backslashes * 2) {
+        out.push('\\');
+    }
+    out.push('"');
+    out
 }
 
 /// Renders a macOS LaunchAgent property list for `horon-network bot run`.
@@ -363,22 +495,22 @@ pub fn render_systemd_unit(
     env: &BTreeMap<String, String>,
 ) -> String {
     let mut exec_parts = vec![
-        systemd_escape(&exe.to_string_lossy()),
+        systemd_exec_escape(&exe.to_string_lossy()),
         "--home".to_owned(),
-        systemd_escape(&home.to_string_lossy()),
+        systemd_exec_escape(&home.to_string_lossy()),
         "bot".to_owned(),
         "run".to_owned(),
     ];
     if let Some(cfg) = config_path {
         exec_parts.push("--config".to_owned());
-        exec_parts.push(systemd_escape(&cfg.to_string_lossy()));
+        exec_parts.push(systemd_exec_escape(&cfg.to_string_lossy()));
     }
     let exec_start = exec_parts.join(" ");
     let stdout_log = logs_dir.join("bot-service.stdout.log");
     let stderr_log = logs_dir.join("bot-service.stderr.log");
     let env_lines: String = env
         .iter()
-        .map(|(k, v)| format!("Environment={}\n", systemd_escape(&format!("{k}={v}"))))
+        .map(|(k, v)| format!("Environment={}\n", systemd_env_escape(&format!("{k}={v}"))))
         .collect();
 
     format!(
@@ -406,34 +538,38 @@ WantedBy=default.target
 }
 
 /// Renders a Windows PowerShell Task Scheduler helper script (honest manual/user-level scope).
+/// Uses UTF-8 BOM + CRLF for Windows PowerShell 5.1 non-ASCII path compatibility, Win32
+/// `CommandLineToArgvW` argument quoting, and `ExecutionTimeLimit = 'PT0S'` (no 72h auto-kill).
 pub fn render_windows_task_script(home: &Path, exe: &Path, config_path: Option<&Path>) -> String {
     let task_name = windows_task_name(home);
-    let mut arg_list = format!(
-        "--home \"{}\" bot run",
-        home.to_string_lossy().replace('"', "`\"")
-    );
+    let mut args = vec![
+        "--home".to_owned(),
+        win32_quote_arg(&home.to_string_lossy()),
+        "bot".to_owned(),
+        "run".to_owned(),
+    ];
     if let Some(cfg) = config_path {
-        arg_list.push_str(&format!(
-            " --config \"{}\"",
-            cfg.to_string_lossy().replace('"', "`\"")
-        ));
+        args.push("--config".to_owned());
+        args.push(win32_quote_arg(&cfg.to_string_lossy()));
     }
-    format!(
-        r#"# Horon Network Bot Daemon - Windows Task Scheduler registration helper
-# Run in PowerShell as the current user. Secrets stay in private bot.env, never in this script.
-$ErrorActionPreference = 'Stop'
-$TaskName = {task}
-$Action = New-ScheduledTaskAction -Execute {exe} -Argument {args}
-$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
-$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null
-Start-ScheduledTask -TaskName $TaskName
-Write-Host "Registered and started scheduled task: $TaskName"
-"#,
+    let arg_list = args.join(" ");
+    let body = format!(
+        "# Horon Network Bot Daemon - Windows Task Scheduler registration helper\r\n\
+# Run in PowerShell as the current user. Secrets stay in private bot.env, never in this script.\r\n\
+$ErrorActionPreference = 'Stop'\r\n\
+$TaskName = {task}\r\n\
+$Action = New-ScheduledTaskAction -Execute {exe} -Argument {args}\r\n\
+$Trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME\r\n\
+$Settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)\r\n\
+$Settings.ExecutionTimeLimit = 'PT0S'\r\n\
+Register-ScheduledTask -TaskName $TaskName -Action $Action -Trigger $Trigger -Settings $Settings -Force | Out-Null\r\n\
+Start-ScheduledTask -TaskName $TaskName\r\n\
+Write-Host \"Registered and started scheduled task: $TaskName\"\r\n",
         task = powershell_single_quote(&task_name),
         exe = powershell_single_quote(&exe.to_string_lossy()),
         args = powershell_single_quote(&arg_list),
-    )
+    );
+    format!("\u{feff}{body}")
 }
 
 #[cfg(target_os = "macos")]
@@ -469,12 +605,55 @@ fn run_service_cmd(program: &str, args: &[&str]) -> Result<String> {
     Ok(stdout)
 }
 
+fn run_service_cmd_status(program: &str, args: &[&str]) -> Result<(Option<i32>, String, String)> {
+    let output = Command::new(program)
+        .args(args)
+        .output()
+        .with_context(|| format!("cannot execute `{program}`"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+    Ok((output.status.code(), stdout, stderr))
+}
+
+#[cfg(target_os = "macos")]
+fn launchctl_bootout_and_wait(service_ref: &str) -> Result<bool> {
+    let (code, stdout, stderr) = run_service_cmd_status("launchctl", &["bootout", service_ref])?;
+    match code {
+        Some(0) => {
+            // `launchctl bootout` returns asynchronously before the running daemon finishes
+            // SIGTERM cleanup; wait briefly until launchd drops the job so immediate bootstrap
+            // does not race with exit 5/37.
+            for _ in 0..30 {
+                if run_service_cmd("launchctl", &["print", service_ref]).is_err() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+            Ok(true)
+        }
+        // 3 (ESRCH / no such process) and 113 (Could not find specified service) mean already unloaded.
+        Some(3 | 113) => Ok(false),
+        other => {
+            let detail = if stderr.is_empty() { stdout } else { stderr };
+            bail!("`launchctl bootout {service_ref}` failed (exit {other:?}): {detail}")
+        }
+    }
+}
+
 /// Installs the OS background service manifest for `home` and optionally loads/starts it.
 pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     home.prepare()?;
     let home_abs = validate_clean_path(&home.0, "home")?;
+    let installed_bin = home_abs
+        .join("bin")
+        .join(format!("horon-network{}", std::env::consts::EXE_SUFFIX));
     let exe_raw = match &opts.executable {
         Some(path) => path.clone(),
+        None if fs::symlink_metadata(&installed_bin)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file()) =>
+        {
+            installed_bin
+        }
         None => std::env::current_exe().context("cannot determine horon-network executable")?,
     };
     let exe_abs = validate_clean_path(&exe_raw, "executable")?;
@@ -516,7 +695,7 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                     let domain = macos_gui_domain()?;
                     let target_str = target.to_string_lossy().into_owned();
                     let service_ref = format!("{domain}/{label}");
-                    let _ = run_service_cmd("launchctl", &["bootout", &service_ref]);
+                    let _ = launchctl_bootout_and_wait(&service_ref);
                     if let Err(err) =
                         run_service_cmd("launchctl", &["bootstrap", &domain, &target_str])
                     {
@@ -555,9 +734,17 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
             if !opts.no_load {
                 #[cfg(target_os = "linux")]
                 {
-                    run_service_cmd("systemctl", &["--user", "daemon-reload"])?;
-                    run_service_cmd("systemctl", &["--user", "enable", "--now", &unit])?;
-                    loaded = true;
+                    let res = run_service_cmd("systemctl", &["--user", "daemon-reload"])
+                        .and_then(|_| run_service_cmd("systemctl", &["--user", "enable", &unit]))
+                        .and_then(|_| run_service_cmd("systemctl", &["--user", "restart", &unit]));
+                    match res {
+                        Ok(_) => loaded = true,
+                        Err(err) => {
+                            notes.push(format!(
+                                "unit written, but systemctl --user failed ({err}); in a user systemd session run: systemctl --user daemon-reload && systemctl --user enable --now {unit}"
+                            ));
+                        }
+                    }
                 }
                 #[cfg(not(target_os = "linux"))]
                 {
@@ -602,10 +789,8 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
 /// Unloads and removes the managed OS service manifest for `home`. Never deletes keys or data.
 pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     let target = manifest_path(home, opts)?;
-    if let Some(parent) = target.parent()
-        && parent.exists()
-    {
-        ensure_non_symlink_parent(parent)?;
+    if let Some(parent) = target.parent() {
+        verify_non_symlink_parent_readonly(parent)?;
     }
     ensure_non_symlink_target(&target)?;
     let existed = fs::symlink_metadata(&target).is_ok();
@@ -617,7 +802,7 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                 #[cfg(target_os = "macos")]
                 if let Ok(domain) = macos_gui_domain() {
                     let service_ref = format!("{domain}/{}", launchd_label(&home.0));
-                    if run_service_cmd("launchctl", &["bootout", &service_ref]).is_ok() {
+                    if launchctl_bootout_and_wait(&service_ref).unwrap_or(false) {
                         unloaded = true;
                     }
                 }
@@ -630,7 +815,6 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                     {
                         unloaded = true;
                     }
-                    let _ = run_service_cmd("systemctl", &["--user", "daemon-reload"]);
                 }
             }
             ServicePlatform::WindowsTaskHelper => {}
@@ -643,6 +827,12 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
     } else {
         false
     };
+    #[cfg(target_os = "linux")]
+    if !opts.no_load && opts.platform == ServicePlatform::LinuxSystemdUser {
+        let unit = systemd_unit_name(&home.0);
+        let _ = run_service_cmd("systemctl", &["--user", "daemon-reload"]);
+        let _ = run_service_cmd("systemctl", &["--user", "reset-failed", &unit]);
+    }
     Ok(json!({
         "uninstalled": true,
         "platform": opts.platform.as_str(),
@@ -655,7 +845,9 @@ pub fn uninstall_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
 /// Best-effort cleanup hook invoked by `horon-network uninstall`.
 pub fn uninstall_managed_if_present(home: &Home) -> Result<Value> {
     let opts = ServiceOptions::default();
-    let target = manifest_path(home, &opts)?;
+    let Ok(target) = manifest_path(home, &opts) else {
+        return Ok(json!({"present": false, "removed": false}));
+    };
     if fs::symlink_metadata(&target).is_err() {
         return Ok(json!({"present": false, "removed": false}));
     }
@@ -666,7 +858,7 @@ pub fn uninstall_managed_if_present(home: &Home) -> Result<Value> {
 pub fn control_service(home: &Home, opts: &ServiceOptions, action: &str) -> Result<Value> {
     let target = manifest_path(home, opts)?;
     if let Some(parent) = target.parent() {
-        ensure_non_symlink_parent(parent)?;
+        verify_non_symlink_parent_readonly(parent)?;
     }
     let meta = fs::symlink_metadata(&target).with_context(|| {
         format!(
@@ -703,12 +895,12 @@ pub fn control_service(home: &Home, opts: &ServiceOptions, action: &str) -> Resu
                         }
                     }
                     "stop" => {
-                        let _ = run_service_cmd("launchctl", &["bootout", &service_ref]);
+                        launchctl_bootout_and_wait(&service_ref)?;
                     }
                     "restart" => {
                         if run_service_cmd("launchctl", &["kickstart", "-k", &service_ref]).is_err()
                         {
-                            let _ = run_service_cmd("launchctl", &["bootout", &service_ref]);
+                            launchctl_bootout_and_wait(&service_ref)?;
                             run_service_cmd("launchctl", &["bootstrap", &domain, &target_str])?;
                         }
                     }
@@ -956,5 +1148,106 @@ mod tests {
         );
         assert!(unit.contains("StandardOutput=append:") && unit.contains("home%%100"));
         assert!(unit.contains("StandardError=append:") && unit.contains("home%%100"));
+    }
+
+    #[test]
+    fn round2_service_escaping_normalization_readonly_control_and_windows_hardening() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // R2B-3: systemd ExecStart escapes `$` as `$$` while Environment keeps `$` literal.
+        let dollar_home = tmp.path().join("dir$prod");
+        let mut env = BTreeMap::new();
+        env.insert("HTTP_PROXY".into(), "http://127.0.0.1:8080/$x".into());
+        let unit = render_systemd_unit(
+            &dollar_home,
+            &tmp.path().join("horon-network"),
+            None,
+            &dollar_home.join("logs"),
+            &env,
+        );
+        assert!(
+            unit.contains("dir$$prod"),
+            "ExecStart must escape $: {unit}"
+        );
+        assert!(
+            unit.contains("Environment=\"HTTP_PROXY=http://127.0.0.1:8080/$x\""),
+            "Environment must not double $: {unit}"
+        );
+
+        // R2B-1 & R2B-6: Windows helper uses UTF-8 BOM + CRLF, escapes Unicode smart quotes,
+        // quotes trailing backslashes per Win32 CommandLineToArgvW, and sets PT0S unlimited runtime.
+        let ps1 = render_windows_task_script(
+            Path::new(r"C:\Users\O’Brien\horon\"),
+            Path::new(r"C:\Program Files\horon-network\horon-network.exe"),
+            Some(Path::new(r"C:\Users\한글\bots.json")),
+        );
+        assert!(ps1.starts_with('\u{feff}'));
+        assert!(ps1.contains("\r\n"));
+        assert!(
+            ps1.contains("O’’Brien"),
+            "Unicode right single quote must be doubled: {ps1}"
+        );
+        assert!(
+            ps1.contains(r#"--home "C:\Users\O’’Brien\horon\\""#),
+            "trailing backslash must be doubled before closing quote: {ps1}"
+        );
+        assert!(ps1.contains("$Settings.ExecutionTimeLimit = 'PT0S'"));
+
+        // R2B-10: home_hash normalizes `..` and trailing slashes, control_service does not create
+        // missing service dirs, and shared --service-dir scopes Windows helper filename by hash.
+        let a = tmp.path().join("norm");
+        let b = tmp.path().join("sub").join("..").join("norm");
+        assert_eq!(home_hash(&a), home_hash(&b));
+
+        let nonexistent_svc = tmp.path().join("never-created-svc");
+        let ctrl_opts = ServiceOptions {
+            platform: ServicePlatform::LinuxSystemdUser,
+            service_dir: Some(nonexistent_svc.clone()),
+            config_path: None,
+            no_load: true,
+            executable: None,
+        };
+        assert!(control_service(&Home(a.clone()), &ctrl_opts, "start").is_err());
+        assert!(
+            !nonexistent_svc.exists(),
+            "control_service must not create missing service_dir on failure"
+        );
+
+        let win_shared = ServiceOptions {
+            platform: ServicePlatform::WindowsTaskHelper,
+            service_dir: Some(tmp.path().join("shared")),
+            config_path: None,
+            no_load: true,
+            executable: None,
+        };
+        let win_path = manifest_path(&Home(a.clone()), &win_shared).unwrap();
+        assert!(
+            win_path
+                .file_name()
+                .unwrap()
+                .to_string_lossy()
+                .contains(&home_hash(&a))
+        );
+
+        // R2B-2: install_service prefers `<home>/bin/horon-network` when executable is None.
+        let home_with_bin = Home(tmp.path().join("with-bin"));
+        home_with_bin.prepare().unwrap();
+        let bin_dir = home_with_bin.0.join("bin");
+        fs::create_dir_all(&bin_dir).unwrap();
+        let installed_bin = bin_dir.join(format!("horon-network{}", std::env::consts::EXE_SUFFIX));
+        fs::write(&installed_bin, b"fake").unwrap();
+        let auto_opts = ServiceOptions {
+            platform: ServicePlatform::LinuxSystemdUser,
+            service_dir: Some(tmp.path().join("auto-svc")),
+            config_path: None,
+            no_load: true,
+            executable: None,
+        };
+        let out = install_service(&home_with_bin, &auto_opts).unwrap();
+        let rendered = fs::read_to_string(out["manifest"].as_str().unwrap()).unwrap();
+        assert!(
+            rendered.contains(&installed_bin.to_string_lossy().into_owned()),
+            "service manifest should prefer <home>/bin/horon-network: {rendered}"
+        );
     }
 }

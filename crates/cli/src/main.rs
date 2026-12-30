@@ -274,9 +274,9 @@ enum BotCommand {
     Init {
         /// Preset name (pickle, grok-bot, muse, claude-duet, omp, horon-agent, claude, codex, omo, openai, anthropic, webhook, ndjson, command, inbox).
         preset: String,
-        /// Relay actor identity bound to this bot (must be a non-human agent key).
-        #[arg(long = "actor", default_value = "horon")]
-        bot_actor: String,
+        /// Relay actor identity bound to this bot (defaults to preset's built-in agent or `horon`).
+        #[arg(long = "actor")]
+        bot_actor: Option<String>,
         /// Room name to subscribe to (repeat for multiple rooms; omit for all joined rooms).
         #[arg(long = "room")]
         rooms: Vec<String>,
@@ -290,8 +290,8 @@ enum BotCommand {
     /// Print a preset bots.json snippet and required bot.env variables without writing files.
     Template {
         preset: String,
-        #[arg(long = "actor", default_value = "horon")]
-        bot_actor: String,
+        #[arg(long = "actor")]
+        bot_actor: Option<String>,
         #[arg(long = "room")]
         rooms: Vec<String>,
     },
@@ -448,7 +448,14 @@ fn available(program: &str) -> bool {
 async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value> {
     const MAX_HEALTH_BODY: usize = 16 * 1024;
     let raw = url_override
-        .or_else(|| std::env::var("HORON_NETWORK_URL").ok())
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            std::env::var("HORON_NETWORK_URL")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+        })
         .or_else(|| home.endpoint().ok().map(|ep| ep.url))
         .unwrap_or_else(|| "http://127.0.0.1:8787".to_owned());
     let trimmed = raw.trim_end_matches('/');
@@ -591,14 +598,34 @@ async fn execute(
             bot_service_dir,
             bot_no_load,
         } => {
+            // Validate bot preset and existing bots.json symlink safety BEFORE mutating the home
+            // or starting the local relay.
+            let preset_name = bot_preset.as_deref().unwrap_or("omp");
+            if bot_daemon {
+                let _ = horon_network_adapters::bot::preset_bot(
+                    preset_name,
+                    default_preset_actor(preset_name),
+                    Vec::new(),
+                )?;
+                let bots_path = home.path("bots.json");
+                match std::fs::symlink_metadata(&bots_path) {
+                    Ok(meta) => ensure!(
+                        !meta.file_type().is_symlink() && meta.is_file(),
+                        "bot config must be a regular non-symlink file: {}",
+                        bots_path.display()
+                    ),
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err.into()),
+                }
+            }
             let mut out = home.setup(bind, no_start).await?;
             if bot_daemon {
-                let preset = bot_preset.as_deref().unwrap_or("omp");
-                let init_info = if !home.path("bots.json").exists() {
+                let bots_exists = std::fs::symlink_metadata(home.path("bots.json")).is_ok();
+                let init_info = if !bots_exists {
                     Some(bot_daemon::init_bot_config(
                         home,
-                        preset,
-                        default_preset_actor(preset),
+                        preset_name,
+                        default_preset_actor(preset_name),
                         Vec::new(),
                         None,
                         false,
@@ -606,12 +633,13 @@ async fn execute(
                 } else {
                     None
                 };
+                let installed_exe = out["install"]["binary"].as_str().map(PathBuf::from);
                 let svc_opts = service::ServiceOptions {
                     platform: service::ServicePlatform::current(),
                     service_dir: bot_service_dir,
                     config_path: None,
                     no_load: bot_no_load || no_start,
-                    executable: None,
+                    executable: installed_exe,
                 };
                 let installed_svc = service::install_service(home, &svc_opts)?;
                 if let Some(obj) = out.as_object_mut() {
@@ -827,7 +855,7 @@ async fn execute(
             'outer: loop {
                 if polling_only {
                     let response = tokio::select! {
-                        _ = tokio::signal::ctrl_c() => break 'outer,
+                        _ = bot_daemon::shutdown_signal() => break 'outer,
                         r = drain_watch_room(&client, &room, &mut after, compact) => r,
                     };
                     match response {
@@ -839,27 +867,28 @@ async fn execute(
                         }
                     }
                     tokio::select! {
-                        _ = tokio::signal::ctrl_c() => break 'outer,
+                        _ = bot_daemon::shutdown_signal() => break 'outer,
                         _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
                     }
                     continue;
                 }
 
                 let connect = tokio::select! {
-                    _ = tokio::signal::ctrl_c() => break 'outer,
+                    _ = bot_daemon::shutdown_signal() => break 'outer,
                     res = EventStream::connect(&endpoint, actor, &identity) => res,
                 };
                 match connect {
                     Ok((_, mut stream)) => {
+                        let connected_at = Instant::now();
                         let catchup = tokio::select! {
-                            _ = tokio::signal::ctrl_c() => {
+                            _ = bot_daemon::shutdown_signal() => {
                                 stream.close().await;
                                 break 'outer;
                             }
                             r = drain_watch_room(&client, &room, &mut after, compact) => r,
                         };
                         match catchup {
-                            Ok(()) => delay = 1,
+                            Ok(()) => {}
                             Err(WatchDrainError::Fatal(e)) => {
                                 stream.close().await;
                                 return Err(e);
@@ -869,7 +898,7 @@ async fn execute(
                                 delay = (delay * 2).min(30);
                                 eprintln!("relay unavailable, retrying in {delay}s from {after}");
                                 tokio::select! {
-                                    _ = tokio::signal::ctrl_c() => break 'outer,
+                                    _ = bot_daemon::shutdown_signal() => break 'outer,
                                     _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
                                 }
                                 continue;
@@ -878,8 +907,11 @@ async fn execute(
 
                         let mut need_backoff = false;
                         loop {
+                            if connected_at.elapsed() >= Duration::from_secs(10) {
+                                delay = 1;
+                            }
                             let ev = tokio::select! {
-                                _ = tokio::signal::ctrl_c() => {
+                                _ = bot_daemon::shutdown_signal() => {
                                     stream.close().await;
                                     break 'outer;
                                 }
@@ -888,7 +920,7 @@ async fn execute(
                             match ev {
                                 Ok(RelayPushEvent::Message { room: r, .. }) if r == room => {
                                     let res = tokio::select! {
-                                        _ = tokio::signal::ctrl_c() => {
+                                        _ = bot_daemon::shutdown_signal() => {
                                             stream.close().await;
                                             break 'outer;
                                         }
@@ -910,7 +942,7 @@ async fn execute(
                                 Ok(RelayPushEvent::RoomsChanged { .. })
                                 | Ok(RelayPushEvent::Resync) => {
                                     let res = tokio::select! {
-                                        _ = tokio::signal::ctrl_c() => {
+                                        _ = bot_daemon::shutdown_signal() => {
                                             stream.close().await;
                                             break 'outer;
                                         }
@@ -944,12 +976,15 @@ async fn execute(
                             }
                         }
                         if need_backoff {
+                            if connected_at.elapsed() >= Duration::from_secs(10) {
+                                delay = 1;
+                            }
                             delay = (delay * 2).min(30);
                             eprintln!(
                                 "relay stream interrupted, retrying in {delay}s from {after}"
                             );
                             tokio::select! {
-                                _ = tokio::signal::ctrl_c() => break 'outer,
+                                _ = bot_daemon::shutdown_signal() => break 'outer,
                                 _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
                             }
                         }
@@ -964,7 +999,7 @@ async fn execute(
                         delay = (delay * 2).min(30);
                         eprintln!("relay unavailable, retrying in {delay}s from {after}");
                         tokio::select! {
-                            _ = tokio::signal::ctrl_c() => break 'outer,
+                            _ = bot_daemon::shutdown_signal() => break 'outer,
                             _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
                         }
                     }
@@ -1020,19 +1055,29 @@ async fn execute(
                     rooms,
                     config,
                     force,
-                } => bot_daemon::init_bot_config(
-                    home,
-                    &preset,
-                    &bot_actor,
-                    rooms,
-                    config.as_deref(),
-                    force,
-                ),
+                } => {
+                    let resolved_actor = bot_actor
+                        .as_deref()
+                        .unwrap_or_else(|| default_preset_actor(&preset));
+                    bot_daemon::init_bot_config(
+                        home,
+                        &preset,
+                        resolved_actor,
+                        rooms,
+                        config.as_deref(),
+                        force,
+                    )
+                }
                 Template {
                     preset,
                     bot_actor,
                     rooms,
-                } => bot_daemon::render_template(&preset, &bot_actor, rooms),
+                } => {
+                    let resolved_actor = bot_actor
+                        .as_deref()
+                        .unwrap_or_else(|| default_preset_actor(&preset));
+                    bot_daemon::render_template(&preset, resolved_actor, rooms)
+                }
                 Run { config, once } => {
                     bot_daemon::run_daemon(
                         home,
