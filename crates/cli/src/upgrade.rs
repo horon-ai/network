@@ -71,6 +71,8 @@ fn https_client(total_timeout: Duration) -> Result<reqwest::Client> {
             attempt.error("too many redirects")
         } else if attempt.url().scheme() != "https" {
             attempt.error("refusing redirect to non-HTTPS URL")
+        } else if !attempt.url().username().is_empty() || attempt.url().password().is_some() {
+            attempt.error("refusing redirect URL with embedded credentials")
         } else {
             attempt.follow()
         }
@@ -82,6 +84,16 @@ fn https_client(total_timeout: Duration) -> Result<reqwest::Client> {
         .timeout(total_timeout)
         .build()
         .context("cannot initialize HTTPS client")
+}
+
+fn validate_remote_https_url(raw: &str) -> Result<()> {
+    let parsed = reqwest::Url::parse(raw).context("invalid HTTPS URL")?;
+    ensure!(parsed.scheme() == "https", "URL must use HTTPS");
+    ensure!(
+        parsed.username().is_empty() && parsed.password().is_none(),
+        "URL must not contain embedded credentials"
+    );
+    Ok(())
 }
 
 fn local_probe_client() -> Result<reqwest::Client> {
@@ -96,6 +108,7 @@ fn local_probe_client() -> Result<reqwest::Client> {
 
 async fn load_manifest_bytes(source: &str) -> Result<Vec<u8>> {
     if source.starts_with("https://") {
+        validate_remote_https_url(source)?;
         let client = https_client(Duration::from_secs(30))?;
         let mut res = client
             .get(source)
@@ -165,6 +178,7 @@ async fn download_artifact(
         expected_size > 0 && expected_size <= MAX_ARTIFACT_BYTES,
         "artifact size outside allowed range"
     );
+    validate_remote_https_url(url)?;
     let dir = tempfile::tempdir_in(&home.0)?;
     let dest = dir
         .path()
@@ -228,6 +242,21 @@ pub fn sign_manifest_file(
     output_path: &Path,
     public_out: Option<&Path>,
 ) -> Result<Value> {
+    let key_meta = fs::symlink_metadata(key_path)
+        .with_context(|| format!("cannot inspect {}", key_path.display()))?;
+    ensure!(
+        !key_meta.file_type().is_symlink() && key_meta.is_file(),
+        "release signing key must be a regular non-symlink file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        ensure!(
+            key_meta.permissions().mode() & 0o077 == 0,
+            "release signing key {} must be owner-only (chmod 600)",
+            key_path.display()
+        );
+    }
     let manifest: ReleaseManifest = home::read(manifest_path)?;
     let key_bytes = Zeroizing::new(
         fs::read(key_path).with_context(|| format!("cannot read {}", key_path.display()))?,
@@ -444,6 +473,13 @@ pub async fn run_update(home: &Home, opts: UpdateOptions) -> Result<Value> {
                 "version": CURRENT_VERSION,
                 "manifest_verified": true,
             }));
+        }
+        let state = UpgradeState::load(&home.0)?;
+        if !opts.force && state.failed_versions.contains(&signed.manifest.version) {
+            bail!(
+                "version {} previously failed verification and was rolled back; pass --force to retry",
+                signed.manifest.version
+            );
         }
         let artifact = signed.manifest.artifact_for(current_target())?;
         let (source_path, temp_dir) = if let Some(local_artifact) = opts.artifact {

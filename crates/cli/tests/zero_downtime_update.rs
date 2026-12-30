@@ -108,6 +108,15 @@ fn decode(o: Output) -> Value {
     serde_json::from_slice(&o.stdout).unwrap()
 }
 
+fn write_secret_key(path: &Path, id: &Identity) {
+    fs::write(path, serde_json::to_vec(id).unwrap()).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+}
+
 fn write_signed_manifest(
     node: &Node,
     dir: &Path,
@@ -167,19 +176,37 @@ fn manifest_signing_enforces_pin_integrity_protocol_downgrade_and_lock_rules() {
     let work = tempfile::tempdir().unwrap();
     let signer_key = work.path().join("release.key");
     let other_key = work.path().join("other.key");
-    fs::write(
-        &signer_key,
-        serde_json::to_vec(&Identity::generate()).unwrap(),
-    )
-    .unwrap();
-    fs::write(
-        &other_key,
-        serde_json::to_vec(&Identity::generate()).unwrap(),
-    )
-    .unwrap();
+    write_secret_key(&signer_key, &Identity::generate());
+    let other_id = Identity::generate();
+    write_secret_key(&other_key, &other_id);
     let other_pub = work.path().join("other.pub.json");
-    let other_id: Identity = serde_json::from_slice(&fs::read(&other_key).unwrap()).unwrap();
     fs::write(&other_pub, serde_json::to_vec(&other_id.public()).unwrap()).unwrap();
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let loose_key = work.path().join("loose.key");
+        fs::write(
+            &loose_key,
+            serde_json::to_vec(&Identity::generate()).unwrap(),
+        )
+        .unwrap();
+        fs::set_permissions(&loose_key, fs::Permissions::from_mode(0o644)).unwrap();
+        let dummy_unsigned = work.path().join("dummy.unsigned.json");
+        fs::write(&dummy_unsigned, b"{}").unwrap();
+        let err = n.deny(&[
+            "manifest-sign",
+            dummy_unsigned.to_str().unwrap(),
+            "--key",
+            loose_key.to_str().unwrap(),
+            "--output",
+            work.path().join("never.json").to_str().unwrap(),
+        ]);
+        assert!(
+            err["error"].as_str().unwrap().contains("chmod 600"),
+            "expected chmod 600 rejection, got: {err}"
+        );
+    }
 
     let bin_path = Path::new(BIN);
     let (signed, pub_key) = write_signed_manifest(
@@ -242,6 +269,22 @@ fn manifest_signing_enforces_pin_integrity_protocol_downgrade_and_lock_rules() {
         pub_key.to_str().unwrap(),
         "--artifact",
         BIN,
+    ]);
+
+    // Plain HTTP and credential-bearing HTTPS manifest URLs are rejected before network I/O.
+    n.deny(&[
+        "update-check",
+        "--manifest",
+        "http://example.invalid/release-manifest.json",
+        "--signer",
+        pub_key.to_str().unwrap(),
+    ]);
+    n.deny(&[
+        "update-check",
+        "--manifest",
+        "https://user:pass@example.invalid/release-manifest.json",
+        "--signer",
+        pub_key.to_str().unwrap(),
     ]);
 
     // Downgrade is refused without explicit --allow-downgrade.
@@ -318,11 +361,7 @@ async fn live_zero_downtime_update_and_manual_rollback_preserve_traffic() {
 
     let work = tempfile::tempdir().unwrap();
     let signer_key = work.path().join("release.key");
-    fs::write(
-        &signer_key,
-        serde_json::to_vec(&Identity::generate()).unwrap(),
-    )
-    .unwrap();
+    write_secret_key(&signer_key, &Identity::generate());
     let (signed, pub_key) = write_signed_manifest(
         &n,
         work.path(),
@@ -465,11 +504,7 @@ fn broken_replacement_binary_triggers_automatic_rollback_and_keeps_service_alive
 
     let work = tempfile::tempdir().unwrap();
     let signer_key = work.path().join("release.key");
-    fs::write(
-        &signer_key,
-        serde_json::to_vec(&Identity::generate()).unwrap(),
-    )
-    .unwrap();
+    write_secret_key(&signer_key, &Identity::generate());
 
     let bad_bin = work
         .path()
@@ -540,4 +575,22 @@ fn broken_replacement_binary_triggers_automatic_rollback_and_keeps_service_alive
 
     let audit = fs::read_to_string(n.home.join("setup/upgrade-audit.jsonl")).unwrap();
     assert!(audit.contains("upgrade_rolled_back"));
+
+    // Anti-loop guard refuses retrying the failed version without --force.
+    let retry_err = n.deny(&[
+        "update",
+        "--manifest",
+        bad_manifest.to_str().unwrap(),
+        "--signer",
+        pub_key.to_str().unwrap(),
+        "--artifact",
+        bad_bin.to_str().unwrap(),
+    ]);
+    assert!(
+        retry_err["error"]
+            .as_str()
+            .unwrap()
+            .contains("previously failed"),
+        "expected anti-loop rejection, got: {retry_err}"
+    );
 }
