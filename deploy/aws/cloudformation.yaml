@@ -35,6 +35,8 @@ Parameters:
   HoronImage:
     Type: String
     Default: ghcr.io/horon-ai/network:0.1.0
+    AllowedPattern: "^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,255}$"
+    ConstraintDescription: Must be a valid container image reference without whitespace or shell metacharacters.
     Description: Verified Horon Network linux/amd64 container image tag or digest.
 
   InstanceType:
@@ -71,6 +73,8 @@ Parameters:
   SshCidr:
     Type: String
     Default: ""
+    AllowedPattern: "^$|^(([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])\\.){3}([0-9]|[1-9][0-9]|1[0-9]{2}|2[0-4][0-9]|25[0-5])/([0-9]|[1-2][0-9]|3[0-2])$"
+    ConstraintDescription: Leave empty or provide a valid IPv4 CIDR block such as 203.0.113.10/32.
     Description: Optional CIDR allowed on TCP port 22 (leave empty to use AWS SSM Session Manager only).
 
 Conditions:
@@ -187,6 +191,10 @@ Resources:
             echo "[horon-network] Invalid DomainName parameter." >&2
             exit 1
           fi
+          if [[ ! "$IMAGE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,255}$ ]]; then
+            echo "[horon-network] Invalid HoronImage parameter." >&2
+            exit 1
+          fi
 
           dnf install -y docker
           systemctl enable --now docker
@@ -219,7 +227,7 @@ Resources:
           fi
           mountpoint -q "$DATA_DIR" || mount "$DATA_DIR"
           chown 10001:10001 "$DATA_DIR"
-          chmod 700 "$DATA_DIR" /var/backups/horon
+          chmod 700 "$DATA_DIR" /var/backups/horon /var/lib/caddy/data /var/lib/caddy/config
 
           cat > /etc/horon/Caddyfile <<EOF
           $DOMAIN {
@@ -228,6 +236,7 @@ Resources:
                   X-Content-Type-Options "nosniff"
                   X-Frame-Options "DENY"
                   Referrer-Policy "no-referrer"
+                  Cross-Origin-Resource-Policy "same-origin"
                   -Server
               }
               request_body {
@@ -259,7 +268,7 @@ Resources:
 
           # Initialize /data once and emit only the public relay fingerprint (never private keys).
           if [ ! -f "$DATA_DIR/endpoint.json" ]; then
-            BOOTSTRAP_OUT="$(docker run --rm --user 10001:10001 -v "$DATA_DIR:/data" "$IMAGE" --home /data setup --bind 127.0.0.1:8787 --no-start --json)"
+            BOOTSTRAP_OUT="$(docker run --rm --user 10001:10001 --read-only --tmpfs /tmp:size=64m,noexec,nosuid --cap-drop ALL --security-opt no-new-privileges:true -v "$DATA_DIR:/data" "$IMAGE" --home /data setup --bind 127.0.0.1:8787 --no-start --json)"
             RELAY_FP="$(printf '%s' "$BOOTSTRAP_OUT" | sed -n 's/.*"relay":"\([0-9a-f]\{64\}\)".*/\1/p')"
             echo "[horon-network] Initialized relay data volume; public relay fingerprint: $RELAY_FP"
           fi

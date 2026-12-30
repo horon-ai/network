@@ -8,6 +8,10 @@ if [[ ! "$DOMAIN" =~ ^[a-zA-Z0-9]([a-zA-Z0-9.-]{0,251}[a-zA-Z0-9])?$ ]]; then
   echo "[horon-network] Invalid horon-domain metadata value." >&2
   exit 1
 fi
+if [[ ! "$IMAGE" =~ ^[a-zA-Z0-9][a-zA-Z0-9._/@:-]{0,255}$ ]]; then
+  echo "[horon-network] Invalid horon-image metadata value." >&2
+  exit 1
+fi
 DATA_DEV="/dev/disk/by-id/google-horon-data"
 DATA_DIR="/var/lib/horon"
 
@@ -36,7 +40,7 @@ if ! grep -q "$DEV_UUID" /etc/fstab; then
 fi
 mountpoint -q "$DATA_DIR" || mount "$DATA_DIR"
 chown 10001:10001 "$DATA_DIR"
-chmod 700 "$DATA_DIR" /var/backups/horon
+chmod 700 "$DATA_DIR" /var/backups/horon /var/lib/caddy/data /var/lib/caddy/config
 
 cat > /etc/horon/Caddyfile <<EOF
 ${DOMAIN} {
@@ -45,6 +49,7 @@ ${DOMAIN} {
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
         Referrer-Policy "no-referrer"
+        Cross-Origin-Resource-Policy "same-origin"
         -Server
     }
     request_body {
@@ -76,7 +81,7 @@ docker pull caddy:2.10-alpine
 
 # Initialize /data once and log only the public relay fingerprint (never private keys).
 if [ ! -f "${DATA_DIR}/endpoint.json" ]; then
-  BOOTSTRAP_OUT="$(docker run --rm --user 10001:10001 -v "${DATA_DIR}:/data" "$IMAGE" --home /data setup --bind 127.0.0.1:8787 --no-start --json)"
+  BOOTSTRAP_OUT="$(docker run --rm --user 10001:10001 --read-only --tmpfs /tmp:size=64m,noexec,nosuid --cap-drop ALL --security-opt no-new-privileges:true -v "${DATA_DIR}:/data" "$IMAGE" --home /data setup --bind 127.0.0.1:8787 --no-start --json)"
   RELAY_FP="$(printf '%s' "$BOOTSTRAP_OUT" | sed -n 's/.*"relay":"\([0-9a-f]\{64\}\)".*/\1/p')"
   echo "[horon-network] Initialized relay data disk; public relay fingerprint: ${RELAY_FP}"
 fi

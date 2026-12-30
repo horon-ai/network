@@ -380,7 +380,7 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --dir uploaded
           cd uploaded
           sha256sum --check --strict SHA256SUMS
-          for file in SHA256SUMS release-manifest*.json horon-network-*; do
+          for file in SHA256SUMS release-manifest*.json release-signing-key.pub.json horon-network-*; do
             [[ -e "$file" ]] || continue
             gh attestation verify "$file" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
