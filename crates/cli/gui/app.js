@@ -136,7 +136,8 @@ let rooms = [],
   join = '',
   forceScrollBottom = true,
   renderedCount = 0,
-  messagesDirty = true;
+  messagesDirty = true,
+  dialogRestoreFocus = true;
 const drafts = new Map();
 const t = (name) => copy[lang][name];
 function buildMessageNode(entry) {
@@ -184,10 +185,14 @@ function updateByteCount() {
 function show(message = '') {
   notice = message;
   const isInfo = message === 'invited' || message === 'copied' || message === 'synced';
-  $('notice').hidden = !notice;
-  $('notice').setAttribute('role', isInfo ? 'status' : 'alert');
-  $('notice').classList.toggle('ok', isInfo);
-  $('notice-text').textContent = message ? t(message) + (message === 'invited' ? ` ${join}` : '') : '';
+  const box = $('notice');
+  const nextHidden = !notice;
+  const nextRole = isInfo ? 'status' : 'alert';
+  const nextText = message ? t(message) + (message === 'invited' ? ` ${join}` : '') : '';
+  if (box.hidden !== nextHidden) box.hidden = nextHidden;
+  if (box.getAttribute('role') !== nextRole) box.setAttribute('role', nextRole);
+  box.classList.toggle('ok', isInfo);
+  if ($('notice-text').textContent !== nextText) $('notice-text').textContent = nextText;
   $('copy-invite').hidden = message !== 'invited' || !join;
   $('retry').hidden = connection !== 'offline';
 }
@@ -377,7 +382,7 @@ $('new-room').onsubmit = async (event) => {
 $('compose').onsubmit = async (event) => {
   event.preventDefault();
   const text = $('message').value.trim();
-  if (!text || encoder.encode(text).length > 8192) {
+  if (!text || text.includes('\0') || encoder.encode(text).length > 8192) {
     show('badMessage');
     return;
   }
@@ -401,14 +406,20 @@ $('sync-keys').onclick = () =>
     await readMessages(true);
     show('synced');
   });
-$('invite').onclick = () => dialog.showModal();
-dialog.addEventListener('cancel', () => $('invite').focus());
+$('invite').onclick = () => {
+  dialogRestoreFocus = true;
+  dialog.showModal();
+};
+dialog.addEventListener('close', () => {
+  if (dialogRestoreFocus) $('invite').focus();
+});
 $('cancel').onclick = () => {
+  dialogRestoreFocus = true;
   dialog.close();
-  $('invite').focus();
 };
 $('invite-form').onsubmit = async (event) => {
   event.preventDefault();
+  dialogRestoreFocus = false;
   dialog.close();
   const peer = $('peer').value;
   await run(async () => {
