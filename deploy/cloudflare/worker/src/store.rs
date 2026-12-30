@@ -6,7 +6,7 @@ use std::collections::HashSet;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64ct::{Base64, Encoding as _};
 use horon_network_crypto::{
-    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, random_key, seal,
+    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, open_in_place, random_key, seal,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -164,8 +164,24 @@ fn parse_message_row(row: &SqlRow, offset: usize) -> Result<MessageRow> {
     })
 }
 
-fn message_aad(room: &str, seq: i64, actor: &str, parent: Option<i64>, root: i64) -> Vec<u8> {
-    format!("message/{room}/{seq}/{actor}/{parent:?}/{root}").into_bytes()
+fn message_aad<'a>(
+    room: &str,
+    seq: i64,
+    actor: &str,
+    parent: Option<i64>,
+    root: i64,
+    stack: &'a mut [u8; 256],
+    heap: &'a mut Vec<u8>,
+) -> &'a [u8] {
+    use std::io::Write as _;
+    let mut cursor = &mut stack[..];
+    if write!(cursor, "message/{room}/{seq}/{actor}/{parent:?}/{root}").is_ok() {
+        let len = 256 - cursor.len();
+        return &stack[..len];
+    }
+    heap.clear();
+    let _ = write!(heap, "message/{room}/{seq}/{actor}/{parent:?}/{root}");
+    heap.as_slice()
 }
 
 pub struct ApplyOutput {
@@ -238,6 +254,7 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
         ensure!(raw_packet.len() <= MAX_PACKET, "request exceeds limit");
         let packet: Packet = serde_json::from_slice(raw_packet)?;
         let (public, plain, session) = accept(relay, packet)?;
+        let plain = Zeroizing::new(plain);
         let req: Request = serde_json::from_slice(&plain)?;
         let out = self.apply_with_public(&public, req, at);
         let response = match out.result {
@@ -247,7 +264,8 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
                 json!({"error": e.to_string(), "retryable": e.is::<Deferred>()})
             }
         };
-        let reply_bytes = session.reply(&serde_json::to_vec(&response)?)?;
+        let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
+        let reply_bytes = session.reply(&encoded)?;
         Ok((reply_bytes, out.audit_event))
     }
 
@@ -562,12 +580,20 @@ fn decrypt_row<D: SqlDb>(
     room: &str,
     row: MessageRow,
 ) -> Result<Value> {
-    let data = open(
-        keys.get(row.epoch),
-        &message_aad(room, row.seq, &row.actor, row.parent, row.root),
-        &row.payload,
-    )?;
-    let untrusted: Value = serde_json::from_slice(&data)?;
+    let mut aad_stack = [0u8; 256];
+    let mut aad_heap = Vec::new();
+    let aad = message_aad(
+        room,
+        row.seq,
+        &row.actor,
+        row.parent,
+        row.root,
+        &mut aad_stack,
+        &mut aad_heap,
+    );
+    let mut payload = Zeroizing::new(row.payload);
+    open_in_place(keys.get(row.epoch), aad, &mut payload)?;
+    let untrusted: Value = serde_json::from_slice(&payload)?;
     if untrusted.get("e2ee") == Some(&Value::Bool(true)) {
         return Ok(json!({
             "actor": row.actor,
@@ -658,6 +684,13 @@ impl<D: SqlDb> ContextOp<'_, D> {
     }
 
     fn room_key(&self, room: &str, epoch: i64) -> Zeroizing<[u8; 32]> {
+        use std::io::Write as _;
+        let mut stack = [0u8; 128];
+        let mut cursor = &mut stack[..];
+        if write!(cursor, "horon/room/{room}/{epoch}").is_ok() {
+            let len = 128 - cursor.len();
+            return Zeroizing::new(derive(self.key, &stack[..len]));
+        }
         Zeroizing::new(derive(
             self.key,
             format!("horon/room/{room}/{epoch}").as_bytes(),
@@ -1345,11 +1378,11 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 let epoch = meta_row.col(0)?.as_i64()?;
                 let seq = meta_row.col(1)?.as_i64()?;
                 let root = root.unwrap_or(seq);
-                let enc = seal(
-                    keys.get(epoch),
-                    &message_aad(&room, seq, me, parent, root),
-                    &serde_json::to_vec(&data)?,
-                )?;
+                let mut aad_stack = [0u8; 256];
+                let mut aad_heap = Vec::new();
+                let aad = message_aad(&room, seq, me, parent, root, &mut aad_stack, &mut aad_heap);
+                let encoded = Zeroizing::new(serde_json::to_vec(&data)?);
+                let enc = seal(keys.get(epoch), aad, &encoded)?;
                 self.db.exec(
                     "INSERT INTO messages(seq,room,actor,stamp,root,parent,epoch,payload,client_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
                     &[

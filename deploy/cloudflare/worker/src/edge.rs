@@ -24,6 +24,8 @@ const INTERNAL_HEADER: &str = "x-horon-internal";
 const INTERNAL_HEADER_VALUE: &str = "scheduled";
 const DEFAULT_BACKUP_RETENTION: usize = 30;
 const MAX_BACKUP_RETENTION: usize = 365;
+const MAX_BACKUP_LIST_PAGES: usize = 8;
+const MAX_ACTIVE_SOCKETS: usize = 128;
 static D1_SCHEMA_READY: AtomicBool = AtomicBool::new(false);
 
 struct RelaySecrets {
@@ -305,6 +307,12 @@ impl DurableObject for RelayObject {
                         426,
                     )?);
                 }
+                if self.state.get_websockets().len() >= MAX_ACTIVE_SOCKETS {
+                    return with_security_headers(Response::error(
+                        "too many websocket connections",
+                        429,
+                    )?);
+                }
                 let pair = WebSocketPair::new()?;
                 self.state.accept_web_socket(&pair.server);
                 Response::from_websocket(pair.client)
@@ -335,12 +343,26 @@ impl DurableObject for RelayObject {
                     if bucket.put(key.clone(), snapshot).execute().await.is_ok() {
                         backup_key = Some(key);
                         let keep = backup_retention(&self.env);
-                        if keep > 0
-                            && let Ok(listed) =
-                                bucket.list().prefix("backups/snapshot-").execute().await
-                        {
-                            let mut keys: Vec<String> =
-                                listed.objects().into_iter().map(|obj| obj.key()).collect();
+                        if keep > 0 {
+                            let mut keys = Vec::new();
+                            let mut cursor: Option<String> = None;
+                            for _ in 0..MAX_BACKUP_LIST_PAGES {
+                                let mut req = bucket.list().prefix("backups/snapshot-");
+                                if let Some(c) = cursor.take() {
+                                    req = req.cursor(c);
+                                }
+                                let Ok(listed) = req.execute().await else {
+                                    break;
+                                };
+                                keys.extend(listed.objects().into_iter().map(|obj| obj.key()));
+                                if !listed.truncated() {
+                                    break;
+                                }
+                                cursor = listed.cursor();
+                                if cursor.is_none() {
+                                    break;
+                                }
+                            }
                             keys.sort();
                             if keys.len() > keep {
                                 for stale in &keys[..keys.len() - keep] {
