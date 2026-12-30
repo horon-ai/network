@@ -16,7 +16,7 @@ CREATE INDEX IF NOT EXISTS replies ON messages(parent,seq) WHERE parent IS NOT N
 CREATE TABLE IF NOT EXISTS reads(seq INTEGER REFERENCES messages, actor TEXT REFERENCES actors, PRIMARY KEY(seq,actor));
 CREATE TABLE IF NOT EXISTS threads(root INTEGER PRIMARY KEY REFERENCES messages, expires INTEGER NOT NULL, budget INTEGER NOT NULL DEFAULT 8, depth INTEGER NOT NULL DEFAULT 4, auto INTEGER NOT NULL DEFAULT 0, stopped TEXT, failures INTEGER NOT NULL DEFAULT 0, tokens INTEGER NOT NULL DEFAULT 32768, micros INTEGER NOT NULL DEFAULT 80000);
 CREATE INDEX IF NOT EXISTS threads_stopped ON threads(root) WHERE stopped IS NOT NULL;
-CREATE TABLE IF NOT EXISTS permits(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt));
+CREATE TABLE IF NOT EXISTS permits(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), required INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1)), UNIQUE(actor,parent,kind,attempt));
 CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp);
 CREATE INDEX IF NOT EXISTS open_permits ON permits(actor,status) WHERE status = 'open';
 CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';

@@ -182,6 +182,10 @@ pub async fn collect(
     }
 
     let admin = home.client("admin")?;
+    let relay_time = admin.call(Action::Status { room: None }).await?["time"]
+        .as_i64()
+        .context("missing relay time")?;
+    let clock_offset = relay_time.saturating_sub(horon_network_sdk::now());
     let mut runs = Vec::new();
     let mut non_retryable = HashSet::new();
     let mut final_status = admin
@@ -225,8 +229,11 @@ pub async fn collect(
                 })),
                 Err(err) if err.is::<Cancelled>() => return Err(err),
                 Err(err) => {
+                    let is_cooldown = err
+                        .downcast_ref::<horon_network_sdk::Rejected>()
+                        .is_some_and(|r| r.0.contains("cooldown, retry after two seconds"));
                     let msg = format!("{err:#}");
-                    round_errors.push((actor.clone(), msg.clone()));
+                    round_errors.push((actor.clone(), is_cooldown));
                     runs.push(json!({
                         "actor": actor,
                         "kind": kind,
@@ -244,10 +251,10 @@ pub async fn collect(
             })
             .await?;
         let new_attempts = turn_attempts(&final_status);
-        for (actor, msg) in round_errors {
+        for (actor, is_cooldown) in round_errors {
             let prev = prev_attempts.get(&actor).copied().unwrap_or(0);
             let curr = new_attempts.get(&actor).copied().unwrap_or(0);
-            if curr == prev && !msg.contains("cooldown") {
+            if curr == prev && !is_cooldown {
                 non_retryable.insert(actor);
             }
         }
@@ -258,9 +265,10 @@ pub async fn collect(
         if remaining.is_empty() || round + 1 >= MAX_COLLECT_ROUNDS {
             break;
         }
+        let est_relay_now = horon_network_sdk::now().saturating_add(clock_offset);
         if final_status["deadline"]
             .as_i64()
-            .is_some_and(|d| horon_network_sdk::now().saturating_add(retry_wait as i64) >= d)
+            .is_some_and(|d| est_relay_now.saturating_add(retry_wait as i64) >= d)
         {
             break;
         }

@@ -56,8 +56,8 @@ CREATE INDEX IF NOT EXISTS policy_audit_room ON policy_audit(room,seq DESC);
 ";
 
 const MIGRATION_V4_REBUILD_PERMITS: &str = "
-CREATE TABLE permits_v4(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), UNIQUE(actor,parent,kind,attempt));
-INSERT INTO permits_v4(id,actor,root,parent,kind,stamp,status,attempt) SELECT id,actor,root,parent,kind,stamp,status,1 FROM permits;
+CREATE TABLE permits_v4(id TEXT PRIMARY KEY NOT NULL, actor TEXT NOT NULL REFERENCES actors, root INTEGER NOT NULL REFERENCES threads, parent INTEGER NOT NULL REFERENCES messages, kind TEXT NOT NULL, stamp INTEGER NOT NULL, status TEXT NOT NULL, attempt INTEGER NOT NULL DEFAULT 1 CHECK(attempt >= 1), required INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1)), UNIQUE(actor,parent,kind,attempt));
+INSERT INTO permits_v4(id,actor,root,parent,kind,stamp,status,attempt,required) SELECT id,actor,root,parent,kind,stamp,status,1,0 FROM permits;
 DROP TABLE permits;
 ALTER TABLE permits_v4 RENAME TO permits;
 CREATE INDEX IF NOT EXISTS spending ON permits(root,actor,stamp);
@@ -174,6 +174,12 @@ fn ensure_indexes(db: &mut Connection) -> Result<()> {
         if !has_attempt {
             tx.execute_batch(MIGRATION_V4_REBUILD_PERMITS)?;
         } else {
+            add_column_if_missing(
+                &tx,
+                "permits",
+                "required",
+                "INTEGER NOT NULL DEFAULT 0 CHECK(required IN (0, 1))",
+            )?;
             tx.execute_batch(
                 "CREATE UNIQUE INDEX IF NOT EXISTS permits_open_unique ON permits(actor,parent,kind) WHERE status = 'open';",
             )?;
@@ -504,6 +510,7 @@ impl ContextTx<'_> {
                 .execute([&id])?;
                 db.prepare_cached("DELETE FROM reply_policy_actors WHERE actor=?1")?
                     .execute([&id])?;
+                self.normalize_empty_reply_policies(None)?;
                 db.prepare_cached(
                     "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed')",
                 )?
@@ -691,6 +698,7 @@ impl ContextTx<'_> {
                         "DELETE FROM reply_policy_actors WHERE room=?1 AND actor=?2",
                     )?
                     .execute(params![room, peer])?;
+                    self.normalize_empty_reply_policies(Some(&room))?;
                     db.prepare_cached(
                         "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2)",
                     )?

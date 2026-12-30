@@ -2083,3 +2083,324 @@ fn collect_skips_permanent_preclaim_errors_and_does_not_sleep_past_deadline() {
         "collect must not sleep 30s past a 10s deadline (took {elapsed_2:?})"
     );
 }
+
+#[test]
+fn collect_does_not_misclassify_cooldown_named_preclaim_errors_as_relay_cooldown() {
+    use std::time::{Duration, Instant};
+
+    let n = Node::new();
+    n.setup();
+    n.ok(&[
+        "create",
+        "api-cooldown",
+        "--e2ee",
+        "--responders",
+        "horon,omp",
+    ]);
+    for agent in ["horon", "omp", "claude"] {
+        n.ok(&["invite", "api-cooldown", agent]);
+        n.ok(&["--as", agent, "join", "api-cooldown"]);
+    }
+    let m1 = n.ok(&[
+        "send",
+        "api-cooldown",
+        "preclaim cooldown substring trap",
+        "--id",
+        "cd-1",
+        "--require-all",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+
+    // Rotating room epoch without `sync-keys` causes `omp` to fail pre-claim with a `Rejected`
+    // error mentioning room `'api-cooldown'`, while `horon=cooldown-missing` fails local adapter
+    // validation with an error mentioning `cooldown-missing`. Neither is a relay cooldown error.
+    n.ok(&["revoke", "claude"]);
+    fs::write(n.home.join("plugins.json"), r#"{"plugins":{}}"#).unwrap();
+
+    let start = Instant::now();
+    let collected = n.ok(&[
+        "collect",
+        "api-cooldown",
+        &m1_s,
+        "--adapter",
+        "horon=cooldown-missing",
+        "--retry-wait",
+        "5",
+    ]);
+    let elapsed = start.elapsed();
+
+    let runs = collected["runs"].as_array().unwrap();
+    let horon_errors: Vec<&Value> = runs
+        .iter()
+        .filter(|r| r["actor"] == "horon" && r["ok"] == false)
+        .collect();
+    let omp_errors: Vec<&Value> = runs
+        .iter()
+        .filter(|r| r["actor"] == "omp" && r["ok"] == false)
+        .collect();
+    assert_eq!(
+        horon_errors.len(),
+        1,
+        "unknown adapter named cooldown-missing must fail once, not retry: {runs:?}"
+    );
+    assert!(
+        horon_errors[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("cooldown-missing"),
+        "expected adapter error naming cooldown-missing, got: {:?}",
+        horon_errors[0]
+    );
+    assert_eq!(
+        omp_errors.len(),
+        1,
+        "missing E2EE key in room api-cooldown must fail once, not retry: {runs:?}"
+    );
+    assert!(
+        omp_errors[0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("api-cooldown"),
+        "expected E2EE error naming api-cooldown, got: {:?}",
+        omp_errors[0]
+    );
+    assert_eq!(
+        runs.len(),
+        2,
+        "expected exactly one run per actor: {runs:?}"
+    );
+    assert!(
+        elapsed < Duration::from_secs(4),
+        "collect must return immediately without sleeping 5s per round (took {elapsed:?})"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn collect_adjusts_deadline_guard_for_relay_clock_skew() {
+    use std::{
+        os::unix::fs::PermissionsExt,
+        sync::{
+            Arc, Mutex,
+            atomic::{AtomicI64, Ordering},
+            mpsc,
+        },
+        time::{Duration, Instant},
+    };
+
+    struct SkewedRelay {
+        skew: Arc<AtomicI64>,
+        quit: Option<tokio::sync::oneshot::Sender<()>>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl SkewedRelay {
+        fn start(home: &std::path::Path, addr: &str, initial_skew: i64) -> Self {
+            let store_key: [u8; 32] = fs::read(home.join("store.key"))
+                .unwrap()
+                .try_into()
+                .unwrap();
+            let relay_key: horon_network_sdk::Identity =
+                serde_json::from_slice(&fs::read(home.join("relay.key")).unwrap()).unwrap();
+            let store = Arc::new(Mutex::new(
+                horon_network_sdk::Store::load(&home.join("network.db"), store_key).unwrap(),
+            ));
+            let skew = Arc::new(AtomicI64::new(initial_skew));
+            let skew_bg = skew.clone();
+            let addr = addr.to_owned();
+            let (quit_tx, quit_rx) = tokio::sync::oneshot::channel::<()>();
+            let (ready_tx, ready_rx) = mpsc::channel::<()>();
+
+            let handle = std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap();
+                    let state = Arc::new((relay_key, store, skew_bg));
+                    let app = axum::Router::new().route(
+                        "/v1/rpc",
+                        axum::routing::post(move |body: axum::body::Bytes| {
+                            let state = state.clone();
+                            async move {
+                                let (key, store, skew) = &*state;
+                                let packet = serde_json::from_slice(&body)
+                                    .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?;
+                                let (public, plain, session) =
+                                    horon_network_crypto::accept(key, packet)
+                                        .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?;
+                                let plain = horon_network_crypto::Zeroizing::new(plain);
+                                let req: horon_network_sdk::Request =
+                                    serde_json::from_slice(&plain)
+                                        .map_err(|_| axum::http::StatusCode::BAD_REQUEST)?;
+                                let at = horon_network_sdk::now()
+                                    .saturating_add(skew.load(Ordering::SeqCst));
+                                let result =
+                                    store.lock().unwrap().apply_with_public(&public, req, at);
+                                let response = match result {
+                                    Ok(v) if v.get("error").is_some() => json!({"error": v}),
+                                    Ok(v) => json!({"result": v}),
+                                    Err(e) => json!({
+                                        "error": e.to_string(),
+                                        "retryable": e.is::<horon_network_core::Deferred>()
+                                    }),
+                                };
+                                let encoded = horon_network_crypto::Zeroizing::new(
+                                    serde_json::to_vec(&response).unwrap(),
+                                );
+                                session
+                                    .reply(&encoded)
+                                    .map_err(|_| axum::http::StatusCode::INTERNAL_SERVER_ERROR)
+                            }
+                        }),
+                    );
+                    ready_tx.send(()).unwrap();
+                    axum::serve(listener, app)
+                        .with_graceful_shutdown(async move {
+                            let _ = quit_rx.await;
+                        })
+                        .await
+                        .unwrap();
+                });
+            });
+            ready_rx.recv().unwrap();
+            Self {
+                skew,
+                quit: Some(quit_tx),
+                handle: Some(handle),
+            }
+        }
+
+        fn set_skew(&self, secs: i64) {
+            self.skew.store(secs, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for SkewedRelay {
+        fn drop(&mut self) {
+            if let Some(tx) = self.quit.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    let n = Node::new();
+    n.ok(&["setup", "--no-start", "--bind", &n.addr]);
+    let relay = SkewedRelay::start(&n.home, &n.addr, -30);
+
+    n.ok(&["create", "skew", "--responders", "omp"]);
+    n.ok(&["invite", "skew", "omp"]);
+    n.ok(&["--as", "omp", "join", "skew"]);
+
+    let flaky_state = n.home.join("skew-flaky.flag");
+    let flaky_plugin = n.home.join("skew-flaky.sh");
+    fs::write(
+        &flaky_plugin,
+        "#!/bin/sh\nread -r _line\nif [ ! -f \"$1\" ]; then\n  : > \"$1\"\n  printf '{\"type\":\"error\"}\\n'\nelse\n  printf '{\"type\":\"done\",\"text\":\"omp recovered under relay clock skew\"}\\n'\nfi\n",
+    )
+    .unwrap();
+    fs::set_permissions(&flaky_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fail_plugin = n.home.join("skew-fail.sh");
+    fs::write(
+        &fail_plugin,
+        "#!/bin/sh\nread -r _line\nprintf '{\"type\":\"error\"}\\n'\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fail_plugin, fs::Permissions::from_mode(0o755)).unwrap();
+
+    fs::write(
+        n.home.join("plugins.json"),
+        json!({
+            "plugins": {
+                "flaky-omp": {"command": flaky_plugin, "args": [flaky_state], "timeout_secs": 10},
+                "fail-omp": {"command": fail_plugin, "timeout_secs": 10}
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. Local clock 30s AHEAD of relay (`skew = -30`): a 15s relay deadline looks 15s in the
+    //    past on the local clock, yet `collect` must still sleep 2s and retry `omp` to completion.
+    let m1 = n.ok(&[
+        "send",
+        "skew",
+        "local ahead of relay",
+        "--id",
+        "skew-1",
+        "--require",
+        "omp",
+        "--deadline",
+        "15",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m1_s = m1.to_string();
+
+    let recovered = n.ok(&[
+        "collect",
+        "skew",
+        &m1_s,
+        "--adapter",
+        "omp=flaky-omp",
+        "--retry-wait",
+        "2",
+    ]);
+    assert_eq!(
+        recovered["status"]["complete"], true,
+        "collect must retry when relay clock still has time before deadline: {recovered:?}"
+    );
+    assert_eq!(recovered["runs"].as_array().unwrap().len(), 2);
+
+    // 2. Local clock 30s BEHIND relay (`skew = +30`): a 10s relay deadline looks 40s in the
+    //    future on the local clock, yet `collect` must break immediately instead of sleeping 20s.
+    relay.set_skew(30);
+    let m2 = n.ok(&[
+        "send",
+        "skew",
+        "local behind relay",
+        "--id",
+        "skew-2",
+        "--require",
+        "omp",
+        "--deadline",
+        "10",
+        "--max-retries",
+        "2",
+    ])["seq"]
+        .as_i64()
+        .unwrap();
+    let m2_s = m2.to_string();
+
+    let t2 = Instant::now();
+    let stopped = n.ok(&[
+        "collect",
+        "skew",
+        &m2_s,
+        "--adapter",
+        "omp=fail-omp",
+        "--retry-wait",
+        "20",
+    ]);
+    let elapsed_2 = t2.elapsed();
+    assert_eq!(
+        stopped["runs"].as_array().unwrap().len(),
+        1,
+        "collect must stop before sleeping past relay deadline: {stopped:?}"
+    );
+    assert!(
+        elapsed_2 < Duration::from_secs(5),
+        "collect must not sleep 20s past a 10s relay deadline when local clock is behind (took {elapsed_2:?})"
+    );
+}
