@@ -767,8 +767,8 @@ impl<D: SqlDb> ContextOp<'_, D> {
         let hops = self
             .db
             .exec(
-                "WITH RECURSIVE chain(seq,parent) AS (SELECT seq,parent FROM messages WHERE seq=?1 UNION ALL SELECT m.seq,m.parent FROM messages m JOIN chain c ON c.parent=m.seq) SELECT count(*) FROM chain",
-                &[SqlVal::from(parent)],
+                "WITH RECURSIVE chain(seq,parent) AS (SELECT seq,parent FROM messages WHERE seq=?1 UNION ALL SELECT m.seq,m.parent FROM messages m JOIN chain c ON c.parent=m.seq LIMIT ?2) SELECT count(*) FROM chain",
+                &[SqlVal::from(parent), SqlVal::from(depth + 1)],
             )?
             .single()?
             .col(0)?

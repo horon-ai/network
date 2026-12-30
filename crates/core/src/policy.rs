@@ -71,9 +71,9 @@ impl ContextTx<'_> {
         );
         let hops: i64 = db
             .prepare_cached(
-                "WITH RECURSIVE chain(seq,parent) AS (SELECT seq,parent FROM messages WHERE seq=?1 UNION ALL SELECT m.seq,m.parent FROM messages m JOIN chain c ON c.parent=m.seq) SELECT count(*) FROM chain",
+                "WITH RECURSIVE chain(seq,parent) AS (SELECT seq,parent FROM messages WHERE seq=?1 UNION ALL SELECT m.seq,m.parent FROM messages m JOIN chain c ON c.parent=m.seq LIMIT ?2) SELECT count(*) FROM chain",
             )?
-            .query_row([parent], |r| r.get(0))?;
+            .query_row(params![parent, depth + 1], |r| r.get(0))?;
         if hops > depth {
             return self.trip(root, "hop limit");
         }

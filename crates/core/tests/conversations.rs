@@ -194,6 +194,28 @@ fn echo_ttl_tokens_depth_cooldown_and_circuit_are_terminal_or_bounded() {
                 .contains(reason)
         );
     }
+    // Deep human reply chains exceed hop depth cleanly without unbounded ancestor scans.
+    {
+        let (_dir, mut db) = room(1);
+        call(&mut db, "admin", 100, approve()).unwrap();
+        let mut parent = 1i64;
+        for step in 1..=8 {
+            let sent = call(
+                &mut db,
+                "admin",
+                100 + step,
+                json!({"op":"send","room":"r","parent":parent,"text":format!("deep-{step}"),"id":format!("d{step}")}),
+            )
+            .unwrap();
+            parent = sent["seq"].as_i64().unwrap();
+        }
+        assert!(
+            call(&mut db, "bot0", 110, claim(parent))
+                .unwrap_err()
+                .to_string()
+                .contains("hop limit")
+        );
+    }
     let (_dir, mut db) = room(2);
     let p = call(&mut db, "bot0", 101, claim(1)).unwrap();
     assert!(

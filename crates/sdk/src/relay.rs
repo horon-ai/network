@@ -12,7 +12,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use horon_network_crypto::accept;
+use horon_network_crypto::{Zeroizing, accept};
 use serde_json::json;
 use std::{
     net::SocketAddr,
@@ -142,6 +142,7 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
     tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
         let _slot = slot;
         let (public, plain, session) = accept(&state_bg.key, serde_json::from_slice(&input)?)?;
+        let plain = Zeroizing::new(plain);
         let req: Request = serde_json::from_slice(&plain)?;
         let result = state_bg
             .store
@@ -160,7 +161,8 @@ async fn process(state: Shared, input: Bytes) -> Result<Vec<u8>, StatusCode> {
                 json!({"error": e.to_string(), "retryable": e.is::<horon_network_core::Deferred>()})
             }
         };
-        session.reply(&serde_json::to_vec(&response)?)
+        let encoded = Zeroizing::new(serde_json::to_vec(&response)?);
+        session.reply(&encoded)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
