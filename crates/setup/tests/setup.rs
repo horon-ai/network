@@ -373,15 +373,36 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
         std::os::unix::fs::symlink(&outside_lock, lock_home.join("upgrade.lock")).unwrap();
         assert!(acquire_upgrade_lock(&lock_home).is_err());
 
-        // Policy and upgrade state loaders refuse symlinks.
+        // Policy and upgrade state loaders and writers refuse symlinks.
         use horon_network_setup::UpgradeState;
         let outside_json = lock_dir.path().join("outside.json");
         fs::write(&outside_json, "{}").unwrap();
         std::os::unix::fs::symlink(&outside_json, lock_home.join("update-policy.json")).unwrap();
         assert!(UpdatePolicy::load(&lock_home).is_err());
+        assert!(UpdatePolicy::default().save(&lock_home).is_err());
+        assert_eq!(fs::read_to_string(&outside_json).unwrap(), "{}");
         let lock_setup = lock_home.join("setup");
         fs::create_dir_all(&lock_setup).unwrap();
         std::os::unix::fs::symlink(&outside_json, lock_setup.join("upgrade-state.json")).unwrap();
         assert!(UpgradeState::load(&lock_home).is_err());
+        assert!(UpgradeState::default().save(&lock_home).is_err());
+        assert_eq!(fs::read_to_string(&outside_json).unwrap(), "{}");
+
+        // Symlinked home directory is refused for install and upgrade lock.
+        let symlink_home = lock_dir.path().join("home-link");
+        std::os::unix::fs::symlink(&lock_home, &symlink_home).unwrap();
+        assert!(acquire_upgrade_lock(&symlink_home).is_err());
+        let (_t, exe, _) = fixture();
+        assert!(install(&symlink_home, &exe, ENDPOINT).is_err());
     }
+
+    // Oversized (> 1 MiB) existing client MCP config is preserved untouched during install.
+    let (_t, exe, home) = fixture();
+    let claude_cfg = home.join("hosts/claude/mcp.json");
+    fs::create_dir_all(claude_cfg.parent().unwrap()).unwrap();
+    let huge = format!(r#"{{"pad":"{}"}}"#, "a".repeat(1024 * 1024 + 64));
+    fs::write(&claude_cfg, &huge).unwrap();
+    let report = install(&home, &exe, ENDPOINT).unwrap();
+    assert_eq!(report["hosts"]["claude"]["status"], "preserved");
+    assert_eq!(fs::read_to_string(&claude_cfg).unwrap(), huge);
 }

@@ -56,6 +56,7 @@ use tempfile::NamedTempFile;
 
 const SERVER: &str = "horon-network";
 const MANIFEST: &str = "setup/manifest.json";
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Manifest {
@@ -620,10 +621,23 @@ fn load_config(path: &Path) -> Result<Option<(Map<String, Value>, bool)>> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Some((Map::new(), false))),
         Err(error) => Err(error).with_context(|| format!("cannot inspect {}", path.display())),
-        Ok(metadata) if !metadata.is_file() => Ok(None),
+        Ok(metadata)
+            if metadata.file_type().is_symlink()
+                || !metadata.is_file()
+                || metadata.len() > MAX_CONFIG_BYTES =>
+        {
+            Ok(None)
+        }
         Ok(_) => {
-            let bytes =
-                fs::read(path).with_context(|| format!("cannot read {}", path.display()))?;
+            let mut bytes = Vec::new();
+            File::open(path)
+                .with_context(|| format!("cannot read {}", path.display()))?
+                .take(MAX_CONFIG_BYTES + 1)
+                .read_to_end(&mut bytes)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            if bytes.len() as u64 > MAX_CONFIG_BYTES {
+                return Ok(None);
+            }
             Ok(serde_json::from_slice::<Map<String, Value>>(&bytes)
                 .ok()
                 .filter(|document| document.get("mcpServers").is_none_or(Value::is_object))
@@ -664,18 +678,30 @@ fn check_endpoint(endpoint: &str) -> Result<()> {
 }
 
 fn create_private_dir(path: &Path) -> Result<()> {
-    if !path.exists() {
-        let mut builder = fs::DirBuilder::new();
-        builder.recursive(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
+    match fs::symlink_metadata(path) {
+        Ok(meta) => {
+            ensure!(
+                !meta.file_type().is_symlink() && meta.is_dir(),
+                "{} must be a real directory, not a symlink",
+                path.display()
+            );
+            return Ok(());
         }
-        builder
-            .create(path)
-            .with_context(|| format!("cannot create {}", path.display()))?;
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("cannot inspect {}", path.display()));
+        }
     }
+    let mut builder = fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder
+        .create(path)
+        .with_context(|| format!("cannot create {}", path.display()))?;
     Ok(())
 }
 
@@ -818,17 +844,19 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
     String::from_utf8(out).expect("hex bytes are valid UTF-8")
 }
 
-/// Copies `reader` into `writer` and returns the SHA-256 of the copied bytes.
-fn copy_hashing(mut reader: impl Read, mut writer: impl Write) -> io::Result<String> {
+/// Copies `reader` into `writer` and returns the SHA-256 and byte count of the copied bytes.
+fn copy_hashing(mut reader: impl Read, mut writer: impl Write) -> io::Result<(String, u64)> {
     let mut hasher = Sha256::new();
     let mut buffer = vec![0; 64 * 1024];
+    let mut total = 0u64;
     loop {
         let length = match reader.read(&mut buffer) {
-            Ok(0) => return Ok(hex(&hasher.finalize())),
+            Ok(0) => return Ok((hex(&hasher.finalize()), total)),
             Ok(length) => length,
             Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
             Err(error) => return Err(error),
         };
+        total = total.saturating_add(length as u64);
         hasher.update(&buffer[..length]);
         writer.write_all(&buffer[..length])?;
     }
@@ -842,7 +870,7 @@ fn digest(path: &Path) -> Result<Option<String>> {
         Err(error) => Err(error).with_context(context),
         Ok(metadata) if !metadata.is_file() => Ok(Some(String::new())),
         Ok(_) => File::open(path)
-            .and_then(|file| copy_hashing(file, io::sink()))
+            .and_then(|file| copy_hashing(file, io::sink()).map(|(digest, _)| digest))
             .map(Some)
             .with_context(context),
     }
@@ -859,15 +887,29 @@ fn temporary_beside(path: &Path) -> Result<NamedTempFile> {
 /// Copies an executable next to its destination and returns it with its digest.
 fn stage(destination: &Path, source: &Path) -> Result<(NamedTempFile, String)> {
     let context = || format!("cannot copy {}", source.display());
+    let meta = fs::metadata(source).with_context(context)?;
+    ensure!(meta.is_file(), "{} is not a regular file", source.display());
     ensure!(
-        fs::metadata(source).with_context(context)?.is_file(),
-        "{} is not a regular file",
-        source.display()
+        meta.len() <= manifest::MAX_ARTIFACT_BYTES,
+        "{} exceeds {} bytes",
+        source.display(),
+        manifest::MAX_ARTIFACT_BYTES
     );
     let mut staged = temporary_beside(destination)?;
-    let sha256 = File::open(source)
-        .and_then(|file| copy_hashing(file, staged.as_file_mut()))
+    let (sha256, copied) = File::open(source)
+        .and_then(|file| {
+            copy_hashing(
+                file.take(manifest::MAX_ARTIFACT_BYTES + 1),
+                staged.as_file_mut(),
+            )
+        })
         .with_context(context)?;
+    ensure!(
+        copied <= manifest::MAX_ARTIFACT_BYTES,
+        "{} exceeds {} bytes",
+        source.display(),
+        manifest::MAX_ARTIFACT_BYTES
+    );
     set_mode(staged.path(), 0o755)?;
     Ok((staged, sha256))
 }
@@ -911,14 +953,24 @@ fn remove(path: &Path) -> Result<Option<PathBuf>> {
 /// Without `mode`, an existing file keeps its permissions and a new one is private.
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8], mode: Option<u32>) -> Result<()> {
     let context = || format!("cannot write {}", path.display());
+    let existing_perms = match fs::symlink_metadata(path) {
+        Ok(metadata) => {
+            ensure!(
+                !metadata.file_type().is_symlink() && metadata.is_file(),
+                "{} must be a regular non-symlink file",
+                path.display()
+            );
+            Some(metadata.permissions())
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error).with_context(context),
+    };
     let mut staged = temporary_beside(path)?;
     staged.write_all(bytes).with_context(context)?;
     if let Some(mode) = mode {
         set_mode(staged.path(), mode)?;
-    } else if let Ok(metadata) = fs::symlink_metadata(path)
-        && metadata.is_file()
-    {
-        fs::set_permissions(staged.path(), metadata.permissions()).with_context(context)?;
+    } else if let Some(perms) = existing_perms {
+        fs::set_permissions(staged.path(), perms).with_context(context)?;
     }
     commit(staged, path)
 }
