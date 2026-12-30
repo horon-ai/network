@@ -25,6 +25,7 @@ pub const MAX_MANIFEST_BYTES: usize = 256 * 1024;
 pub const MAX_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
 const MAX_HISTORY_RECORDS: usize = 20;
+const MAX_FAILED_VERSIONS: usize = 64;
 const POLICY_FILE: &str = "update-policy.json";
 const STATE_FILE: &str = "setup/upgrade-state.json";
 const AUDIT_FILE: &str = "setup/upgrade-audit.jsonl";
@@ -369,6 +370,7 @@ impl UpdatePolicy {
 
 /// One historical upgrade or rollback transition stored in [`UpgradeState`].
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpgradeRecord {
     pub timestamp: i64,
     pub action: String,
@@ -381,6 +383,7 @@ pub struct UpgradeRecord {
 
 /// Durable upgrade and anti-loop state stored at `home/setup/upgrade-state.json`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpgradeState {
     #[serde(default = "default_status")]
     pub status: String,
@@ -419,8 +422,22 @@ impl UpgradeState {
                 ..Self::default()
             });
         };
-        serde_json::from_slice(&bytes)
-            .with_context(|| format!("invalid upgrade state {}", path.display()))
+        let state: Self = serde_json::from_slice(&bytes)
+            .with_context(|| format!("invalid upgrade state {}", path.display()))?;
+        ensure!(
+            state.history.len() <= MAX_HISTORY_RECORDS
+                && state.failed_versions.len() <= MAX_FAILED_VERSIONS,
+            "upgrade state exceeds bounded history limits"
+        );
+        Ok(state)
+    }
+
+    /// Records a version that failed verification while keeping `failed_versions` bounded.
+    pub fn record_failed_version(&mut self, version: String) {
+        self.failed_versions.insert(version);
+        while self.failed_versions.len() > MAX_FAILED_VERSIONS {
+            let _ = self.failed_versions.pop_first();
+        }
     }
 
     /// Appends a bounded history record.
@@ -507,8 +524,12 @@ fn validate_https_url(url: &str, label: &str) -> Result<()> {
     let rest = &url["https://".len()..];
     let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
     ensure!(
-        !authority.is_empty() && !authority.contains('@') && !rest.contains(['\\', '#']),
-        "{label} must not contain credentials, backslashes, or a fragment"
+        !authority.is_empty()
+            && !authority.starts_with(':')
+            && !authority.starts_with('.')
+            && !authority.contains('@')
+            && !rest.contains(['\\', '#']),
+        "{label} must have a valid host without credentials, backslashes, or a fragment"
     );
     Ok(())
 }

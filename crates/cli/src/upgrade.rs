@@ -855,7 +855,7 @@ async fn apply_and_handover(
         Err(err) => {
             let reason = format!("{err:#}");
             if let Some(ver) = &target.target_version {
-                state.failed_versions.insert(ver.clone());
+                state.record_failed_version(ver.clone());
             }
             state.status = "rolled_back".to_owned();
             state.active_pid = old_pid;

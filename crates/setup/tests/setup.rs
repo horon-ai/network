@@ -328,6 +328,8 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
         "https://user:pass@github.com?x=1",
         "https://evil.example\\@github.com/manifest.json",
         "https://github.com/horon-ai/network/manifest\\x.json",
+        "https://:443/manifest.json",
+        "https://.invalid/manifest.json",
     ] {
         policy.manifest_url = Some(bad_url.into());
         assert!(policy.validate().is_err(), "should reject {bad_url}");
@@ -395,6 +397,17 @@ fn signed_manifest_enforces_pin_integrity_protocol_and_downgrade_rules() {
         let (_t, exe, _) = fixture();
         assert!(install(&symlink_home, &exe, ENDPOINT).is_err());
     }
+
+    // UpgradeState rejects unknown fields and bounds failed_versions cleanly.
+    let mut bounded_state = horon_network_setup::UpgradeState::default();
+    for i in 0..80u32 {
+        bounded_state.record_failed_version(format!("0.1.{i}"));
+    }
+    assert_eq!(bounded_state.failed_versions.len(), 64);
+    assert!(
+        serde_json::from_str::<horon_network_setup::UpgradeState>(r#"{"unknown_field":1}"#)
+            .is_err()
+    );
 
     // Oversized (> 1 MiB) existing client MCP config is preserved untouched during install.
     let (_t, exe, home) = fixture();
