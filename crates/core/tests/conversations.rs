@@ -5470,3 +5470,320 @@ fn pre_round2_v4_backfill_preserves_same_second_non_required_failed_permit() {
         );
     }
 }
+
+#[test]
+fn stopped_required_turns_stay_stopped_after_role_change_or_revoke() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("r6-1"), [29; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    for id in ["bot0", "bot1"] {
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"register","id":id,"fingerprint":key(id),"capability":"chat"}),
+        )
+        .unwrap();
+        call(
+            &mut db,
+            "admin",
+            100,
+            json!({"op":"invite","room":"r","peer":id}),
+        )
+        .unwrap();
+        call(&mut db, id, 100, json!({"op":"join","room":"r"})).unwrap();
+    }
+
+    let assert_stopped_bot1 = |db: &mut Store, seq: i64, t: i64, label: &str| {
+        let st = call(
+            db,
+            "admin",
+            t,
+            json!({"op":"required_status","room":"r","message":seq}),
+        )
+        .unwrap();
+        assert_eq!(st["status"], "stopped", "{label}: {st}");
+        assert_eq!(st["stopped"], json!(["bot1"]), "{label}: {st}");
+        assert_eq!(st["failed"], json!([]), "{label}: {st}");
+        let b1 = st["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|turn| turn["actor"] == "bot1")
+            .unwrap();
+        assert_eq!(b1["status"], "stopped", "{label}: {b1}");
+        assert!(b1["last_error"].is_null(), "{label}: {b1}");
+    };
+
+    let assert_open_failed_bot1 = |db: &mut Store, seq: i64, t: i64, label: &str| {
+        let st = call(
+            db,
+            "admin",
+            t,
+            json!({"op":"required_status","room":"r","message":seq}),
+        )
+        .unwrap();
+        assert_eq!(st["failed"], json!(["bot1"]), "{label}: {st}");
+        let b1 = st["turns"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|turn| turn["actor"] == "bot1")
+            .unwrap();
+        assert_eq!(b1["status"], "failed", "{label}: {b1}");
+        assert_eq!(
+            b1["last_error"], "actor removed or revoked",
+            "{label}: {b1}"
+        );
+    };
+
+    // Case 1: seq=1 stopped while bot1 is pending, then role(r, "bot1", "remove").
+    let seq1 = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"thread 1","id":"r6-1-t1","require":["bot0","bot1"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(seq1, 1);
+    let p1 = call(&mut db, "bot0", 102, claim(seq1)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        102,
+        json!({"op":"send","room":"r","parent":seq1,"text":"bot0 done 1","permit":p1["permit"],"id":"r6-1-a1"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        103,
+        json!({"op":"stop","room":"r","root":seq1}),
+    )
+    .unwrap();
+    assert_stopped_bot1(&mut db, seq1, 103, "before remove");
+
+    let seq_open_rm = call(
+        &mut db,
+        "admin",
+        104,
+        json!({"op":"send","room":"r","text":"open before remove","id":"r6-1-open-rm","require":["bot1"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "admin",
+        105,
+        json!({"op":"role","room":"r","peer":"bot1","role":"remove"}),
+    )
+    .unwrap();
+    assert_stopped_bot1(&mut db, seq1, 105, "after role(remove)");
+    assert_open_failed_bot1(&mut db, seq_open_rm, 105, "open task after role(remove)");
+
+    // Case 2: re-join bot1, stop thread 2 while bot1 is pending, then role(r, "bot1", "reader").
+    call(
+        &mut db,
+        "admin",
+        106,
+        json!({"op":"invite","room":"r","peer":"bot1"}),
+    )
+    .unwrap();
+    call(&mut db, "bot1", 106, json!({"op":"join","room":"r"})).unwrap();
+    let seq2 = call(
+        &mut db,
+        "admin",
+        107,
+        json!({"op":"send","room":"r","text":"thread 2","id":"r6-1-t2","require":["bot0","bot1"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p2 = call(&mut db, "bot0", 108, claim(seq2)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        108,
+        json!({"op":"send","room":"r","parent":seq2,"text":"bot0 done 2","permit":p2["permit"],"id":"r6-1-a2"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        109,
+        json!({"op":"stop","room":"r","root":seq2}),
+    )
+    .unwrap();
+    assert_stopped_bot1(&mut db, seq2, 109, "before role(reader)");
+
+    let seq_open_rd = call(
+        &mut db,
+        "admin",
+        110,
+        json!({"op":"send","room":"r","text":"open before reader","id":"r6-1-open-rd","require":["bot1"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(
+        &mut db,
+        "admin",
+        111,
+        json!({"op":"role","room":"r","peer":"bot1","role":"reader"}),
+    )
+    .unwrap();
+    assert_stopped_bot1(&mut db, seq2, 111, "after role(reader)");
+    assert_stopped_bot1(&mut db, seq1, 111, "seq1 still stopped after role(reader)");
+    assert_open_failed_bot1(&mut db, seq_open_rd, 111, "open task after role(reader)");
+
+    // Case 3: restore writer, stop thread 3 while bot1 is pending, then revoke("bot1").
+    call(
+        &mut db,
+        "admin",
+        112,
+        json!({"op":"role","room":"r","peer":"bot1","role":"writer"}),
+    )
+    .unwrap();
+    let seq3 = call(
+        &mut db,
+        "admin",
+        113,
+        json!({"op":"send","room":"r","text":"thread 3","id":"r6-1-t3","require":["bot0","bot1"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    let p3 = call(&mut db, "bot0", 114, claim(seq3)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        114,
+        json!({"op":"send","room":"r","parent":seq3,"text":"bot0 done 3","permit":p3["permit"],"id":"r6-1-a3"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        115,
+        json!({"op":"stop","room":"r","root":seq3}),
+    )
+    .unwrap();
+    assert_stopped_bot1(&mut db, seq3, 115, "before revoke");
+
+    let seq_open_rev = call(
+        &mut db,
+        "admin",
+        116,
+        json!({"op":"send","room":"r","text":"open before revoke","id":"r6-1-open-rev","require":["bot1"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    call(&mut db, "admin", 117, json!({"op":"revoke","id":"bot1"})).unwrap();
+    assert_stopped_bot1(&mut db, seq3, 117, "after revoke");
+    assert_stopped_bot1(&mut db, seq2, 117, "seq2 still stopped after revoke");
+    assert_stopped_bot1(&mut db, seq1, 117, "seq1 still stopped after revoke");
+    assert_open_failed_bot1(&mut db, seq_open_rev, 117, "open task after revoke");
+}
+
+#[test]
+fn completed_required_task_keeps_null_closed_reason_after_thread_stop() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Store::init(&dir.path().join("r6-2"), [31; 32], &key("admin")).unwrap();
+    call(&mut db, "admin", 100, json!({"op":"create","room":"r"})).unwrap();
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"register","id":"bot0","fingerprint":key("bot0"),"capability":"chat"}),
+    )
+    .unwrap();
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"invite","room":"r","peer":"bot0"}),
+    )
+    .unwrap();
+    call(&mut db, "bot0", 100, json!({"op":"join","room":"r"})).unwrap();
+
+    let seq1 = call(
+        &mut db,
+        "admin",
+        101,
+        json!({"op":"send","room":"r","text":"need answer","id":"r6-2-m1","require":["bot0"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(seq1, 1);
+
+    let p = call(&mut db, "bot0", 102, claim(seq1)).unwrap();
+    call(
+        &mut db,
+        "bot0",
+        102,
+        json!({"op":"send","room":"r","parent":seq1,"text":"answered","permit":p["permit"],"id":"r6-2-a1"}),
+    )
+    .unwrap();
+
+    let before_stop = call(
+        &mut db,
+        "admin",
+        102,
+        json!({"op":"required_status","room":"r","message":seq1}),
+    )
+    .unwrap();
+    assert_eq!(before_stop["status"], "completed");
+    assert_eq!(before_stop["complete"], true);
+    assert!(before_stop["completed_at"].is_i64());
+    assert!(before_stop["closed_reason"].is_null());
+
+    // A follow-up required task in the same thread remains open when stop runs.
+    let seq_open = call(
+        &mut db,
+        "admin",
+        103,
+        json!({"op":"send","room":"r","parent":seq1,"text":"follow up","id":"r6-2-m2","require":["bot0"]}),
+    )
+    .unwrap()["seq"]
+        .as_i64()
+        .unwrap();
+
+    call(
+        &mut db,
+        "admin",
+        104,
+        json!({"op":"stop","room":"r","root":seq1}),
+    )
+    .unwrap();
+
+    let after_stop = call(
+        &mut db,
+        "admin",
+        104,
+        json!({"op":"required_status","room":"r","message":seq1}),
+    )
+    .unwrap();
+    assert_eq!(after_stop["status"], "completed", "{after_stop}");
+    assert_eq!(after_stop["complete"], true, "{after_stop}");
+    assert!(after_stop["completed_at"].is_i64(), "{after_stop}");
+    assert!(after_stop["closed_reason"].is_null(), "{after_stop}");
+
+    let open_after_stop = call(
+        &mut db,
+        "admin",
+        104,
+        json!({"op":"required_status","room":"r","message":seq_open}),
+    )
+    .unwrap();
+    assert_eq!(open_after_stop["status"], "stopped", "{open_after_stop}");
+    assert_eq!(open_after_stop["complete"], false, "{open_after_stop}");
+    assert_eq!(
+        open_after_stop["closed_reason"], "human stop",
+        "{open_after_stop}"
+    );
+}

@@ -3780,7 +3780,11 @@ impl<D: SqlDb> ContextOp<'_, D> {
             })
             .collect::<Result<Vec<_>>>()?;
 
-        let stopped_reason = task.closed_reason.or(task.thread_stopped);
+        let stopped_reason = if task.completed_at.is_some() {
+            None
+        } else {
+            task.closed_reason.or(task.thread_stopped)
+        };
         let effective_deadline = if task.thread_auto {
             task.deadline.min(task.thread_expires)
         } else {
@@ -3889,7 +3893,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
             "deadline": effective_deadline,
             "max_retries": task.max_retries,
             "completed_at": task.completed_at,
-            "closed_reason": stopped_reason,
+            "closed_reason": if all_answered { None } else { stopped_reason },
             "answered": answered,
             "pending": pending,
             "failed": failed,
@@ -4404,7 +4408,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 )?;
                 self.normalize_empty_reply_policies(None)?;
                 self.db.exec(
-                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed')",
+                    "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE completed_at IS NULL AND closed_reason IS NULL)",
                     &[SqlVal::from(id.as_str())],
                 )?;
                 Ok(json!({"revoked": id, "rooms_rotated": rooms_rotated}))
@@ -4645,7 +4649,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     )?;
                     self.normalize_empty_reply_policies(Some(&room))?;
                     self.db.exec(
-                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2)",
+                        "UPDATE required_turns SET status='failed', last_error='actor removed or revoked' WHERE actor=?1 AND status IN ('pending','claimed') AND target_seq IN (SELECT target_seq FROM required_tasks WHERE room=?2 AND completed_at IS NULL AND closed_reason IS NULL)",
                         &[SqlVal::from(peer.as_str()), SqlVal::from(room.as_str())],
                     )?;
                 } else {
@@ -10356,5 +10360,439 @@ mod tests {
                 "expected non-required circuit trip at 2 failures (p1 + bot1), got: {fin}"
             );
         }
+    }
+
+    #[test]
+    fn round6_bug_r6_1_stopped_required_turns_stay_stopped_after_role_or_revoke_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+        let bot1 = Identity::generate();
+
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"register","id":id,"fingerprint":bot.public().fingerprint(),"capability":"chat"}),
+                100,
+            );
+        }
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            100,
+        );
+        for (id, bot) in [("bot0", &bot0), ("bot1", &bot1)] {
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"invite","room":"r","peer":id}),
+                100,
+            );
+            sealed_json(
+                &store,
+                &relay,
+                bot,
+                id,
+                json!({"op":"join","room":"r"}),
+                100,
+            );
+        }
+
+        let assert_stopped_bot1 = |seq: i64, t: i64, label: &str| {
+            let (st, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"required_status","room":"r","message":seq}),
+                t,
+            );
+            assert_eq!(st["result"]["status"], "stopped", "{label}: {st}");
+            assert_eq!(st["result"]["stopped"], json!(["bot1"]), "{label}: {st}");
+            assert_eq!(st["result"]["failed"], json!([]), "{label}: {st}");
+            let b1 = st["result"]["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|turn| turn["actor"] == "bot1")
+                .unwrap();
+            assert_eq!(b1["status"], "stopped", "{label}: {b1}");
+            assert!(b1["last_error"].is_null(), "{label}: {b1}");
+        };
+
+        let assert_open_failed_bot1 = |seq: i64, t: i64, label: &str| {
+            let (st, _) = sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"required_status","room":"r","message":seq}),
+                t,
+            );
+            assert_eq!(st["result"]["failed"], json!(["bot1"]), "{label}: {st}");
+            let b1 = st["result"]["turns"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|turn| turn["actor"] == "bot1")
+                .unwrap();
+            assert_eq!(b1["status"], "failed", "{label}: {b1}");
+            assert_eq!(
+                b1["last_error"], "actor removed or revoked",
+                "{label}: {b1}"
+            );
+        };
+
+        // Case 1: seq=1 stopped while bot1 is pending, then role(r, "bot1", "remove").
+        let (m1, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"thread 1","id":"r6-1-w-t1","require":["bot0","bot1"]}),
+            101,
+        );
+        let seq1 = m1["result"]["seq"].as_i64().unwrap();
+        assert_eq!(seq1, 1);
+        let (p1, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq1,"kind":"reply"}),
+            102,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"send","room":"r","parent":seq1,"text":"bot0 done 1","permit":p1["result"]["permit"],"id":"r6-1-w-a1"}),
+            102,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"stop","room":"r","root":seq1}),
+            103,
+        );
+        assert_stopped_bot1(seq1, 103, "before remove");
+
+        let (m_open_rm, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"open before remove","id":"r6-1-w-open-rm","require":["bot1"]}),
+            104,
+        );
+        let seq_open_rm = m_open_rm["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"r","peer":"bot1","role":"remove"}),
+            105,
+        );
+        assert_stopped_bot1(seq1, 105, "after role(remove)");
+        assert_open_failed_bot1(seq_open_rm, 105, "open task after role(remove)");
+
+        // Case 2: re-join bot1, stop thread 2 while bot1 is pending, then role(r, "bot1", "reader").
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"invite","room":"r","peer":"bot1"}),
+            106,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot1,
+            "bot1",
+            json!({"op":"join","room":"r"}),
+            106,
+        );
+        let (m2, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"thread 2","id":"r6-1-w-t2","require":["bot0","bot1"]}),
+            107,
+        );
+        let seq2 = m2["result"]["seq"].as_i64().unwrap();
+        let (p2, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq2,"kind":"reply"}),
+            108,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"send","room":"r","parent":seq2,"text":"bot0 done 2","permit":p2["result"]["permit"],"id":"r6-1-w-a2"}),
+            108,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"stop","room":"r","root":seq2}),
+            109,
+        );
+        assert_stopped_bot1(seq2, 109, "before role(reader)");
+
+        let (m_open_rd, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"open before reader","id":"r6-1-w-open-rd","require":["bot1"]}),
+            110,
+        );
+        let seq_open_rd = m_open_rd["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"r","peer":"bot1","role":"reader"}),
+            111,
+        );
+        assert_stopped_bot1(seq2, 111, "after role(reader)");
+        assert_stopped_bot1(seq1, 111, "seq1 still stopped after role(reader)");
+        assert_open_failed_bot1(seq_open_rd, 111, "open task after role(reader)");
+
+        // Case 3: restore writer, stop thread 3 while bot1 is pending, then revoke("bot1").
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"role","room":"r","peer":"bot1","role":"writer"}),
+            112,
+        );
+        let (m3, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"thread 3","id":"r6-1-w-t3","require":["bot0","bot1"]}),
+            113,
+        );
+        let seq3 = m3["result"]["seq"].as_i64().unwrap();
+        let (p3, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq3,"kind":"reply"}),
+            114,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"send","room":"r","parent":seq3,"text":"bot0 done 3","permit":p3["result"]["permit"],"id":"r6-1-w-a3"}),
+            114,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"stop","room":"r","root":seq3}),
+            115,
+        );
+        assert_stopped_bot1(seq3, 115, "before revoke");
+
+        let (m_open_rev, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"open before revoke","id":"r6-1-w-open-rev","require":["bot1"]}),
+            116,
+        );
+        let seq_open_rev = m_open_rev["result"]["seq"].as_i64().unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"revoke","id":"bot1"}),
+            117,
+        );
+        assert_stopped_bot1(seq3, 117, "after revoke");
+        assert_stopped_bot1(seq2, 117, "seq2 still stopped after revoke");
+        assert_stopped_bot1(seq1, 117, "seq1 still stopped after revoke");
+        assert_open_failed_bot1(seq_open_rev, 117, "open task after revoke");
+    }
+
+    #[test]
+    fn round6_bug_r6_2_completed_required_task_keeps_null_closed_reason_after_stop_worker_parity() {
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let admin_fp = admin.public().fingerprint();
+        let bot0 = Identity::generate();
+
+        let store = CloudflareStore::init(&db, store_key, &admin_fp).unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"register","id":"bot0","fingerprint":bot0.public().fingerprint(),"capability":"chat"}),
+            100,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"r"}),
+            100,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"invite","room":"r","peer":"bot0"}),
+            100,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"join","room":"r"}),
+            100,
+        );
+
+        let (m1, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","text":"need answer","id":"r6-2-w-m1","require":["bot0"]}),
+            101,
+        );
+        let seq1 = m1["result"]["seq"].as_i64().unwrap();
+        assert_eq!(seq1, 1);
+
+        let (p, _) = sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"claim","room":"r","parent":seq1,"kind":"reply"}),
+            102,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &bot0,
+            "bot0",
+            json!({"op":"send","room":"r","parent":seq1,"text":"answered","permit":p["result"]["permit"],"id":"r6-2-w-a1"}),
+            102,
+        );
+
+        let (before_stop, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq1}),
+            102,
+        );
+        assert_eq!(before_stop["result"]["status"], "completed");
+        assert_eq!(before_stop["result"]["complete"], true);
+        assert!(before_stop["result"]["completed_at"].is_i64());
+        assert!(before_stop["result"]["closed_reason"].is_null());
+
+        let (m_open, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"r","parent":seq1,"text":"follow up","id":"r6-2-w-m2","require":["bot0"]}),
+            103,
+        );
+        let seq_open = m_open["result"]["seq"].as_i64().unwrap();
+
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"stop","room":"r","root":seq1}),
+            104,
+        );
+
+        let (after_stop, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq1}),
+            104,
+        );
+        assert_eq!(after_stop["result"]["status"], "completed", "{after_stop}");
+        assert_eq!(after_stop["result"]["complete"], true, "{after_stop}");
+        assert!(
+            after_stop["result"]["completed_at"].is_i64(),
+            "{after_stop}"
+        );
+        assert!(
+            after_stop["result"]["closed_reason"].is_null(),
+            "{after_stop}"
+        );
+
+        let (open_after_stop, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"required_status","room":"r","message":seq_open}),
+            104,
+        );
+        assert_eq!(
+            open_after_stop["result"]["status"], "stopped",
+            "{open_after_stop}"
+        );
+        assert_eq!(
+            open_after_stop["result"]["complete"], false,
+            "{open_after_stop}"
+        );
+        assert_eq!(
+            open_after_stop["result"]["closed_reason"], "human stop",
+            "{open_after_stop}"
+        );
     }
 }

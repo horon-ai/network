@@ -2508,7 +2508,11 @@ impl ContextTx<'_> {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
-        let stopped_reason = task.closed_reason.or(task.thread_stopped);
+        let stopped_reason = if task.completed_at.is_some() {
+            None
+        } else {
+            task.closed_reason.or(task.thread_stopped)
+        };
         let effective_deadline = if task.thread_auto {
             task.deadline.min(task.thread_expires)
         } else {
@@ -2617,7 +2621,7 @@ impl ContextTx<'_> {
             "deadline": effective_deadline,
             "max_retries": task.max_retries,
             "completed_at": task.completed_at,
-            "closed_reason": stopped_reason,
+            "closed_reason": if all_answered { None } else { stopped_reason },
             "answered": answered,
             "pending": pending,
             "failed": failed,
