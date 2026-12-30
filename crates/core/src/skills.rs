@@ -86,7 +86,7 @@ impl ContextTx<'_> {
                 )?;
                 let exists: bool = db
                     .prepare_cached(
-                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room JOIN actors a ON a.id=m.actor WHERE m.role!='invited' AND m.actor=?1 AND a.fingerprint NOT LIKE 'revoked:%' AND digest=?2)",
+                        "SELECT EXISTS(SELECT 1 FROM packages p JOIN members m ON m.room=p.room JOIN actors a ON a.id=m.actor WHERE m.role!='invited' AND m.actor=?1 AND a.human=0 AND a.fingerprint NOT LIKE 'revoked:%' AND digest=?2)",
                     )?
                     .query_row(params![agent, digest], |r| r.get(0))?;
                 ensure!(

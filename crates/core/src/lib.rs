@@ -207,7 +207,7 @@ impl Store {
         let tx = self.db.transaction()?;
         let check: String = tx.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
         ensure!(check == "ok", "invalid backup");
-        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; DELETE FROM installed; DELETE FROM room_keys; UPDATE actors SET fingerprint='revoked:'||id, public_key=NULL WHERE id!='admin';")?;
+        tx.execute_batch("UPDATE threads SET stopped='restored: human review required'; UPDATE permits SET status='revoked'; DELETE FROM installed; DELETE FROM room_keys; UPDATE rooms SET epoch=epoch+1 WHERE e2ee=1; UPDATE actors SET status='offline'; UPDATE actors SET fingerprint='revoked:'||id, public_key=NULL WHERE id!='admin';")?;
         tx.execute(
             "UPDATE actors SET fingerprint=?1, public_key=NULL WHERE id='admin'",
             [admin],

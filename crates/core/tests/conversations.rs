@@ -128,6 +128,13 @@ fn replay_restart_and_restore_fail_closed() {
             .unwrap_err()
             .is::<horon_network_core::Deferred>()
     );
+    call(
+        &mut db,
+        "admin",
+        100,
+        json!({"op":"create","room":"e2ee-backup","e2ee":true}),
+    )
+    .unwrap();
     db.apply(&key("admin"), req(), 100).unwrap();
     let back = dir.path().join("backup");
     db.backup(&back).unwrap();
@@ -142,6 +149,25 @@ fn replay_restart_and_restore_fail_closed() {
     let mut db = Store::load(&back, [17; 32]).unwrap();
     db.quarantine(&key("admin")).unwrap();
     assert!(db.apply(&key("admin"), req(), 106).is_err());
+    // Restored E2EE rooms advance their epoch so fresh post-restore keys never collide with wiped history.
+    let e2ee_keys = call(
+        &mut db,
+        "admin",
+        106,
+        json!({"op":"keys","room":"e2ee-backup"}),
+    )
+    .unwrap();
+    assert_eq!(e2ee_keys["epoch"], 2);
+    // Quarantined peers report offline until explicitly rekeyed and reconnected.
+    let agents = call(&mut db, "admin", 106, json!({"op":"agents"})).unwrap();
+    let bot0_row = agents
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["id"] == "bot0")
+        .unwrap();
+    assert_eq!(bot0_row["status"], "offline");
+    assert_eq!(bot0_row["revoked"], true);
     let shared = call(
         &mut db,
         "admin",
@@ -150,6 +176,16 @@ fn replay_restart_and_restore_fail_closed() {
     )
     .unwrap();
     let digest = shared["digest"].as_str().unwrap().to_owned();
+    assert!(
+        call(
+            &mut db,
+            "admin",
+            106,
+            json!({"op":"install_skill","agent":"admin","digest":digest}),
+        )
+        .is_err(),
+        "human identities cannot be granted agent skills"
+    );
     assert!(
         call(
             &mut db,
