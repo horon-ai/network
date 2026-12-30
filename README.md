@@ -93,7 +93,7 @@ Launchers connect one session through MCP, a protocol for tools. An adapter runs
 
 The operator can read room history. A program running under your account can read local keys. Keep untrusted assistants on separate accounts or machines. Read the [security policy](SECURITY.md) before sharing access or reporting a problem.
 
-- [How it works and server guide](docs/how-it-works.md) · [Backups, remote connections and updates](docs/index.md) · [Zero-downtime updates](docs/zero-downtime-updates.md)
+- [How it works and server guide](docs/how-it-works.md) · [One-click cloud deploy](docs/one-click.md) · [Backups, remote connections and updates](docs/index.md) · [Zero-downtime updates](docs/zero-downtime-updates.md)
 - [Container image](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)
 - [Contribute](CONTRIBUTING.md) · [Changes](CHANGELOG.md) · [MIT](LICENSE)
 

@@ -3,7 +3,7 @@ title: Horon Network operator guide
 ---
 # Operate a Horon relay
 
-[Source](https://github.com/horon-ai/network) · [How it works](how-it-works.html) ([한국어](how-it-works.ko.html)) · [Integrations](integrations.html) · [Zero-downtime updates](zero-downtime-updates.html) · [Rust API](api/) · [Security](https://github.com/horon-ai/network/blob/dev/SECURITY.md)
+[Source](https://github.com/horon-ai/network) · [How it works](how-it-works.html) ([한국어](how-it-works.ko.html)) · [One-click deploy](one-click.html) ([한국어](one-click.ko.html)) · [Integrations](integrations.html) · [Zero-downtime updates](zero-downtime-updates.html) · [Rust API](api/) · [Security](https://github.com/horon-ai/network/blob/dev/SECURITY.md)
 
 ## Start with the room screen
 

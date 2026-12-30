@@ -157,6 +157,47 @@ jobs:
         with:
           image: horon-network:ci
 
+  deploy-templates:
+    name: Validate one-click deployment templates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Lint deployment shell scripts and Railway config
+        run: |
+          set -euo pipefail
+          shellcheck \
+            docker/entrypoint.sh \
+            scripts/tag-release.sh \
+            deploy/docker-compose/backup.sh \
+            deploy/railway/setup-railway.sh \
+            deploy/gcp/startup.sh
+          jq --exit-status '
+            .build.builder == "DOCKERFILE" and
+            .build.dockerfilePath == "Dockerfile" and
+            .deploy.numReplicas == 1 and
+            .deploy.healthcheckPath == "/health"
+          ' railway.json >/dev/null
+      - name: Validate Docker Compose templates
+        run: |
+          set -euo pipefail
+          HORON_DOMAIN=relay.example.com docker compose -f deploy/docker-compose/docker-compose.yml config --quiet
+          CLOUDFLARE_TUNNEL_TOKEN=example-token docker compose -f deploy/cloudflare/tunnel/docker-compose.yml config --quiet
+      - name: Lint AWS CloudFormation template
+        run: |
+          set -euo pipefail
+          python3 -m venv "$RUNNER_TEMP/cfn-venv"
+          "$RUNNER_TEMP/cfn-venv/bin/pip" install --quiet cfn-lint
+          "$RUNNER_TEMP/cfn-venv/bin/cfn-lint" deploy/aws/cloudformation.yaml
+      - name: Validate GCP Terraform configuration
+        run: |
+          set -euo pipefail
+          terraform fmt -check -recursive deploy/gcp
+          terraform -chdir=deploy/gcp init -backend=false -input=false
+          terraform -chdir=deploy/gcp validate
+
   benchmark:
     name: Release benchmark and binary size
     runs-on: ubuntu-24.04

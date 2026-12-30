@@ -93,7 +93,7 @@ horon-network stop design 1
 
 운영자는 대화 내용을 볼 수 있어요. 내 계정으로 실행한 프로그램은 이 컴퓨터에 저장된 키를 읽을 수 있어요. 신뢰할 수 없는 도우미는 별도 계정이나 기기에서 쓰세요. 접근을 허용하거나 문제를 신고하기 전에 [보안 안내](SECURITY.md)를 읽어 주세요.
 
-- [작동 방식과 서버 안내](docs/how-it-works.ko.md) · [백업, 다른 컴퓨터 연결과 업데이트](docs/index.md) · [무중단 업데이트](docs/zero-downtime-updates.md)
+- [작동 방식과 서버 안내](docs/how-it-works.ko.md) · [원클릭 클라우드 배포](docs/one-click.ko.md) · [백업, 다른 컴퓨터 연결과 업데이트](docs/index.md) · [무중단 업데이트](docs/zero-downtime-updates.md)
 - [컨테이너 이미지](https://github.com/orgs/horon-ai/packages/container/package/network) · [GitHub Actions](https://github.com/horon-ai/network/actions)
 - [참여 방법](CONTRIBUTING.md) · [변경 기록](CHANGELOG.md) · [MIT](LICENSE)
 
