@@ -19,6 +19,16 @@ HOME_DIR="$1"
 WORKER_URL="${2%/}"
 shift 2
 
+if ! grep -Eq '^https://[^/@\?#[:space:]]+(/[^?#[:space:]]*)?$' <<< "$WORKER_URL"; then
+  echo "Invalid WORKER_URL: must be an HTTPS URL without embedded credentials, query, or fragment." >&2
+  exit 1
+fi
+
+if [ -L "$HOME_DIR" ] || [ ! -d "$HOME_DIR" ]; then
+  echo "HORON_HOME '${HOME_DIR}' must be an existing non-symlink directory." >&2
+  exit 1
+fi
+
 for cmd in wrangler jq python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Missing required tool: $cmd" >&2
@@ -27,17 +37,18 @@ for cmd in wrangler jq python3; do
 done
 
 for required in relay.key store.key endpoint.json; do
-  if [ ! -f "${HOME_DIR}/${required}" ]; then
-    echo "Missing ${HOME_DIR}/${required}. Initialize first with: horon-network --home \"${HOME_DIR}\" setup --no-start" >&2
+  if [ -L "${HOME_DIR}/${required}" ] || [ ! -f "${HOME_DIR}/${required}" ]; then
+    echo "Missing regular file ${HOME_DIR}/${required}. Initialize first with: horon-network --home \"${HOME_DIR}\" setup --no-start" >&2
     exit 1
   fi
 done
 
 ADMIN_FP="${HORON_ADMIN_FINGERPRINT:-}"
-if [ -z "$ADMIN_FP" ] && [ -f "${HOME_DIR}/network.db" ]; then
+if [ -z "$ADMIN_FP" ] && [ ! -L "${HOME_DIR}/network.db" ] && [ -f "${HOME_DIR}/network.db" ]; then
   ADMIN_FP="$(python3 -c '
-import sqlite3, sys
-conn = sqlite3.connect(sys.argv[1])
+import pathlib, sqlite3, sys
+uri = pathlib.Path(sys.argv[1]).resolve().as_uri() + "?mode=ro"
+conn = sqlite3.connect(uri, uri=True)
 row = conn.execute("SELECT fingerprint FROM actors WHERE id = ?", ("admin",)).fetchone()
 print(row[0] if row else "")
 ' "${HOME_DIR}/network.db")"
@@ -61,6 +72,7 @@ wrangler secret put HORON_RELAY_IDENTITY "$@" < "${HOME_DIR}/relay.key"
 
 echo "2) Uploading HORON_STORE_KEY secret via stdin..."
 printf '%s' "$STORE_HEX" | wrangler secret put HORON_STORE_KEY "$@"
+unset STORE_HEX
 
 echo "3) Uploading HORON_ADMIN_FINGERPRINT secret via stdin..."
 printf '%s' "$ADMIN_FP" | wrangler secret put HORON_ADMIN_FINGERPRINT "$@"
