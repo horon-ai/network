@@ -572,6 +572,59 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        let filters = self
+            .db
+            .exec(
+                "SELECT actor,peer,mode FROM filters ORDER BY actor,peer",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "actor": r.col(0)?.as_str()?,
+                    "peer": r.col(1)?.as_str()?,
+                    "mode": r.col(2)?.as_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let packages = self
+            .db
+            .exec(
+                "SELECT room,name,version,author,digest,body FROM packages ORDER BY room,name,version",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "room": r.col(0)?.as_str()?,
+                    "name": r.col(1)?.as_str()?,
+                    "version": r.col(2)?.as_str()?,
+                    "author": r.col(3)?.as_str()?,
+                    "digest": r.col(4)?.as_str()?,
+                    "body_b64": Base64::encode_string(r.col(5)?.as_blob()?),
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let installed = self
+            .db
+            .exec(
+                "SELECT actor,digest FROM installed ORDER BY actor,digest",
+                &[],
+            )?
+            .rows
+            .into_iter()
+            .map(|r| -> Result<Value> {
+                Ok(json!({
+                    "actor": r.col(0)?.as_str()?,
+                    "digest": r.col(1)?.as_str()?,
+                }))
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         let payload = json!({
             "format": "horon-cf-snapshot-v1",
             "exported_at": now_secs,
@@ -579,8 +632,11 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             "rooms": rooms,
             "members": members,
             "room_keys": room_keys,
+            "filters": filters,
             "messages": messages,
             "threads": threads,
+            "packages": packages,
+            "installed": installed,
         });
         let backup_key = Zeroizing::new(derive(&self.key, BACKUP_DERIVE_LABEL));
         let encoded = Zeroizing::new(serde_json::to_vec(&payload)?);
@@ -970,6 +1026,7 @@ impl<D: SqlDb> ContextOp<'_, D> {
             }
             Rekey { id, fingerprint } => {
                 self.admin()?;
+                valid_id(&id)?;
                 valid_hash(&fingerprint)?;
                 let updated = self
                     .db
@@ -979,7 +1036,8 @@ impl<D: SqlDb> ContextOp<'_, D> {
                             SqlVal::from(fingerprint.as_str()),
                             SqlVal::from(id.as_str()),
                         ],
-                    )?
+                    )
+                    .context("fingerprint already registered")?
                     .optional()
                     .is_some();
                 ensure!(updated, "unknown identity");
@@ -1196,41 +1254,51 @@ impl<D: SqlDb> ContextOp<'_, D> {
             }
             Role { room, peer, role } => {
                 self.owner(&room)?;
+                valid_id(&peer)?;
                 ensure!(peer != me && !room.contains(':'), "fixed membership");
-                let changed = match role.as_str() {
-                    "remove" => self
-                        .db
-                        .exec(
-                            "DELETE FROM members WHERE room=?1 AND actor=?2 RETURNING actor",
+                let rotate_epoch = match role.as_str() {
+                    "remove" => {
+                        let prior = self
+                            .db
+                            .exec(
+                                "DELETE FROM members WHERE room=?1 AND actor=?2 RETURNING role",
+                                &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
+                            )?
+                            .optional()
+                            .context("no such member")?
+                            .col(0)?
+                            .as_str()?
+                            .to_owned();
+                        self.db.exec(
+                            "DELETE FROM room_keys WHERE room=?1 AND recipient=?2",
                             &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
-                        )?
-                        .optional()
-                        .is_some(),
-                    "reader" | "writer" => self
-                        .db
-                        .exec(
-                            "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2 AND role!='invited' RETURNING actor",
-                            &[
-                                SqlVal::from(room.as_str()),
-                                SqlVal::from(peer.as_str()),
-                                SqlVal::from(role.as_str()),
-                            ],
-                        )?
-                        .optional()
-                        .is_some(),
+                        )?;
+                        prior != "invited"
+                    }
+                    "reader" | "writer" => {
+                        let updated = self
+                            .db
+                            .exec(
+                                "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2 AND role!='invited' RETURNING actor",
+                                &[
+                                    SqlVal::from(room.as_str()),
+                                    SqlVal::from(peer.as_str()),
+                                    SqlVal::from(role.as_str()),
+                                ],
+                            )?
+                            .optional()
+                            .is_some();
+                        ensure!(updated, "no such member");
+                        true
+                    }
                     _ => bail!("choose reader, writer or remove"),
                 };
-                ensure!(changed, "no such member");
-                if role == "remove" {
+                if rotate_epoch {
                     self.db.exec(
-                        "DELETE FROM room_keys WHERE room=?1 AND recipient=?2",
-                        &[SqlVal::from(room.as_str()), SqlVal::from(peer.as_str())],
+                        "UPDATE rooms SET epoch=epoch+1 WHERE id=?1",
+                        &[SqlVal::from(room.as_str())],
                     )?;
                 }
-                self.db.exec(
-                    "UPDATE rooms SET epoch=epoch+1 WHERE id=?1",
-                    &[SqlVal::from(room.as_str())],
-                )?;
                 self.db.exec(
                     "UPDATE permits SET status='revoked' WHERE actor=?1 AND status='open' AND root IN (SELECT seq FROM messages WHERE room=?2)",
                     &[SqlVal::from(peer.as_str()), SqlVal::from(room.as_str())],
@@ -2189,6 +2257,9 @@ mod tests {
                 .unwrap();
         assert_eq!(opened["format"], "horon-cf-snapshot-v1");
         assert_eq!(opened["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(opened["packages"].as_array().unwrap().len(), 1);
+        assert_eq!(opened["installed"].as_array().unwrap().len(), 1);
+        assert!(opened["filters"].is_array());
         assert!(
             CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&random_key(), &snapshot)
                 .is_err()
@@ -2493,7 +2564,8 @@ mod tests {
                 .all(|a| a["public_key_b64"].is_string())
         );
 
-        // Pending invitation to a second room that Alice never joined must not rotate its epoch.
+        // Pending invitation to a second room that Alice never joined must not rotate its epoch,
+        // whether removed via `role remove` or cleared during `revoke`.
         sealed_call(
             &store,
             &relay,
@@ -2505,6 +2577,41 @@ mod tests {
             },
             now + 10,
         );
+        sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Invite {
+                room: "invited-only".into(),
+                peer: "alice".into(),
+            },
+            now + 10,
+        );
+        let (removed_invite, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Role {
+                room: "invited-only".into(),
+                peer: "alice".into(),
+                role: "remove".into(),
+            },
+            now + 10,
+        );
+        assert_eq!(removed_invite["result"]["ok"], true);
+        let (after_role_remove, _) = sealed_call(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            Action::Keys {
+                room: "invited-only".into(),
+            },
+            now + 10,
+        );
+        assert_eq!(after_role_remove["result"]["epoch"], 1);
         sealed_call(
             &store,
             &relay,
