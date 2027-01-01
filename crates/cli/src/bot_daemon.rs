@@ -1532,7 +1532,7 @@ pub async fn run_daemon_with_shutdown(
         actor: String,
         client: Option<Client>,
         bots: Vec<(String, BotSpec)>,
-        verified_at_startup: bool,
+        needs_verification: bool,
         initial_relay_time: Option<i64>,
         supports_required_status: bool,
     }
@@ -1573,7 +1573,7 @@ pub async fn run_daemon_with_shutdown(
                     actor,
                     client: None,
                     bots,
-                    verified_at_startup: false,
+                    needs_verification: true,
                     initial_relay_time: None,
                     supports_required_status: false,
                 });
@@ -1594,7 +1594,7 @@ pub async fn run_daemon_with_shutdown(
                     actor,
                     client: Some(client),
                     bots,
-                    verified_at_startup: true,
+                    needs_verification: false,
                     initial_relay_time: relay_time,
                     supports_required_status,
                 });
@@ -1623,7 +1623,7 @@ pub async fn run_daemon_with_shutdown(
                     actor,
                     client: Some(client),
                     bots,
-                    verified_at_startup: false,
+                    needs_verification: true,
                     initial_relay_time: None,
                     supports_required_status: false,
                 });
@@ -1645,7 +1645,7 @@ pub async fn run_daemon_with_shutdown(
                     actor,
                     client: Some(client),
                     bots,
-                    verified_at_startup: false,
+                    needs_verification: true,
                     initial_relay_time: None,
                     supports_required_status: false,
                 });
@@ -1772,7 +1772,7 @@ pub async fn run_daemon_with_shutdown(
                 group.actor,
                 group.client,
                 group.bots,
-                group.verified_at_startup,
+                group.needs_verification,
                 group.initial_relay_time,
                 group.supports_required_status,
                 shutdown_bg,
@@ -2462,7 +2462,7 @@ async fn run_actor_supervisor(
     actor: String,
     client: Option<Client>,
     bots: Vec<(String, BotSpec)>,
-    verified_at_startup: bool,
+    needs_verification: bool,
     initial_relay_time: Option<i64>,
     supports_required_status: bool,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -2476,7 +2476,7 @@ async fn run_actor_supervisor(
         initial_relay_time,
         supports_required_status,
     );
-    let mut non_human_verified = verified_at_startup;
+    let mut non_human_verified = !needs_verification;
     if non_human_verified {
         ctx.refresh_agents(true).await;
     }
