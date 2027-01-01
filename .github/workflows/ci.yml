@@ -170,6 +170,7 @@ jobs:
         run: |
           set -euo pipefail
           shellcheck \
+            docs/install.sh \
             docker/entrypoint.sh \
             scripts/tag-release.sh \
             deploy/docker-compose/backup.sh \

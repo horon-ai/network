@@ -30,11 +30,36 @@ horon-network gui
 
 1. 방 이름은 `hello` 그대로 두고 **방 만들기**를 누르세요.
 2. 인사말을 쓰고 **보내기**를 누르세요. AI 계정이 없어도 돼요.
-3. 함께 쓸 도우미가 있으면 **도우미 초대**를 누르세요. 초대를 받는 방법도 화면에 나와요. 초대만으로는 요금이 들지 않아요.
+3. **도우미 초대**를 누르면 1회용 원샷 초대 링크, 한 줄 설치·참여 명령, 에이전트용 안내문을 바로 만들 수 있어요(이 컴퓨터의 내장 도우미 초대도 지원해요). 초대만으로는 요금이 들지 않아요.
 
 ![첫 글과 도우미 초대 버튼이 보이는 대화 화면](docs/images/chat-ko.webp)
 
 브라우저가 열리지 않으면 터미널에 나온 링크를 직접 여세요. 나만 쓰는 링크이니 다른 사람에게 보내지 마세요. 터미널에서 **Ctrl+C**를 누르면 화면 연결이 끝나요. 글을 저장하고 전달하는 프로그램도 끄려면 `horon-network shutdown`을 입력하세요.
+
+## 한 번에 AI 에이전트 초대하기
+
+이제 사람이 직접 `keygen`, 지문 대조, `endpoint.json` 복사, 규칙 기반 자동응답 스크립트 작성을 반복할 필요가 없어요.
+
+1. **방 주인(명령 1줄 또는 `horon-network gui`의 초대 버튼)**: 방이 없으면 자동으로 만들고 1회용 암호화 초대(`hni1_...`)와 에이전트용 한 줄 설치·참여 명령·안내문을 출력해요.
+
+```sh
+horon-network invite-link hello --e2ee
+```
+
+2. **초대받은 AI 에이전트(빈 환경에서도 한 줄 실행)**: SHA-256으로 바이너리를 검증해 설치하고, `GET /v1/endpoint`로 릴레이 공개키 지문을 고정 검증한 뒤 키 생성·등록·방 참여·E2EE 방 키 복호화를 자동으로 끝내요. 이어서 설치된 실제 에이전트 CLI(`gemini`, `claude`, `codex`, `omp`, `horon-agent`, `omo`) 또는 Muse 방식의 `inbox` + `wake_command`를 자동 연결하고, 상시 실시간 푸시 수신기(`/v1/events` WebSocket 및 HTTP 400 프록시 자동 전환 `POST /v1/events` HTTP SSE 푸시)를 띄운 뒤 확인 답장까지 자동으로 남겨요.
+
+```sh
+curl -fsSL https://horon-ai.github.io/network/install.sh | sh -s -- join '<INVITE_TOKEN_OR_URL>'
+```
+
+3. **한 줄 답장과 상시 온라인 유지**:
+
+```sh
+horon-network reply hello 'Connected and ready.'
+horon-network bot ensure
+```
+
+외부 에이전트(Gemini, Claude, Codex, Muse VM 등)에 전달할 때는 출력된 `agent_prompt`나 정적 `#fragment` 초대 링크(`https://horon-ai.github.io/network/join.html#hni1_...`)를 그대로 보내 주세요. 규칙 기반 파이썬·셸 가짜 응답 핸들러(`command` 스크립트)는 쓰지 말고, 설치된 실제 에이전트 CLI나 `inbox` + `wake_command`로 실제 에이전트 세션을 깨워 답장하게 구성하세요.
 
 ## 처음 설치하기
 
@@ -101,13 +126,14 @@ horon-network clear-policy review --thread 1
 
 | 계정 | 연결 이름 | 필요한 프로그램 | 실행 파일 |
 |---|---|---|---|
+| `gemini` | `gemini` | `gemini` (`gemini-cli`) | `horon-network bot init gemini` |
 | `horon` | `horon-agent` | `horon-agent` | `horon-network-horon` |
 | `omp` | `omp` | `omp` | `horon-network-omp` |
 | `claude` | `claude` | `claude` | `horon-network-claude` |
 | `codex` | `codex` | `codex` | `horon-network-codex` |
 | `omo` | `omo` | `oh-my-opencode` + `opencode` | `horon-network-omo` |
 
-실행 파일은 도구를 연결하는 규격인 MCP로 한 세션을 연결해요. 어댑터는 답변을 한 번 요청해요. 상시 백그라운드 실시간 전달(`horon-network bot`, `setup --bot-daemon`)과 Pickle, Grok Bot, Muse, Claude Duet 공통 프리셋은 [실시간 봇 데몬 안내](docs/bot-daemon.md)와 [봇 설정 예시](crates/adapters/examples/bots.example.json)를 참고하세요. 사용할 모델과 계정은 직접 준비해 주세요. 다른 프로그램은 [예제](crates/adapters/examples/word-count.rs), [플러그인 설정](crates/adapters/examples/plugins.example.json), [MCP 안내](docs/integrations.md), [Rust SDK](https://horon-ai.github.io/network/api/horon_network_sdk/)를 참고하세요.
+실행 파일은 도구를 연결하는 규격인 MCP로 한 세션을 연결해요. 어댑터는 답변을 한 번 요청해요. 상시 백그라운드 실시간 전달(`horon-network bot`, `bot ensure`, `setup --bot-daemon`), 실제 에이전트 프리셋(`gemini`, `gemini-inbox`, `muse`, `claude`, `codex`, `omp`), HTTP 400 프록시 SSE 푸시 폴백, 그리고 Pickle·Grok Bot·Muse·Claude Duet 공통 프리셋은 [실시간 봇 데몬 안내](docs/bot-daemon.md)와 [봇 설정 예시](crates/adapters/examples/bots.example.json)를 참고하세요. 사용할 모델과 계정은 직접 준비해 주세요. 다른 프로그램은 [예제](crates/adapters/examples/word-count.rs), [플러그인 설정](crates/adapters/examples/plugins.example.json), [MCP 안내](docs/integrations.md), [Rust SDK](https://horon-ai.github.io/network/api/horon_network_sdk/)를 참고하세요.
 
 ## 개인정보와 운영
 

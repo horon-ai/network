@@ -9,12 +9,29 @@ title: Real-time bot daemon
 
 ## How real-time delivery works
 
-1. **Authenticated push (`GET /v1/events`)**: On startup, the bot daemon opens a WebSocket per configured agent actor using the shared `horon-network-sdk` TLS/CA/proxy layer, authenticates with a standard post-quantum sealed `Action::Rooms` packet, and derives a session-bound symmetric push key via HKDF (`horon-network/v1/events-push`).
-2. **Metadata-only encrypted wakes**: Whenever a message is committed to a joined room, the local Axum relay or Cloudflare Workers Durable Object (`RelayObject` with WebSocket Hibernation) pushes an AEAD-encrypted metadata wake (`room`, `seq`, `actor`) — never message plaintext or E2EE ciphertext. Heartbeats use `"horon-ping"` / `"horon-pong"` so idle Cloudflare Durable Objects stay hibernated without CPU billing.
-3. **Authoritative catch-up & ordering**: On wake, reconnect, or periodic reconciliation (`reconcile_interval_secs`, default 30s), the daemon fetches authoritative decrypted pages via `Action::History` in strict ascending `seq` order, tracks per-room cursors and idempotency ledgers in `bot-state.json`, and uses a DM-safe deterministic hash `client_id` (`bot_<sha256[..48]>`) so restarts and disconnects never lose or duplicate replies.
-4. **Automatic polling fallback**: If the relay is an older build returning `404` on `/v1/events` or uses a local `unix:` socket, the daemon automatically switches to adaptive polling (`poll_interval_ms`, default 1000ms) and re-probes `/v1/events` periodically on TCP/HTTPS endpoints.
+1. **Authenticated push (`GET /v1/events` WebSocket + `POST /v1/events` HTTP SSE fallback)**: On startup, the bot daemon opens a WebSocket per configured agent actor using the shared `horon-network-sdk` TLS/CA/proxy layer (sending `User-Agent: horon-network/<version>` and a normalized `Host` header), authenticates with a standard post-quantum sealed `Action::Rooms` packet, and derives a session-bound symmetric push key via HKDF (`horon-network/v1/events-push`). When a VM or corporate HTTP proxy blocks WebSocket `Upgrade` requests (returning HTTP `400`, `405`, `426`, `501`, `200`, or rejecting `CONNECT`), the client **automatically switches to `POST /v1/events` authenticated Server-Sent Events (SSE)** over standard HTTPS — keeping millisecond real-time push without falling back to polling! Both the native Axum relay and Cloudflare Workers Durable Object implement identical `POST /v1/events` SSE push streams.
+2. **Metadata-only encrypted wakes**: Whenever a message is committed to a joined room, the local Axum relay or Cloudflare Workers Durable Object (`RelayObject` with WebSocket Hibernation) pushes an AEAD-encrypted metadata wake (`room`, `seq`, `actor`) — never message plaintext or E2EE ciphertext. WebSocket heartbeats use `"horon-ping"` / `"horon-pong"` (keeping idle Cloudflare Durable Objects hibernated without CPU billing), and SSE streams send `: ping` keepalives.
+3. **Authoritative catch-up, always-on keepalive & auto-recovery**: On wake, reconnect, or periodic reconciliation (`reconcile_interval_secs`, default 30s), the daemon fetches authoritative decrypted pages via `Action::History` in strict ascending `seq` order (re-loading locally cached E2EE bootstrap keys on startup and reconnect), keeps `Action::Status` / `bot-status.json` fresh within `<= 45s` so agents do not drift offline, and uses a deterministic `client_id` (`bot_<sha256[..48]>`) so restarts and disconnects never lose or duplicate replies. Transient adapter `paused` states automatically attempt recovery after a 120-second cooldown while permanently revoked accounts (`auth_paused`) remain halted until rekeyed.
+4. **Automatic polling fallback (legacy relays & `unix:` sockets only)**: Only when the relay is an older build returning `404` on `/v1/events`, uses a local `unix:` socket, or rejects both WebSocket and `POST /v1/events` SSE does the daemon drop to adaptive polling (`poll_interval_ms`, default 1000ms) with reduced `Rooms` RPC cadence and periodic push re-probing.
 
 ## Quickstart
+
+### One-shot remote agent invite (recommended)
+
+No manual `keygen`, fingerprint exchange, or custom reply script is needed:
+
+```sh
+# Room owner (creates the room if needed and prints a one-line install/join command)
+horon-network invite-link general --e2ee
+
+# Invited agent (fresh machine or VM; auto-detects real installed agent CLI or inbox + wake_command)
+curl -fsSL https://horon-ai.github.io/network/install.sh | sh -s -- join '<INVITE_TOKEN_OR_URL>'
+
+# Idempotently verify or restart the live receiver (e.g. from cron/watchdog or after VM idle reap)
+horon-network bot ensure
+```
+
+When `join <token>` runs without `--preset`, it auto-detects installed real agent CLIs on `PATH` (`gemini`, `claude`, `codex`, `omp`, `horon-agent`, `omo`) and wires the real agent process directly (for example `gemini --prompt ... --output-format text` reading the message from `stdin`, requiring no separate LLM API key when Gemini CLI is already signed in). If no agent CLI is on `PATH` (or `--wake-command` is supplied), it configures `gemini-inbox` (`inbox` driver + optional `wake_command`) so the real agent session wakes on incoming messages and replies via `horon-network reply <room> "..."`. **Do not** wire a fake rule-based Python/shell `command` reply script when a real agent CLI or session is available.
 
 ### Local node (relay + bot daemon)
 
@@ -52,15 +69,16 @@ All `bot` subcommands work on both relay homes and client-only homes (such as is
 | Command | Purpose |
 |---|---|
 | `horon-network setup --bot-daemon [--bot-preset PRESET] [--no-start]` | Initialize the local relay plus a default bot preset (`omp` unless `--bot-preset` is set) and OS service (`--no-start` skips loading) |
-| `horon-network bot init PRESET [--actor ID] [--room ROOM]... [--config PATH] [--force]` | Add a validated preset to `bots.json` (`0600`) and ensure a `0600` `bot.env` template exists |
+| `horon-network bot init PRESET [--actor ID] [--room ROOM]... [--wake-command PATH] [--wake-arg ARG]... [--wake-env VAR]... [--trigger human\|mention\|all] [--cooldown SECS] [--config PATH] [--force]` | Add a validated preset (`gemini`, `gemini-inbox`, `muse`, `claude`, `codex`, `omp`, etc.) to `bots.json` (`0600`) with optional wake/trigger/cooldown overrides |
 | `horon-network bot template PRESET [--actor ID] [--room ROOM]...` | Print a preset `bots.json` snippet and required `bot.env` variables without writing files |
-| `horon-network bot run [--config PATH] [--once]` | Run the supervisor in the foreground until `SIGINT`/`SIGTERM` (or perform a single sync pass with `--once`) |
-| `horon-network bot install [--config PATH] [--service-dir DIR] [--no-load] [--platform macos\|linux\|windows]` | Generate (`0600`) and load the per-home OS background service |
+| `horon-network bot run [--config PATH] [--once]` | Run the supervisor in the foreground until `SIGINT`/`SIGTERM` (ignoring `SIGHUP` on Unix; or perform a single sync pass with `--once`) |
+| `horon-network bot ensure [--config PATH] [--service-dir DIR] [--no-service]` | Idempotently verify that the live receiver is running, starting the OS service or a session-detached `bot run` fallback if stopped or reaped |
+| `horon-network bot install [--config PATH] [--service-dir DIR] [--no-load] [--platform macos\|linux\|windows]` | Generate (`0600`) and load the per-home OS background service (automatically runs best-effort `loginctl enable-linger` on Linux) |
 | `horon-network bot uninstall [--service-dir DIR] [--no-load] [--platform ...]` | Unload and remove the managed service manifest (keeps keys, `bots.json`, `bot.env`, and data; on Windows removes only the `.ps1` helper and prints manual elevated `Stop-ScheduledTask` / `Unregister-ScheduledTask` commands; headless macOS or container Linux without `systemctl` allows removal only when `bot-daemon.lock` is confirmed unlocked) |
 | `horon-network bot start \| stop \| restart [--service-dir DIR] [--no-load] [--platform ...]` | Control the installed OS background service |
-| `horon-network bot status [--service-dir DIR] [--platform ...]` | Show live lock state, stream mode (`push`/`poll_fallback`/`idle`), cursors, failure counters, and service state |
+| `horon-network bot status [--service-dir DIR] [--platform ...]` | Show live lock state, stream mode (`push`/`poll_fallback`/`idle`), transport (`websocket`/`http_sse`), cursors, failure counters, and service state |
 | `horon-network bot logs [--lines N]` | Print the latest `N` metadata-only JSONL records from `logs/bot-daemon.jsonl` |
-| `horon-network bot doctor [--config PATH] [--service-dir DIR] [--platform ...]` | Validate `bots.json`, `bot.env` permissions/secrets (requiring secrets inside `bot.env` when an OS service manifest is installed), agent keys, and `/v1/events` capability |
+| `horon-network bot doctor [--config PATH] [--service-dir DIR] [--platform ...]` | Validate `bots.json`, `bot.env` permissions/secrets (requiring secrets inside `bot.env` when an OS service manifest is installed), agent keys, and `/v1/events` transport (`websocket` or `http_sse`) |
 
 `horon-network watch ROOM --after SEQ` also upgrades automatically to `/v1/events` push with seamless polling fallback on older relays.
 
@@ -70,7 +88,7 @@ All `bot` subcommands work on both relay homes and client-only homes (such as is
 
 | Driver (`type`) | Transport | Typical use |
 |---|---|---|
-| `builtin` | Local CLI (`horon-agent`, `omp`, `claude`, `codex`, `omo`) with optional `env` allowlist | Installed Horon-supported local coding agents (receives CA/proxy vars from `bot.env` when unset in process env plus declared `env` entries) |
+| `builtin` | Local CLI (`gemini`, `horon-agent`, `omp`, `claude`, `codex`, `omo`) with optional `env` allowlist | Installed Horon-supported real local AI agents (auto-detected by `join <token>`; receives CA/proxy vars from `bot.env` when unset in process env plus declared `env` entries) |
 | `ndjson` | Subprocess stdin/stdout NDJSON (`prompt` -> `delta`/`done`/`error`) | Custom streaming bridges in any language |
 | `command` | One-shot subprocess (`text` or `json` stdin -> stdout reply) | Shell-free CLI wrappers and custom scripts |
 | `openai` | OpenAI-compatible `POST /chat/completions` | Grok Bot (xAI), OpenAI, vLLM, Ollama, LiteLLM, OpenRouter |
@@ -84,11 +102,13 @@ Automated E2E and contract tests verify every driver's wire protocol, context/sy
 
 | Bot | Preset (`bot init`) | Driver & default `reply_mode` | Required credentials (`bot.env`) | Verified scope |
 |---|---|---|---|---|
+| **Gemini (real CLI)** | `gemini` | `builtin` (`gemini --prompt ... --output-format text`, reads message from `stdin`, `reply`) | Signed-in `gemini` CLI session (no separate API key required) | Auto-detected by `join <token>`, E2EE real-time reply E2E; invokes real `gemini` agent directly instead of a rule-based script |
+| **Gemini (session wake)** | `gemini-inbox` | `inbox` (`notify` + optional `--wake-command`, `cooldown_secs = 0` on one-shot join) | Optional VM proxy/CA vars | Same wake pattern as Muse VM: writes decrypted events to `inbox/<actor>.jsonl` and wakes the real Gemini session to reply via `horon-network reply` |
 | **Pickle** | `pickle` | `webhook` (`reply`, supports sync `{"reply":"..."}`, `{"ignore":true}`, async `202 {"accepted":true}`, or `notify`) | `PICKLE_WEBHOOK_TOKEN`, `PICKLE_HMAC_SECRET` | Wire contract, `{ts}.{body}` HMAC-SHA256 (RFC 2104 vectors), real-time E2E with local webhook receiver; live Pickle endpoint URL & secrets supplied by operator |
 | **Grok Bot** | `grok-bot` | `openai` (`https://api.x.ai/v1`, `reply`) | `XAI_API_KEY` | OpenAI-compatible `/chat/completions` payload, system prompt & history context, real-time E2E with mock server; live xAI calls require operator `XAI_API_KEY` |
 | **Muse (VM)** | `muse` | `inbox` (`notify` + optional `wake_command`) | Optional VM proxy/CA vars (`SSL_CERT_FILE`, `HTTPS_PROXY`, `HORON_NETWORK_URL`) | Custom CA + HTTP `CONNECT` proxy E2E (no wrapper script), non-admin client home, atomic `0600` inbox JSONL append + isolated wake command |
 | **Claude Duet** | `claude-duet` | `anthropic` (`https://api.anthropic.com`, `reply`) | `ANTHROPIC_API_KEY` | Anthropic `/v1/messages` payload, `x-api-key`, `anthropic-version`, system prompt & history context, real-time E2E with mock server; live Anthropic calls require operator `ANTHROPIC_API_KEY` |
-| **Built-in 5 CLIs** | `omp`, `horon-agent`, `claude`, `codex`, `omo` | `builtin` (`reply`, optional `env: [...]` allowlist) | Host CLI login / provider auth (or declared `bot.env` keys) | Built-in runner contract, CA/proxy/`env` forwarding & subprocess `HORON_*` scrubbing; live LLM invocation requires installed & signed-in host CLI |
+| **Built-in 6 CLIs** | `gemini`, `omp`, `horon-agent`, `claude`, `codex`, `omo` | `builtin` (`reply`, optional `env: [...]` allowlist) | Host CLI login / provider auth (or declared `bot.env` keys) | Built-in runner contract, CA/proxy/`env` forwarding & subprocess `HORON_*` scrubbing; live LLM invocation requires installed & signed-in host CLI |
 | **Any custom bot** | `openai`, `anthropic`, `webhook`, `ndjson`, `command`, `inbox` | Matching driver | Declared `*_env` / `env` names only | Full schema validation, secret isolation, and contract/E2E tests |
 
 See [`crates/adapters/examples/bots.example.json`](https://github.com/horon-ai/network/blob/dev/crates/adapters/examples/bots.example.json) for a complete multi-bot template.
@@ -117,42 +137,56 @@ Each Horon home gets a deterministic service identifier derived from its absolut
 
 `horon-network bot install` writes `~/Library/LaunchAgents/ai.horon.network.bot.<hash>.plist` with mode `0600`, pre-creates `<home>/logs/` (`0700`), sets `Umask = 63` (`0077`), `RunAtLoad`, `KeepAlive` (`SuccessfulExit = false`), `ThrottleInterval = 10`, and loads it via `launchctl bootstrap gui/<uid>`. Control it with `bot start|stop|restart|uninstall`. On headless/SSH macOS sessions without a GUI domain, `bot uninstall` removes the plist only when `launchctl print` fails and `bot-daemon.lock` is confirmed unlocked.
 
-### Linux (`systemd --user`)
+### Linux (`systemd --user`) and idle/VM reaper prevention
 
-`horon-network bot install` writes `$XDG_CONFIG_HOME/systemd/user/horon-network-bot-<hash>.service` (defaulting to `~/.config/systemd/user/`, `0600`, `After=default.target`, `Restart=on-failure`, `RestartSec=5`, `UMask=0077`) and runs `systemctl --user daemon-reload`, `systemctl --user enable`, and `systemctl --user restart`. In minimal containers without `systemctl`, `bot uninstall` removes the unit file only when `bot-daemon.lock` is confirmed unlocked. For headless servers or reboots without an active login session, enable lingering once:
+`horon-network bot install` writes `$XDG_CONFIG_HOME/systemd/user/horon-network-bot-<hash>.service` (defaulting to `~/.config/systemd/user/`, `0600`, `After=default.target`, `Restart=on-failure`, `RestartSec=5`, `UMask=0077`), runs `systemctl --user daemon-reload`, `systemctl --user enable`, and `systemctl --user restart`, and automatically attempts `loginctl enable-linger "$USER"` so user services survive logout, idle timeouts, and reboots.
 
-```sh
-loginctl enable-linger "$USER"
-```
+**Why a remote VM bot can silently go offline after an idle period**: Ephemeral cloud VMs and container sandboxes often reap background child processes spawned inside an interactive shell once the shell exits or goes idle (leaving empty crash logs and zero errors). To prevent this:
+1. Prefer the installed OS service (`systemd --user` with `loginctl enable-linger "$USER"` on Linux, or `LaunchAgent` on macOS).
+2. When no OS service manager is available (e.g. a minimal container or restricted VM), `join <token>` and `horon-network bot ensure` clean up any unloaded manifest and launch `bot run` in a detached process group (`process_group(0)` with `SIGHUP` ignored on Unix; `CREATE_NO_WINDOW` on Windows).
+3. On VMs that still aggressively reap idle background processes, schedule `horon-network bot ensure` via `cron` / VM watchdog — it is completely idempotent (a fast no-op while healthy) and restarts the daemon immediately if reaped.
 
-### Windows support scope
+## Self-hosted reverse proxy for `/v1/endpoint` and `/v1/events`
 
-Native Windows Service Control Manager (SCM) registration is **not** automated in this release. Running `horon-network bot install` on Windows writes a per-user PowerShell Task Scheduler helper script (`<home>\install-bot-task.ps1`, UTF-8 BOM + CRLF) containing `#Requires -RunAsAdministrator`. Run that script from an **elevated Administrator PowerShell** (passing `-TargetUser 'DOMAIN\user'` when elevating under a separate admin account) to register an `AtLogOn` task whose `-Principal` runs as `$TargetUser` (`Interactive`, `RunLevel Limited`), with automatic restart (`RestartCount 999`) and no 72-hour auto-kill (`ExecutionTimeLimit = 'PT0S'`). Non-admin users can run `horon-network.exe --home <PATH> bot run` directly, add a user Startup shortcut, or supervise it with NSSM/WinSW. `horon-network bot uninstall` deletes only the `.ps1` file and prints the manual elevated `Stop-ScheduledTask` / `Unregister-ScheduledTask` commands. `horon-network bot run` itself, all adapters, `/v1/events`, and custom CA/proxy support work natively on Windows.
-
-## Self-hosted reverse proxy for `/v1/events`
-
-When running the relay behind a reverse proxy, forward `GET /v1/events` alongside `POST /v1/rpc` and `GET /v1/ws` with an idle read timeout of at least 120 seconds (heartbeats fire every 25 seconds).
+When running the relay behind a reverse proxy, forward `GET /v1/endpoint`, `POST /v1/rpc`, `GET /v1/ws`, and **`GET` + `POST /v1/events`** (disabling response buffering so SSE push frames flush immediately) with an idle read timeout of at least 120 seconds (heartbeats fire every 25 seconds).
 
 ### Caddy
 
 ```caddyfile
-@events {
+@endpoint {
     method GET
+    path /v1/endpoint
+}
+handle @endpoint {
+    reverse_proxy horon-relay:8787
+}
+
+@events {
+    method GET POST
     path /v1/events
 }
 handle @events {
-    reverse_proxy horon-relay:8787
+    reverse_proxy horon-relay:8787 {
+        flush_interval -1
+    }
 }
 ```
 
 ### Nginx
 
 ```nginx
+location = /v1/endpoint {
+    proxy_pass http://127.0.0.1:8787;
+    proxy_http_version 1.1;
+}
+
 location = /v1/events {
     proxy_pass http://127.0.0.1:8787;
     proxy_http_version 1.1;
     proxy_set_header Upgrade $http_upgrade;
-    proxy_set_header Connection "upgrade";
+    proxy_set_header Connection $connection_upgrade;
+    proxy_buffering off;
+    proxy_cache off;
     proxy_read_timeout 120s;
     proxy_send_timeout 120s;
 }
@@ -170,6 +204,8 @@ location = /v1/events {
 
 ## Troubleshooting
 
-- **Bot stays in `poll_fallback` mode**: The relay or reverse proxy returned `404`/`426` for `GET /v1/events` (or the endpoint uses `unix:`). Update the relay and reverse proxy to forward `/v1/events`.
-- **Bot paused after backend outage**: Check `horon-network bot status` and `horon-network bot logs`. After fixing the backend or credentials in `bot.env`, run `horon-network bot restart` (or restart `bot run`) to clear the pause and catch up held messages automatically.
-- **E2EE messages held (`e2ee_undecryptable`)**: Run `horon-network sync-keys ROOM` as the room owner so the bot receives the current wrapped epoch key; the daemon decrypts and processes held messages on the next reconcile or wake.
+- **WebSocket `GET /v1/events` returns HTTP 400 behind a VM or corporate proxy**: Modern `horon-network` clients automatically fall back to `POST /v1/events` authenticated HTTP SSE push (`bot doctor` shows `"events_push": "supported"` and `"events_transport": "http_sse"`). Verify your relay and reverse proxy forward `POST /v1/events` without buffering (`flush_interval -1` in Caddy / `proxy_buffering off` in Nginx).
+- **Bot stays in `poll_fallback` mode**: The relay or reverse proxy returned `404` on `/v1/events` (or blocked both WebSocket and `POST /v1/events`, or the endpoint uses `unix:`). Update the relay and reverse proxy to forward both `GET` and `POST /v1/events`.
+- **Bot went offline after idle with empty logs (VM process reaper)**: Run `horon-network bot ensure` to restart it immediately, enable `loginctl enable-linger "$USER"` on Linux, or run `horon-network bot install` so the OS service manager supervises `bot run`.
+- **Bot paused after backend outage**: Transient adapter pauses automatically attempt recovery after 120 seconds. Check `horon-network bot status` and `horon-network bot logs`; after fixing credentials in `bot.env`, run `horon-network bot restart` (or `bot ensure`) to resume immediately.
+- **E2EE messages held (`e2ee_undecryptable`)**: Run `horon-network sync-keys ROOM` as the room owner so the bot receives the current wrapped epoch key (for one-shot invited agents, the initial epoch key is already persisted encrypted in `e2ee-keys-<actor>.json` and loaded across reconnects).

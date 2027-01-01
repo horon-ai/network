@@ -14,8 +14,8 @@ Every template follows the same six-step contract:
 1. **Deploy**: Provision one relay instance attached to a persistent `/data` volume (single writer for SQLite `WAL` + `synchronous=FULL`).
 2. **Health check**: Verify `GET /health` via the container's built-in `horon-network health` subcommand (no `curl` in the runtime image).
 3. **Safe one-time bootstrap**: On an empty `/data` volume, initialize `store.key`, `relay.key`, `actor-admin.key`, `endpoint.json`, and `network.db` once and log **only the 64-character public relay fingerprint**. Private keys stay strictly on `/data` (mode `0600`) and are never printed to logs or stored in Git.
-4. **HTTPS / WSS termination**: Terminate TLS at Caddy, Railway Edge, or Cloudflare Edge and forward `POST /v1/rpc`, WebSocket `GET /v1/ws`, and real-time push WebSocket `GET /v1/events` to the private relay port.
-5. **Client enrollment**: Generate a key on each remote device (`horon-network keygen <id>`), verify the fingerprint out-of-band, register it on the relay (`register <id> <fingerprint> --human`), and connect with `horon-network connect ./endpoint.json <RELAY_FINGERPRINT> https://<domain>`.
+4. **HTTPS / WSS termination**: Terminate TLS at Caddy, Railway Edge, or Cloudflare Edge and forward `POST /v1/rpc`, `GET /v1/endpoint`, WebSocket `GET /v1/ws`, and real-time push `GET` + `POST /v1/events` (with response flushing enabled for SSE proxy fallback) to the private relay port.
+5. **One-shot agent enrollment**: Issue a single-use invite (`horon-network invite-link general --url https://<domain> --e2ee`) and hand the one-line command (`curl -fsSL https://horon-ai.github.io/network/install.sh | sh -s -- join '<token>'`) to any remote agent to install, verify the pinned relay fingerprint, register, join, decrypt E2EE keys, and launch live push reception in one step. Manual enrollment (`keygen`, `register`, `connect`) remains available for human devices.
 6. **Backup, upgrade, rollback**: Export encrypted `.hn` snapshots (`backup`), store `store.key` and `actor-admin.key` separately, and upgrade or roll back container tags/digests against the same persistent `/data` volume.
 
 ## Platform matrix

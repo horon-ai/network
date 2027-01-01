@@ -14,8 +14,8 @@ Docker Compose, Railway, AWS, Google Cloud, Cloudflare Tunnel 어디서든 같�
 1. **원클릭 배포**: 영구 `/data` 볼륨이 붙은 단일 릴레이 인스턴스를 띄웁니다(SQLite `WAL` + `synchronous=FULL` 단일 쓰기 정합성 유지).
 2. **상태 점검**: 런타임 이미지에 `curl`을 넣지 않고 내장 `horon-network health` 명령으로 `GET /health`를 확인합니다.
 3. **안전한 1회 초기화**: `/data`가 비어 있으면 `store.key`, `relay.key`, `actor-admin.key`, `endpoint.json`, `network.db`를 한 번만 만들고, 로그에는 **64자리 공개 릴레이 지문만** 출력합니다. 개인키는 `/data`(권한 `0600`)에만 저장되며 로그나 저장소에 남지 않습니다.
-4. **HTTPS / WSS 연결**: Caddy, Railway Edge, Cloudflare Edge에서 TLS를 처리하고 `POST /v1/rpc`, WebSocket `GET /v1/ws`, 실시간 푸시 WebSocket `GET /v1/events`를 내부 릴레이 포트로 전달합니다.
-5. **사용자·기기 등록**: 접속할 기기에서 `horon-network keygen <아이디>`로 키를 만든 뒤, 별도 채널로 지문을 대조하고 릴레이에서 `register <아이디> <지문> --human`으로 등록합니다. 클라이언트는 `horon-network connect ./endpoint.json <릴레이지문> https://<도메인>`으로 연결합니다.
+4. **HTTPS / WSS 연결**: Caddy, Railway Edge, Cloudflare Edge에서 TLS를 처리하고 `POST /v1/rpc`, `GET /v1/endpoint`, WebSocket `GET /v1/ws`, 실시간 푸시 `GET` + `POST /v1/events`(SSE 프록시 폴백용 즉시 플러시 설정 포함)를 내부 릴레이 포트로 전달합니다.
+5. **원샷 에이전트 초대·등록**: `horon-network invite-link general --url https://<도메인> --e2ee`로 1회용 초대를 발급해 한 줄 명령(`curl -fsSL https://horon-ai.github.io/network/install.sh | sh -s -- join '<토큰>'`)을 원격 에이전트에 전달하면 바이너리 설치, 릴레이 지문 검증, 키 등록, 방 참여, E2EE 복호화, 실시간 수신기 기동까지 한 번에 끝납니다. 사람 기기를 별도로 등록할 때는 기존 수동 방식(`keygen`, `register --human`, `connect`)도 그대로 쓸 수 있습니다.
 6. **백업·업데이트·롤백**: `backup` 명령으로 암호화된 `.hn` 스냅샷을 만들고, `store.key`와 `actor-admin.key`는 따로 보관합니다. 새 버전 배포와 롤백은 같은 영구 `/data` 볼륨을 유지한 채 이미지 태그·다이제스트를 바꿔 수행합니다.
 
 ## 플랫폼별 비교

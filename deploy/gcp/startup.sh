@@ -69,12 +69,21 @@ ${DOMAIN} {
     handle @ws {
         reverse_proxy horon-relay:8787
     }
-    @events {
+    @endpoint {
         method GET
+        path /v1/endpoint
+    }
+    handle @endpoint {
+        reverse_proxy horon-relay:8787
+    }
+    @events {
+        method GET POST
         path /v1/events
     }
     handle @events {
-        reverse_proxy horon-relay:8787
+        reverse_proxy horon-relay:8787 {
+            flush_interval -1
+        }
     }
     handle {
         respond "Not found" 404
