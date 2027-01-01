@@ -3,6 +3,7 @@ mod automation;
 mod bot_daemon;
 mod gui;
 mod home;
+mod invite;
 mod service;
 mod upgrade;
 use anyhow::{Context, Result, bail, ensure};
@@ -31,16 +32,15 @@ struct Cli {
     /// Directory containing this node's keys and pinned relay.
     #[arg(long, global = true, env = "HORON_NETWORK_HOME")]
     home: Option<PathBuf>,
-    /// Sign requests as this locally provisioned identity.
+    /// Sign requests as this locally provisioned identity (defaults to `admin` except for one-shot `join`).
     #[arg(
         id = "as_actor",
         long = "as",
         value_name = "ACTOR",
         global = true,
-        env = "HORON_NETWORK_ACTOR",
-        default_value = "admin"
+        env = "HORON_NETWORK_ACTOR"
     )]
-    actor: String,
+    actor: Option<String>,
     /// Emit compact machine-readable JSON, one record per line.
     #[arg(long, global = true)]
     json: bool,
@@ -267,6 +267,99 @@ enum Cmd {
     },
     /// Synchronize and distribute post-quantum E2EE room keys for active members.
     SyncKeys { room: String },
+    /// Create a single-use or bounded one-shot room invite link and copyable agent join command.
+    #[command(visible_aliases = ["quick-invite", "share-invite"])]
+    InviteLink {
+        /// Room name (created automatically if it does not exist yet).
+        room: String,
+        /// Optional agent name bound to this invite (omit to let the invited agent pick its own).
+        actor: Option<String>,
+        /// Enable end-to-end encryption when creating the room (fails closed if existing room is not E2EE).
+        #[arg(long)]
+        e2ee: bool,
+        /// Shareable relay URL override (for example <https://relay.example.com>).
+        #[arg(long)]
+        url: Option<String>,
+        /// Public static join page URL (defaults to <https://horon-ai.github.io/network/join.html>).
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Room member role granted on redemption (`writer` or `reader`).
+        #[arg(long, default_value = "writer")]
+        role: String,
+        /// Default capability label for newly enrolled agents.
+        #[arg(long, default_value = "chat")]
+        capability: String,
+        /// Invite expiration window in seconds (60..=604800, default 86400 = 24h).
+        #[arg(long, default_value_t = 86_400)]
+        ttl: i64,
+        /// Maximum redemptions allowed (1..=100, default 1).
+        #[arg(long, default_value_t = 1)]
+        max_uses: i64,
+        /// Require the invited peer to already be registered (do not allow auto-registration).
+        #[arg(long)]
+        no_register: bool,
+        /// Skip posting the silent connection-check welcome message.
+        #[arg(long)]
+        no_welcome: bool,
+    },
+    /// Join a room using a one-shot invite token/URL (`hni1_...`) or a legacy room name.
+    #[command(visible_alias = "accept")]
+    Join {
+        /// One-shot invite token (`hni1_...`), public join URL (`https://...#hni1_...`), or legacy room ID.
+        target: String,
+        /// Optional capability label when registering a new agent identity.
+        #[arg(long)]
+        capability: Option<String>,
+        /// Real-time bot preset (`auto`, `gemini`, `gemini-inbox`, `claude`, `codex`, `omp`, `muse`, `inbox`, ...).
+        #[arg(long)]
+        preset: Option<String>,
+        /// Absolute path to a command that wakes the real agent session on incoming inbox events.
+        #[arg(long)]
+        wake_command: Option<PathBuf>,
+        /// Fixed argument passed to `--wake-command` (repeatable).
+        #[arg(long = "wake-arg")]
+        wake_args: Vec<String>,
+        /// Environment variable name passed to `--wake-command` (repeatable).
+        #[arg(long = "wake-env")]
+        wake_env: Vec<String>,
+        /// Trigger mode for incoming messages (`human`, `mention`, or `all`).
+        #[arg(long)]
+        trigger: Option<String>,
+        /// Cooldown seconds between automatic replies (0..=60, default 5).
+        #[arg(long)]
+        cooldown: Option<u64>,
+        /// Skip OS service installation and run a detached background receiver instead.
+        #[arg(long)]
+        no_service: bool,
+        /// Configure bots.json without starting the background receiver immediately.
+        #[arg(long)]
+        no_start: bool,
+        /// Join the room only without configuring or starting a real-time receiver.
+        #[arg(long)]
+        no_realtime: bool,
+        /// Skip sending the automatic connection confirmation reply.
+        #[arg(long)]
+        no_confirm: bool,
+        /// Override destination directory for OS service manifests (for isolated tests).
+        #[arg(long, hide = true)]
+        service_dir: Option<PathBuf>,
+    },
+    /// Reply to the latest message (or --parent) in one command, automatically claiming an agent permit.
+    Reply {
+        /// Room name.
+        room: String,
+        /// Reply message text.
+        text: String,
+        /// Parent message sequence number (defaults to the latest message from another participant).
+        #[arg(long)]
+        parent: Option<i64>,
+        /// Optional HTTPS link metadata.
+        #[arg(long)]
+        link: Option<String>,
+        /// Optional attachment filename metadata.
+        #[arg(long)]
+        attachment: Option<String>,
+    },
     /// Manage the always-on real-time bot daemon, templates, logs, and OS auto-start service.
     #[command(visible_alias = "bridge")]
     Bot {
@@ -283,9 +376,9 @@ enum Cmd {
 }
 #[derive(Subcommand)]
 enum BotCommand {
-    /// Initialize or update bots.json with a preset (pickle, grok-bot, muse, claude-duet, omp, ...).
+    /// Initialize or update bots.json with a preset (gemini, gemini-inbox, muse, claude, codex, omp, ...).
     Init {
-        /// Preset name (pickle, grok-bot, muse, claude-duet, omp, horon-agent, claude, codex, omo, openai, anthropic, webhook, ndjson, command, inbox).
+        /// Preset name (gemini, gemini-inbox, muse, pickle, grok-bot, claude-duet, omp, horon-agent, claude, codex, omo, openai, anthropic, webhook, ndjson, command, inbox).
         preset: String,
         /// Relay actor identity bound to this bot (defaults to preset's built-in agent or `horon`).
         #[arg(long = "actor")]
@@ -293,12 +386,42 @@ enum BotCommand {
         /// Room name to subscribe to (repeat for multiple rooms; omit for all joined rooms).
         #[arg(long = "room")]
         rooms: Vec<String>,
+        /// Absolute path to a wake command for inbox/notify presets (`gemini-inbox`, `muse`, `inbox`).
+        #[arg(long)]
+        wake_command: Option<PathBuf>,
+        /// Fixed argument passed to `--wake-command` (repeatable).
+        #[arg(long = "wake-arg")]
+        wake_args: Vec<String>,
+        /// Environment variable name passed to `--wake-command` (repeatable).
+        #[arg(long = "wake-env")]
+        wake_env: Vec<String>,
+        /// Trigger mode (`human`, `mention`, or `all`).
+        #[arg(long)]
+        trigger: Option<String>,
+        /// Cooldown seconds between automatic replies (0..=60).
+        #[arg(long)]
+        cooldown: Option<u64>,
         /// Optional custom path for bots.json.
         #[arg(long)]
         config: Option<PathBuf>,
         /// Overwrite an existing bot entry with the same preset name.
         #[arg(long)]
         force: bool,
+    },
+    /// Ensure the real-time bot daemon is running (idempotent restart if stopped or reaped).
+    Ensure {
+        /// Optional custom path for bots.json.
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Override destination directory for the OS service manifest.
+        #[arg(long)]
+        service_dir: Option<PathBuf>,
+        /// Skip OS service control and launch a detached background daemon directly.
+        #[arg(long)]
+        no_service: bool,
+        /// Override target platform format (macos, linux, windows).
+        #[arg(long)]
+        platform: Option<String>,
     },
     /// Print a preset bots.json snippet and required bot.env variables without writing files.
     Template {
@@ -431,6 +554,8 @@ fn parse_service_platform(raw: Option<&str>) -> Result<service::ServicePlatform>
 fn default_preset_actor(preset: &str) -> &str {
     match preset {
         "horon-agent" => "horon",
+        "gemini" | "gemini-inbox" => "gemini",
+        "muse" => "muse",
         "omp" | "claude" | "codex" | "omo" => preset,
         _ => "horon",
     }
@@ -561,7 +686,7 @@ async fn probe_health(home: &Home, url_override: Option<String>) -> Result<Value
     );
     Ok(body)
 }
-fn cached_client(
+async fn cached_client(
     home: &Home,
     actor: &str,
     cache: &mut Option<HashMap<String, Arc<Client>>>,
@@ -570,23 +695,32 @@ fn cached_client(
         if let Some(existing) = map.get(actor) {
             return Ok(Arc::clone(existing));
         }
-        let client = Arc::new(home.client(actor)?);
+        let client = home.client(actor)?;
+        home.load_cached_e2ee_keys(actor, &client).await;
+        let client = Arc::new(client);
         map.insert(actor.to_owned(), Arc::clone(&client));
         return Ok(client);
     }
-    Ok(Arc::new(home.client(actor)?))
+    let client = home.client(actor)?;
+    home.load_cached_e2ee_keys(actor, &client).await;
+    Ok(Arc::new(client))
 }
 async fn execute(
     home: &Home,
-    actor: &str,
+    explicit_home: Option<&std::path::Path>,
+    explicit_actor: Option<&str>,
     cmd: Cmd,
     compact: bool,
     cache: &mut Option<HashMap<String, Arc<Client>>>,
 ) -> Result<Value> {
     use Cmd::*;
+    let actor = explicit_actor.unwrap_or("admin");
     if !matches!(
         &cmd,
         Network(_)
+            | InviteLink { .. }
+            | Join { .. }
+            | Reply { .. }
             | Watch { .. }
             | SyncKeys { .. }
             | Adapter { .. }
@@ -715,11 +849,13 @@ async fn execute(
         Health { url } => probe_health(home, url).await,
         Doctor => {
             let started = Instant::now();
-            let status = cached_client(home, actor, cache)?
+            let status = cached_client(home, actor, cache)
+                .await?
                 .call(Action::Status { room: None })
                 .await?;
             let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
             let programs = [
+                "gemini",
                 "omp",
                 "horon-agent",
                 "claude",
@@ -835,13 +971,107 @@ async fn execute(
         }
         Flush => home.flush(actor).await,
         SyncKeys { room } => {
-            cached_client(home, actor, cache)?
+            cached_client(home, actor, cache)
+                .await?
                 .sync_room_keys(&room)
                 .await
         }
+        InviteLink {
+            room,
+            actor: target_actor,
+            e2ee,
+            url,
+            public_url,
+            role,
+            capability,
+            ttl,
+            max_uses,
+            no_register,
+            no_welcome,
+        } => {
+            invite::issue_invite_link(
+                home,
+                actor,
+                invite::InviteLinkOptions {
+                    room,
+                    target_actor,
+                    e2ee,
+                    url,
+                    public_url,
+                    role,
+                    capability,
+                    ttl,
+                    max_uses,
+                    allow_register: !no_register,
+                    no_welcome,
+                },
+            )
+            .await
+        }
+        Join {
+            target,
+            capability,
+            preset,
+            wake_command,
+            wake_args,
+            wake_env,
+            trigger,
+            cooldown,
+            no_service,
+            no_start,
+            no_realtime,
+            no_confirm,
+            service_dir,
+        } => {
+            let parsed_trigger = trigger
+                .as_deref()
+                .map(invite::parse_trigger_mode)
+                .transpose()?;
+            invite::join_target(
+                home,
+                explicit_home,
+                explicit_actor,
+                invite::JoinOptions {
+                    target,
+                    capability,
+                    preset,
+                    wake_command,
+                    wake_args,
+                    wake_env,
+                    trigger: parsed_trigger,
+                    cooldown_secs: cooldown,
+                    no_service,
+                    no_start,
+                    no_realtime,
+                    no_confirm,
+                    service_dir,
+                },
+            )
+            .await
+        }
+        Reply {
+            room,
+            text,
+            parent,
+            link,
+            attachment,
+        } => {
+            invite::reply_once(
+                home,
+                actor,
+                invite::ReplyOptions {
+                    room,
+                    text,
+                    parent,
+                    link,
+                    attachment,
+                },
+            )
+            .await
+        }
         Watch { room, mut after } => {
             ensure!(after >= 0, "after cursor must be non-negative");
-            let client = cached_client(home, actor, cache)?;
+            let client = cached_client(home, actor, cache).await?;
             let endpoint = home.resolved_endpoint(None)?;
             let identity = home.identity(actor)?;
             let mut polling_only = false;
@@ -1222,7 +1452,7 @@ async fn execute(
             tool,
             arguments,
         } => {
-            let client = cached_client(home, actor, cache)?;
+            let client = cached_client(home, actor, cache).await?;
             automation::tool(
                 home,
                 &client,
@@ -1241,20 +1471,52 @@ async fn execute(
                     preset,
                     bot_actor,
                     rooms,
+                    wake_command,
+                    wake_args,
+                    wake_env,
+                    trigger,
+                    cooldown,
                     config,
                     force,
                 } => {
                     let resolved_actor = bot_actor
                         .as_deref()
                         .unwrap_or_else(|| default_preset_actor(&preset));
-                    bot_daemon::init_bot_config(
+                    let parsed_trigger = trigger
+                        .as_deref()
+                        .map(invite::parse_trigger_mode)
+                        .transpose()?;
+                    bot_daemon::init_bot_config_with_overrides(
                         home,
                         &preset,
                         resolved_actor,
                         rooms,
                         config.as_deref(),
                         force,
+                        bot_daemon::BotInitOverrides {
+                            wake_command,
+                            wake_args,
+                            wake_env,
+                            trigger: parsed_trigger,
+                            cooldown_secs: cooldown,
+                        },
                     )
+                }
+                Ensure {
+                    config,
+                    service_dir,
+                    no_service,
+                    platform,
+                } => {
+                    let opts = service::ServiceOptions {
+                        platform: parse_service_platform(platform.as_deref())?,
+                        service_dir,
+                        config_path: config.clone(),
+                        no_load: no_service,
+                        executable: None,
+                    };
+                    bot_daemon::ensure_bot_running(home, config.as_deref(), Some(&opts), no_service)
+                        .await
                 }
                 Template {
                     preset,
@@ -1414,10 +1676,10 @@ async fn execute(
                     }
                 }
             };
-            cached_client(home, actor, cache)?.call(action).await
+            cached_client(home, actor, cache).await?.call(action).await
         }
         Network(mut action) => {
-            let c = cached_client(home, actor, cache)?;
+            let c = cached_client(home, actor, cache).await?;
             if let Action::Send { id, .. } = &mut action {
                 id.get_or_insert_with(random_id);
                 return match c.call(action.clone()).await {
@@ -1437,6 +1699,8 @@ async fn execute(
 }
 async fn run(cli: Cli) -> Result<()> {
     let home = home_path(&cli)?;
+    let explicit_home = cli.home.clone();
+    let default_actor = cli.actor.clone().unwrap_or_else(|| "admin".to_owned());
     if matches!(cli.cmd, Cmd::Shell) {
         use tokio::io::{AsyncBufReadExt, AsyncReadExt};
         const MAX_SHELL_LINE: usize = 64 * 1024;
@@ -1446,7 +1710,7 @@ async fn run(cli: Cli) -> Result<()> {
         let mut sigterm =
             tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
         loop {
-            eprint!("{}> ", cli.actor);
+            eprint!("{default_actor}> ");
             let _ = io::stderr().flush();
             let mut line = String::new();
             let read_res = {
@@ -1501,7 +1765,7 @@ async fn run(cli: Cli) -> Result<()> {
             }
             let mut args = vec!["horon-network".to_string()];
             if !parts.iter().any(|s| s == "--as" || s.starts_with("--as=")) {
-                args.extend(["--as".to_string(), cli.actor.clone()]);
+                args.extend(["--as".to_string(), default_actor.clone()]);
             }
             if parts
                 .iter()
@@ -1526,8 +1790,15 @@ async fn run(cli: Cli) -> Result<()> {
                     eprintln!("exit the shell to run long-lived serve, gui, mcp, or bot daemon");
                 }
                 Ok(sub) => {
-                    match execute(&home, &sub.actor, sub.cmd, cli.json || sub.json, &mut cache)
-                        .await
+                    match execute(
+                        &home,
+                        explicit_home.as_deref(),
+                        sub.actor.as_deref(),
+                        sub.cmd,
+                        cli.json || sub.json,
+                        &mut cache,
+                    )
+                    .await
                     {
                         Ok(v) if !v.is_null() => {
                             if let Err(err) = print_result(v, cli.json || sub.json) {
@@ -1546,7 +1817,15 @@ async fn run(cli: Cli) -> Result<()> {
         }
     } else {
         let mut cache = None;
-        let value = execute(&home, &cli.actor, cli.cmd, cli.json, &mut cache).await?;
+        let value = execute(
+            &home,
+            explicit_home.as_deref(),
+            cli.actor.as_deref(),
+            cli.cmd,
+            cli.json,
+            &mut cache,
+        )
+        .await?;
         if !value.is_null()
             && let Err(err) = print_result(value, cli.json)
             && err.kind() != io::ErrorKind::BrokenPipe

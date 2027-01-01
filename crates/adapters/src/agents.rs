@@ -13,6 +13,7 @@ pub(crate) enum Agent {
     Claude,
     Codex,
     Omo,
+    Gemini,
 }
 
 impl Agent {
@@ -23,6 +24,7 @@ impl Agent {
             "claude" => Some(Self::Claude),
             "codex" => Some(Self::Codex),
             "omo" => Some(Self::Omo),
+            "gemini" => Some(Self::Gemini),
             _ => None,
         }
     }
@@ -128,6 +130,16 @@ impl Agent {
                 execute(command, message.as_bytes()).await?.text()
             }
             Self::Omo => run_omo(workdir, &message, extra_env).await,
+            Self::Gemini => {
+                let mut command = command_with_env("gemini", workdir, extra_env);
+                command.args([
+                    "--prompt",
+                    "Reply concisely to the message provided on stdin without invoking tools.",
+                    "--output-format",
+                    "text",
+                ]);
+                execute(command, message.as_bytes()).await?.text()
+            }
         }
     }
 }

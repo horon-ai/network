@@ -70,6 +70,10 @@ const MIN_POLL_INTERVAL_MS: u64 = 250;
 const MAX_POLL_INTERVAL_MS: u64 = 60_000;
 const DEFAULT_RECONCILE_SECS: u64 = 30;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(25);
+/// Keep actor presence fresh (`actors.seen` stays well under the 90s offline threshold).
+const ONLINE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(45);
+/// Cooldown before automatically clearing a transient adapter failure pause (never clears `auth_paused`).
+const AUTO_UNPAUSE_COOLDOWN_SECS: i64 = 120;
 /// Minimum healthy stream uptime before reconnect backoff resets to 250 ms.
 const HEALTHY_STREAM_RESET_SECS: u64 = 10;
 /// Hard total budget inside a single 120s relay `Claim` lease (retries + adapter execution + Send).
@@ -118,6 +122,8 @@ pub struct BotRuntimeState {
     pub paused: bool,
     #[serde(default)]
     pub auth_paused: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_at: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -189,6 +195,8 @@ pub struct BotLiveStatus {
     pub driver: String,
     pub reply_mode: ReplyMode,
     pub stream_mode: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
     pub paused: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pause_reason: Option<String>,
@@ -601,6 +609,16 @@ fn ensure_env_template(home: &Home, vars: &[String]) -> Result<PathBuf> {
     }
 }
 
+/// Optional overrides applied when initializing a bot preset in `bots.json`.
+#[derive(Clone, Debug, Default)]
+pub struct BotInitOverrides {
+    pub wake_command: Option<PathBuf>,
+    pub wake_args: Vec<String>,
+    pub wake_env: Vec<String>,
+    pub trigger: Option<TriggerMode>,
+    pub cooldown_secs: Option<u64>,
+}
+
 /// Initializes or updates `bots.json` with a preset bot definition and creates a private `bot.env` template.
 pub fn init_bot_config(
     home: &Home,
@@ -610,9 +628,64 @@ pub fn init_bot_config(
     config_override: Option<&Path>,
     force: bool,
 ) -> Result<Value> {
+    init_bot_config_with_overrides(
+        home,
+        preset,
+        actor,
+        rooms,
+        config_override,
+        force,
+        BotInitOverrides::default(),
+    )
+}
+
+/// Initializes or updates `bots.json` with a preset plus optional wake/trigger/cooldown overrides.
+pub fn init_bot_config_with_overrides(
+    home: &Home,
+    preset: &str,
+    actor: &str,
+    rooms: Vec<String>,
+    config_override: Option<&Path>,
+    force: bool,
+    overrides: BotInitOverrides,
+) -> Result<Value> {
     home.prepare()?;
     let inbox_dir = home.path("inbox");
-    let (bot_name, spec) = preset_bot_in_home(preset, actor, rooms, Some(&inbox_dir))?;
+    let (bot_name, mut spec) = preset_bot_in_home(preset, actor, rooms, Some(&inbox_dir))?;
+    if let Some(trigger) = overrides.trigger {
+        spec.trigger = trigger;
+    }
+    if let Some(cooldown) = overrides.cooldown_secs {
+        spec.cooldown_secs = cooldown;
+    }
+    if overrides.wake_command.is_some()
+        || !overrides.wake_args.is_empty()
+        || !overrides.wake_env.is_empty()
+    {
+        match &mut spec.driver {
+            horon_network_adapters::bot::BotDriver::Inbox {
+                wake_command,
+                wake_args,
+                wake_env,
+                ..
+            } => {
+                if let Some(cmd) = overrides.wake_command {
+                    *wake_command = Some(cmd);
+                }
+                if !overrides.wake_args.is_empty() {
+                    *wake_args = overrides.wake_args;
+                }
+                if !overrides.wake_env.is_empty() {
+                    *wake_env = overrides.wake_env;
+                }
+            }
+            _ => {
+                anyhow::bail!(
+                    "--wake-command/--wake-arg/--wake-env are only supported for inbox presets (gemini-inbox, muse, inbox)"
+                );
+            }
+        }
+    }
     let cfg_path = config_path_for(home, config_override);
     let mut cfg = match fs::symlink_metadata(&cfg_path) {
         Ok(_) => load_bots_config(&cfg_path)?,
@@ -639,6 +712,149 @@ pub fn init_bot_config(
         "config": cfg_path,
         "env_file": env_path,
         "required_env": req_vars,
+    }))
+}
+
+/// Pre-seeds a room cursor in `bot-state.json` before starting the bot daemon so `StartMode::Latest`
+/// delivers messages strictly after `cursor` (for example `welcome_seq - 1` for inbox verification).
+pub fn seed_bot_cursor(home: &Home, bot_name: &str, room: &str, cursor: i64) -> Result<()> {
+    home.prepare()?;
+    let mut state = load_state(home)?;
+    let entry = state.bots.entry(bot_name.to_owned()).or_default();
+    entry.cursors.entry(room.to_owned()).or_insert(cursor);
+    let bytes = trim_state_to_budget(&mut state)?;
+    save_state_bytes(home, &bytes)?;
+    Ok(())
+}
+
+/// Ensures the background real-time bot daemon is running for `home` (idempotent).
+///
+/// If already running (`bot-daemon.lock` held), returns immediately. Otherwise starts the
+/// installed OS service when available, or spawns a detached `horon-network bot run` process
+/// (with `process_group(0)` on Unix / `CREATE_NO_WINDOW` + `inherit_handles(false)` on Windows)
+/// and waits for live startup confirmation in `bot-status.json`.
+pub async fn ensure_bot_running(
+    home: &Home,
+    config_override: Option<&Path>,
+    service_opts: Option<&ServiceOptions>,
+    no_service: bool,
+) -> Result<Value> {
+    home.prepare()?;
+    let cfg_path = config_path_for(home, config_override);
+    let _ = load_bots_config(&cfg_path)?;
+
+    if home.lock_state("bot-daemon.lock")? {
+        let status = fs::symlink_metadata(home.path("bot-status.json"))
+            .ok()
+            .and_then(|_| home::read::<BotDaemonStatus>(&home.path("bot-status.json")).ok());
+        return Ok(json!({
+            "ok": true,
+            "running": true,
+            "started": false,
+            "launch_mode": "already_running",
+            "mode": status.as_ref().map(|s| s.mode.as_str()).unwrap_or("running"),
+            "pid": status.as_ref().map(|s| s.pid),
+            "status": status,
+        }));
+    }
+
+    if !no_service && let Some(opts) = service_opts {
+        let info = service::service_info(home, opts);
+        if info["installed"] == true && service::control_service(home, opts, "start").is_ok() {
+            for _ in 0..30 {
+                if home.lock_state("bot-daemon.lock").unwrap_or(false) {
+                    let status = home::read::<BotDaemonStatus>(&home.path("bot-status.json")).ok();
+                    return Ok(json!({
+                        "ok": true,
+                        "running": true,
+                        "started": true,
+                        "launch_mode": "service",
+                        "mode": status.as_ref().map(|s| s.mode.as_str()).unwrap_or("running"),
+                        "pid": status.as_ref().map(|s| s.pid),
+                        "status": status,
+                    }));
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+    }
+
+    let logs_dir = home.path("logs");
+    Home::private_dir(&logs_dir)?;
+    let stderr_path = logs_dir.join("bot-detached.stderr.log");
+    let exe = std::env::current_exe().context("cannot determine horon-network executable")?;
+    let mut cmd = std::process::Command::new(exe);
+    cmd.arg("--home").arg(&home.0).arg("bot").arg("run");
+    if let Some(cfg) = config_override {
+        cmd.arg("--config").arg(cfg);
+    }
+    cmd.stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null());
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt;
+        let flags = (rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::NONBLOCK).bits() as i32;
+        let stderr_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(flags)
+            .open(&stderr_path)
+            .with_context(|| format!("cannot open {}", stderr_path.display()))?;
+        cmd.stderr(std::process::Stdio::from(stderr_file));
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.stderr(std::process::Stdio::null());
+        cmd.creation_flags(0x08000000).inherit_handles(false);
+    }
+
+    let mut child = cmd
+        .spawn()
+        .context("failed to spawn detached horon-network bot daemon")?;
+    let spawned_pid = child.id();
+    let mut settled_status: Option<BotDaemonStatus> = None;
+    for attempt in 0..80 {
+        if let Some(exit) = child.try_wait()? {
+            let reason = fs::read_to_string(&stderr_path)
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| format!("exited with {exit}"));
+            anyhow::bail!(
+                "bot daemon exited during startup: {}",
+                sanitize_detail(&reason)
+            );
+        }
+        if home.lock_state("bot-daemon.lock").unwrap_or(false)
+            && let Ok(st) = home::read::<BotDaemonStatus>(&home.path("bot-status.json"))
+            && st.running
+        {
+            settled_status = Some(st.clone());
+            if st.mode != "starting" || attempt >= 20 {
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    ensure!(
+        settled_status.is_some() || home.lock_state("bot-daemon.lock").unwrap_or(false),
+        "timed out waiting for detached bot daemon (pid {spawned_pid}) to start"
+    );
+
+    Ok(json!({
+        "ok": true,
+        "running": true,
+        "started": true,
+        "launch_mode": "detached",
+        "pid": settled_status.as_ref().map(|s| s.pid).unwrap_or(spawned_pid),
+        "mode": settled_status.as_ref().map(|s| s.mode.as_str()).unwrap_or("starting"),
+        "status": settled_status,
     }))
 }
 
@@ -826,6 +1042,7 @@ pub async fn doctor_bots(
     let svc_info = service::service_info(home, service_opts);
     let service_installed = svc_info["installed"] == true;
     let mut push_support = json!("untested");
+    let mut push_transport: Option<&'static str> = None;
 
     if let Some(cfg) = &cfg {
         let mut checked_actors: HashMap<String, Result<bool, String>> = HashMap::new();
@@ -957,6 +1174,7 @@ pub async fn doctor_bots(
                             .await
                             {
                                 Ok((_, mut stream)) => {
+                                    push_transport = Some(stream.transport_kind().as_str());
                                     stream.close().await;
                                     push_support = json!("supported");
                                 }
@@ -1022,6 +1240,7 @@ pub async fn doctor_bots(
         "config": cfg_path,
         "env_file": env_path,
         "events_push": push_support,
+        "events_transport": push_transport,
         "bots": bot_checks,
         "service": svc_info,
         "issues": issues,
@@ -1126,6 +1345,15 @@ impl SharedRuntime {
     }
 
     fn set_actor_stream_mode(&self, actor: &str, mode: &str) {
+        self.set_actor_stream_mode_with_transport(actor, mode, None);
+    }
+
+    fn set_actor_stream_mode_with_transport(
+        &self,
+        actor: &str,
+        mode: &str,
+        transport: Option<&str>,
+    ) {
         let Ok(_io_guard) = self.persist_lock.lock() else {
             return;
         };
@@ -1135,9 +1363,16 @@ impl SharedRuntime {
             };
             let mut changed = false;
             for live in status_guard.bots.values_mut() {
-                if live.actor == actor && live.stream_mode != mode {
-                    live.stream_mode = mode.to_owned();
-                    changed = true;
+                if live.actor == actor {
+                    if live.stream_mode != mode {
+                        live.stream_mode = mode.to_owned();
+                        changed = true;
+                    }
+                    let next_transport = transport.map(str::to_owned);
+                    if live.transport != next_transport {
+                        live.transport = next_transport;
+                        changed = true;
+                    }
                 }
             }
             let any_push = status_guard
@@ -1203,9 +1438,31 @@ pub async fn run_daemon(home: &Home, opts: RunOptions) -> Result<Value> {
             signal_tx.send_replace(true);
         })
     });
+    // Ignore SIGHUP cleanly (without unsafe code) so detached background daemons survive
+    // terminal/SSH/VM shell exit while still shutting down cleanly on SIGINT/SIGTERM.
+    #[cfg(unix)]
+    let sighup_task = (!opts.once).then(|| {
+        let mut stop_rx = shutdown_rx.clone();
+        tokio::spawn(async move {
+            if let Ok(mut hup) =
+                tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+            {
+                loop {
+                    tokio::select! {
+                        _ = wait_for_shutdown(&mut stop_rx) => break,
+                        _ = hup.recv() => {}
+                    }
+                }
+            }
+        })
+    });
     let result = run_daemon_with_shutdown(home, opts, shutdown_rx).await;
     shutdown_tx.send_replace(true);
     if let Some(task) = signal_task {
+        task.abort();
+    }
+    #[cfg(unix)]
+    if let Some(task) = sighup_task {
         task.abort();
     }
     result
@@ -1248,6 +1505,7 @@ pub async fn run_daemon_with_shutdown(
         if spec.enabled && entry.paused {
             entry.paused = false;
             entry.auth_paused = false;
+            entry.paused_at = None;
             entry.pause_reason = None;
             entry.consecutive_failures = 0;
         }
@@ -1274,7 +1532,7 @@ pub async fn run_daemon_with_shutdown(
         actor: String,
         client: Option<Client>,
         bots: Vec<(String, BotSpec)>,
-        initially_paused: bool,
+        verified_at_startup: bool,
         initial_relay_time: Option<i64>,
         supports_required_status: bool,
     }
@@ -1287,7 +1545,10 @@ pub async fn run_daemon_with_shutdown(
             proxy_env.clone(),
             url_override.as_deref(),
         ) {
-            Ok(c) => c,
+            Ok(c) => {
+                home.load_cached_e2ee_keys(&actor, &c).await;
+                c
+            }
             Err(err) if multi_actor_live => {
                 let reason = format!("missing or unreadable key for actor `{actor}`: {err:#}");
                 for (bot_name, _) in &bots {
@@ -1312,7 +1573,7 @@ pub async fn run_daemon_with_shutdown(
                     actor,
                     client: None,
                     bots,
-                    initially_paused: true,
+                    verified_at_startup: false,
                     initial_relay_time: None,
                     supports_required_status: false,
                 });
@@ -1333,7 +1594,7 @@ pub async fn run_daemon_with_shutdown(
                     actor,
                     client: Some(client),
                     bots,
-                    initially_paused: false,
+                    verified_at_startup: true,
                     initial_relay_time: relay_time,
                     supports_required_status,
                 });
@@ -1362,7 +1623,29 @@ pub async fn run_daemon_with_shutdown(
                     actor,
                     client: Some(client),
                     bots,
-                    initially_paused: true,
+                    verified_at_startup: false,
+                    initial_relay_time: None,
+                    supports_required_status: false,
+                });
+            }
+            Err(err) if !opts.once && !is_auth_rejection(&err) => {
+                let detail = format!("transient startup relay error for `{actor}`: {err:#}");
+                logger.log(
+                    "warn",
+                    "actor_startup_deferred",
+                    None,
+                    Some(&actor),
+                    None,
+                    None,
+                    Some("retrying"),
+                    None,
+                    Some(&detail),
+                );
+                actor_clients.push(ActorGroup {
+                    actor,
+                    client: Some(client),
+                    bots,
+                    verified_at_startup: false,
                     initial_relay_time: None,
                     supports_required_status: false,
                 });
@@ -1394,6 +1677,7 @@ pub async fn run_daemon_with_shutdown(
                 driver: driver_label(&spec.driver).to_owned(),
                 reply_mode: spec.effective_reply_mode(),
                 stream_mode: stream_mode.to_owned(),
+                transport: None,
                 paused: rt.paused,
                 pause_reason: rt.pause_reason,
                 consecutive_failures: rt.consecutive_failures,
@@ -1488,7 +1772,7 @@ pub async fn run_daemon_with_shutdown(
                 group.actor,
                 group.client,
                 group.bots,
-                group.initially_paused,
+                group.verified_at_startup,
                 group.initial_relay_time,
                 group.supports_required_status,
                 shutdown_bg,
@@ -2178,7 +2462,7 @@ async fn run_actor_supervisor(
     actor: String,
     client: Option<Client>,
     bots: Vec<(String, BotSpec)>,
-    initially_paused: bool,
+    verified_at_startup: bool,
     initial_relay_time: Option<i64>,
     supports_required_status: bool,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -2192,7 +2476,7 @@ async fn run_actor_supervisor(
         initial_relay_time,
         supports_required_status,
     );
-    let mut non_human_verified = !initially_paused;
+    let mut non_human_verified = verified_at_startup;
     if non_human_verified {
         ctx.refresh_agents(true).await;
     }
@@ -2245,6 +2529,7 @@ async fn run_actor_supervisor(
         if polling_only {
             let recheck_push_at = Instant::now() + Duration::from_secs(60);
             let mut last_reconcile = Instant::now();
+            let mut rooms_loaded_in_poll = false;
             while !*shutdown_rx.borrow() {
                 if !non_human_verified || ctx.client.is_none() {
                     let fresh_client = match shared.home.identity(&actor).and_then(|id| {
@@ -2256,7 +2541,10 @@ async fn run_actor_supervisor(
                             shared.proxy_env.clone(),
                         )
                     }) {
-                        Ok(c) => c,
+                        Ok(c) => {
+                            shared.home.load_cached_e2ee_keys(&actor, &c).await;
+                            c
+                        }
                         Err(err) => {
                             pause_actor_bots(
                                 &shared,
@@ -2292,14 +2580,23 @@ async fn run_actor_supervisor(
                 if shared.state_persist_failed.load(Ordering::SeqCst) {
                     shared.persist_state_and_status();
                 }
-                if last_reconcile.elapsed() >= shared.reconcile_interval {
+                let reconcile_tick =
+                    !rooms_loaded_in_poll || last_reconcile.elapsed() >= shared.reconcile_interval;
+                if reconcile_tick {
+                    maybe_auto_resume_paused_bots(&shared, &ctx.bots);
                     ctx.refresh_relay_clock().await;
                     ctx.refresh_agents(false).await;
                     ctx.clear_e2ee_past_epoch_suppressions().await;
                     last_reconcile = Instant::now();
                 }
-                let sync_res = match ctx.refresh_rooms(&shared).await {
+                let rooms_res = if reconcile_tick {
+                    ctx.refresh_rooms(&shared).await
+                } else {
+                    Ok(())
+                };
+                let sync_res = match rooms_res {
                     Ok(()) => {
+                        rooms_loaded_in_poll = true;
                         clear_actor_auth_pause(&shared, &ctx.bots);
                         shared.set_actor_stream_mode(&actor, "poll_fallback");
                         let res = sync_all_rooms(&shared, &mut ctx, &mut shutdown_rx, false).await;
@@ -2389,6 +2686,7 @@ async fn run_actor_supervisor(
         match connect_res {
             Ok((initial_rooms, mut stream)) => {
                 let connected_at = Instant::now();
+                let transport_name = stream.transport_kind().as_str();
                 // Reuse the exact `identity` that authenticated `/v1/events` (no disk TOCTOU)
                 // and verify `human == false` before clearing `auth_paused` or syncing any room.
                 let fresh_client = match Client::new_with_env(
@@ -2398,7 +2696,10 @@ async fn run_actor_supervisor(
                     shared.ca_env.clone(),
                     shared.proxy_env.clone(),
                 ) {
-                    Ok(c) => c,
+                    Ok(c) => {
+                        shared.home.load_cached_e2ee_keys(&actor, &c).await;
+                        c
+                    }
                     Err(err) => {
                         stream.close().await;
                         shared.logger.log(
@@ -2453,7 +2754,7 @@ async fn run_actor_supervisor(
                 ctx.clear_e2ee_past_epoch_suppressions().await;
                 ctx.auth_revoked = false;
                 clear_actor_auth_pause(&shared, &ctx.bots);
-                shared.set_actor_stream_mode(&actor, "push");
+                shared.set_actor_stream_mode_with_transport(&actor, "push", Some(transport_name));
                 shared.logger.log(
                     "info",
                     "events_connected",
@@ -2463,7 +2764,7 @@ async fn run_actor_supervisor(
                     None,
                     Some("push"),
                     None,
-                    None,
+                    Some(transport_name),
                 );
                 // Dedicated reader task keeps EventStream heartbeats ticking steadily even while
                 // reconcile ticks fire or slow adapters execute, coalescing burst wakes into a
@@ -2588,6 +2889,7 @@ async fn run_actor_supervisor(
                 }
 
                 let mut last_reconcile = Instant::now();
+                let mut last_keepalive = Instant::now();
                 let mut unauthorized_exit = false;
 
                 while !*shutdown_rx.borrow() {
@@ -2688,6 +2990,7 @@ async fn run_actor_supervisor(
                     // Guarantee periodic reconciliation even under continuous push traffic (no starvation).
                     let now_inst = Instant::now();
                     let reconcile_due = last_reconcile.elapsed() >= shared.reconcile_interval;
+                    let keepalive_due = last_keepalive.elapsed() >= ONLINE_KEEPALIVE_INTERVAL;
                     let full_retry_due = full_resync_retry_at.is_some_and(|t| now_inst >= t);
                     if full_retry_due {
                         full_resync_retry_at = None;
@@ -2715,6 +3018,8 @@ async fn run_actor_supervisor(
                         retry_rooms.clear();
                         if reconcile_due {
                             last_reconcile = Instant::now();
+                            last_keepalive = last_reconcile;
+                            maybe_auto_resume_paused_bots(&shared, &ctx.bots);
                             ctx.refresh_relay_clock().await;
                             ctx.refresh_agents(false).await;
                         }
@@ -2781,6 +3086,10 @@ async fn run_actor_supervisor(
                             }
                         }
                     } else {
+                        if keepalive_due {
+                            last_keepalive = Instant::now();
+                            ctx.refresh_relay_clock().await;
+                        }
                         for r in due_retry_rooms {
                             pending_rooms.insert(r);
                         }
@@ -2900,12 +3209,14 @@ async fn run_actor_supervisor(
                     }
 
                     let reconcile_due_at = last_reconcile + shared.reconcile_interval;
+                    let keepalive_due_at = last_keepalive + ONLINE_KEEPALIVE_INTERVAL;
+                    let periodic_due_at = reconcile_due_at.min(keepalive_due_at);
                     let earliest_room_retry = retry_rooms.values().copied().min();
                     let held_retry_at =
                         merge_retry_instant(full_resync_retry_at, earliest_room_retry);
                     let next_timer = match held_retry_at {
-                        Some(retry_at) => retry_at.min(reconcile_due_at),
-                        None => reconcile_due_at,
+                        Some(retry_at) => retry_at.min(periodic_due_at),
+                        None => periodic_due_at,
                     };
                     tokio::select! {
                         _ = wait_for_shutdown(&mut shutdown_rx) => {
@@ -4872,6 +5183,7 @@ fn record_adapter_failure(
         entry.last_activity_at = Some(now());
         if entry.consecutive_failures >= spec.max_consecutive_failures {
             entry.paused = true;
+            entry.paused_at = Some(now());
             entry.pause_reason = Some(format!(
                 "paused after {} consecutive adapter failures",
                 entry.consecutive_failures
@@ -4881,6 +5193,43 @@ fn record_adapter_failure(
     }
     shared.persist_state_and_status();
     now_paused
+}
+
+fn maybe_auto_resume_paused_bots(shared: &SharedRuntime, bots: &[(String, BotSpec)]) {
+    let cur = now();
+    let mut resumed = Vec::new();
+    if let Ok(mut st) = shared.state.lock() {
+        for (bot_name, _) in bots {
+            if let Some(entry) = st.bots.get_mut(bot_name)
+                && entry.paused
+                && !entry.auth_paused
+                && let Some(since) = entry.paused_at
+                && cur.saturating_sub(since) >= AUTO_UNPAUSE_COOLDOWN_SECS
+            {
+                entry.paused = false;
+                entry.paused_at = None;
+                entry.pause_reason = None;
+                entry.consecutive_failures = 0;
+                resumed.push(bot_name.clone());
+            }
+        }
+    }
+    if !resumed.is_empty() {
+        shared.persist_state_and_status();
+        for bot_name in resumed {
+            shared.logger.log(
+                "info",
+                "bot_auto_resumed",
+                Some(&bot_name),
+                None,
+                None,
+                None,
+                Some("resumed"),
+                None,
+                Some("cleared transient adapter failure pause after cooldown"),
+            );
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -7634,6 +7983,7 @@ mod tests {
                     driver: "webhook".into(),
                     reply_mode: ReplyMode::Reply,
                     stream_mode: "push".into(),
+                    transport: None,
                     paused: false,
                     pause_reason: None,
                     consecutive_failures: 0,

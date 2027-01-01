@@ -1,12 +1,14 @@
 use anyhow::{Context, Result, bail, ensure};
 use horon_network_core::valid_id;
-use horon_network_crypto::{derive, open, random_key, seal};
+use horon_network_crypto::{decode_base64, derive, encode_base64, open, random_key, seal};
 use horon_network_sdk::{
-    Action, Client, Endpoint, Identity, Request, ServeOptions, Store, now, random_id,
+    Action, BootstrappedE2eeKey, Client, Endpoint, Identity, Request, ServeOptions, Store, now,
+    random_id,
 };
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     fs::{self, File, OpenOptions},
     io::{Read, Write},
     net::SocketAddr,
@@ -20,6 +22,25 @@ use zeroize::Zeroizing;
 const MAX_LOCAL_JSON_BYTES: usize = 1024 * 1024;
 const MAX_SECRET_BYTES: usize = 64 * 1024;
 const MAX_STATE_BYTES: usize = 64 * 1024;
+const LOCAL_E2EE_CACHE_LABEL: &[u8] = b"horon/local/e2ee-cache/v1";
+
+#[derive(Default, Serialize, Deserialize)]
+struct LocalE2eeCacheFile {
+    version: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, LocalE2eeCacheEntry>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct LocalE2eeCacheEntry {
+    epoch: i64,
+    owner_fingerprint: String,
+    sealed: String,
+}
+
+fn local_e2ee_aad(actor: &str, room: &str, epoch: i64, owner_fp: &str) -> Vec<u8> {
+    format!("horon-local-e2ee-v1/{actor}/{room}/{epoch}/{owner_fp}").into_bytes()
+}
 
 pub(crate) fn normalize_absolute_path(path: &Path) -> Result<PathBuf> {
     use std::path::Component;
@@ -410,6 +431,127 @@ impl Home {
     }
     pub fn local_client(&self, id: &str) -> Result<Client> {
         Client::new_direct(self.endpoint()?, id.to_owned(), self.identity(id)?)
+    }
+    pub fn write_endpoint(&self, ep: &Endpoint) -> Result<()> {
+        self.prepare()?;
+        ensure!(
+            !self.path("relay.key").exists(),
+            "use a separate client home to connect to another relay"
+        );
+        let mut ep = ep.clone();
+        ep.url = validate_relay_endpoint_url(&ep.url)?;
+        write(&self.path("endpoint.json"), &ep, true)?;
+        Ok(())
+    }
+    /// Resolves the target home directory for a one-shot invite join.
+    ///
+    /// When `--home` is omitted and the default home belongs to a local relay (`relay.key`)
+    /// or is pinned to a different relay fingerprint, isolates automatically under
+    /// `<parent>/.horon-network-relays/<relay_fp[..12]>` so existing local nodes are never overwritten.
+    pub fn resolve_join_home(
+        explicit_home: Option<&Path>,
+        default_home: &Home,
+        relay_fp: &str,
+    ) -> Result<(Home, bool)> {
+        ensure!(
+            relay_fp.len() >= 12 && relay_fp.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid relay fingerprint"
+        );
+        let is_local_relay = default_home.path("relay.key").exists();
+        let existing_fp = default_home
+            .endpoint()
+            .ok()
+            .map(|ep| ep.relay.fingerprint());
+        if explicit_home.is_some() {
+            ensure!(
+                !is_local_relay,
+                "selected --home belongs to a local relay node; choose a separate client --home"
+            );
+            if let Some(ref cur_fp) = existing_fp {
+                ensure!(
+                    cur_fp == relay_fp,
+                    "selected --home is already pinned to a different relay ({cur_fp}); choose a new --home"
+                );
+            }
+            return Ok((default_home.clone(), false));
+        }
+        if is_local_relay || existing_fp.as_deref().is_some_and(|fp| fp != relay_fp) {
+            let parent = default_home
+                .0
+                .parent()
+                .context("cannot derive isolated relay home directory")?;
+            let isolated = parent.join(".horon-network-relays").join(&relay_fp[..12]);
+            return Ok((Home(normalize_absolute_path(&isolated)?), true));
+        }
+        Ok((default_home.clone(), false))
+    }
+    fn e2ee_cache_path(&self, actor: &str) -> Result<PathBuf> {
+        valid_id(actor)?;
+        Ok(self.path(&format!("e2ee-keys-{actor}.json")))
+    }
+    /// Encrypts and persists a verified bootstrapped E2EE room key under this actor's local key.
+    pub fn save_bootstrapped_e2ee_key(&self, actor: &str, bs: &BootstrappedE2eeKey) -> Result<()> {
+        self.prepare()?;
+        let identity = self.identity(actor)?;
+        let local_key = identity.derive_local_key(LOCAL_E2EE_CACHE_LABEL);
+        let path = self.e2ee_cache_path(actor)?;
+        let mut cache = match fs::symlink_metadata(&path) {
+            Ok(_) => read::<LocalE2eeCacheFile>(&path).unwrap_or_else(|_| LocalE2eeCacheFile {
+                version: 1,
+                entries: BTreeMap::new(),
+            }),
+            Err(_) => LocalE2eeCacheFile {
+                version: 1,
+                entries: BTreeMap::new(),
+            },
+        };
+        cache.version = 1;
+        let aad = local_e2ee_aad(actor, &bs.room, bs.epoch, &bs.owner_fingerprint);
+        let sealed = seal(&local_key, &aad, bs.key.as_slice())?;
+        cache.entries.insert(
+            bs.room.clone(),
+            LocalE2eeCacheEntry {
+                epoch: bs.epoch,
+                owner_fingerprint: bs.owner_fingerprint.clone(),
+                sealed: encode_base64(&sealed),
+            },
+        );
+        let bytes = Zeroizing::new(serde_json::to_vec(&cache)?);
+        save(&path, &bytes, true)?;
+        Ok(())
+    }
+    /// Seeds all decryptable cached local E2EE bootstrap keys for `actor` into `client`.
+    /// Entries that fail decryption (for example after `rotate`) are safely skipped.
+    pub async fn load_cached_e2ee_keys(&self, actor: &str, client: &Client) {
+        let Ok(path) = self.e2ee_cache_path(actor) else {
+            return;
+        };
+        let Ok(cache) = read::<LocalE2eeCacheFile>(&path) else {
+            return;
+        };
+        if cache.version != 1 || cache.entries.is_empty() {
+            return;
+        }
+        let Ok(identity) = self.identity(actor) else {
+            return;
+        };
+        let local_key = identity.derive_local_key(LOCAL_E2EE_CACHE_LABEL);
+        for (room, entry) in cache.entries {
+            let Ok(raw_sealed) = decode_base64(&entry.sealed) else {
+                continue;
+            };
+            let aad = local_e2ee_aad(actor, &room, entry.epoch, &entry.owner_fingerprint);
+            let Ok(plain) = open(&local_key, &aad, &raw_sealed) else {
+                continue;
+            };
+            let plain = Zeroizing::new(plain);
+            let Ok(arr) = <[u8; 32]>::try_from(plain.as_slice()) else {
+                continue;
+            };
+            client
+                .seed_e2ee_key(&room, entry.epoch, &entry.owner_fingerprint, arr)
+                .await;
+        }
     }
     pub fn connect(&self, path: &Path, fingerprint: &str, url: String) -> Result<Value> {
         self.prepare()?;

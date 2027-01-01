@@ -794,6 +794,8 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
         }
         ServicePlatform::LinuxSystemdUser => {
             let unit = systemd_unit_name(&home_abs);
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+            let mut linger_enabled = false;
             notes.push(
                 "For headless or reboot persistence without active login, run: loginctl enable-linger $USER"
                     .to_owned(),
@@ -805,7 +807,17 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                         .and_then(|_| run_service_cmd("systemctl", &["--user", "enable", &unit]))
                         .and_then(|_| run_service_cmd("systemctl", &["--user", "restart", &unit]));
                     match res {
-                        Ok(_) => loaded = true,
+                        Ok(_) => {
+                            loaded = true;
+                            let user = std::env::var("USER").ok().filter(|u| !u.trim().is_empty());
+                            let linger_res = match user.as_deref() {
+                                Some(u) => run_service_cmd("loginctl", &["enable-linger", u]),
+                                None => run_service_cmd("loginctl", &["enable-linger"]),
+                            };
+                            if linger_res.is_ok() {
+                                linger_enabled = true;
+                            }
+                        }
                         Err(err) => {
                             notes.push(format!(
                                 "unit written, but systemctl --user failed ({err}); in a user systemd session run: systemctl --user daemon-reload && systemctl --user enable --now {unit}"
@@ -828,6 +840,7 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                 "manifest": target,
                 "logs_dir": logs_dir,
                 "loaded": loaded,
+                "linger_enabled": linger_enabled,
                 "warnings": warnings,
                 "notes": notes,
             }))
@@ -850,6 +863,18 @@ pub fn install_service(home: &Home, opts: &ServiceOptions) -> Result<Value> {
                 "notes": notes,
             }))
         }
+    }
+}
+
+/// Removes an un-loaded OS service manifest left behind when service activation failed
+/// (for example in headless VMs or non-GUI containers before falling back to detached `bot run`).
+pub fn remove_unloaded_manifest(home: &Home, opts: &ServiceOptions) {
+    if let Ok(target) = manifest_path(home, opts)
+        && let Ok(meta) = fs::symlink_metadata(&target)
+        && !meta.file_type().is_symlink()
+        && meta.is_file()
+    {
+        let _ = fs::remove_file(&target);
     }
 }
 

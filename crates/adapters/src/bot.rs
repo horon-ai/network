@@ -868,6 +868,8 @@ pub const fn preset_names() -> &'static [&'static str] {
         "pickle",
         "grok-bot",
         "muse",
+        "gemini",
+        "gemini-inbox",
         "claude-duet",
         "omp",
         "horon-agent",
@@ -881,6 +883,53 @@ pub const fn preset_names() -> &'static [&'static str] {
         "command",
         "inbox",
     ]
+}
+
+/// Ordered list of `(preset_name, executable_name)` pairs for built-in real agent CLIs.
+pub const BUILTIN_AGENT_CLIS: &[(&str, &str)] = &[
+    ("gemini", "gemini"),
+    ("claude", "claude"),
+    ("codex", "codex"),
+    ("omp", "omp"),
+    ("horon-agent", "horon-agent"),
+    ("omo", "oh-my-opencode"),
+];
+
+fn program_in_path(program: &str) -> bool {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    std::env::var_os("PATH").is_some_and(|path| {
+        std::env::split_paths(&path).any(|dir| {
+            let candidate = dir.join(format!("{program}{suffix}"));
+            candidate.is_file()
+        })
+    })
+}
+
+/// Auto-detects an installed built-in real agent CLI on `PATH`, prioritizing any match with
+/// `actor_hint` (and returning `None` for explicit `muse*` actors so Muse VMs default to `inbox`).
+#[must_use]
+pub fn detect_installed_builtin_agent(actor_hint: Option<&str>) -> Option<&'static str> {
+    if let Some(hint) = actor_hint {
+        let lower = hint.to_ascii_lowercase();
+        if lower == "muse" || lower.starts_with("muse-") || lower.starts_with("muse_") {
+            return None;
+        }
+        for &(preset, exe) in BUILTIN_AGENT_CLIS {
+            if (lower == preset
+                || lower.starts_with(&format!("{preset}-"))
+                || lower.starts_with(&format!("{preset}_")))
+                && program_in_path(exe)
+            {
+                return Some(preset);
+            }
+        }
+    }
+    for &(preset, exe) in BUILTIN_AGENT_CLIS {
+        if program_in_path(exe) {
+            return Some(preset);
+        }
+    }
+    None
 }
 
 fn default_plugin_path(name: &str) -> PathBuf {
@@ -981,6 +1030,18 @@ pub fn preset_bot_in_home(
                 "You are Muse running inside a VM. Read incoming room events and reply via horon-network.",
             ),
         ),
+        "gemini-inbox" => base(
+            BotDriver::Inbox {
+                path: resolve_inbox_path(&format!("{actor}.jsonl"), inbox_dir)?,
+                wake_command: None,
+                wake_args: Vec::new(),
+                wake_env: Vec::new(),
+            },
+            Some(ReplyMode::Notify),
+            Some(
+                "You are a Gemini agent connected to a Horon Network room. Read incoming inbox events and reply directly via horon-network reply.",
+            ),
+        ),
         "claude-duet" => base(
             BotDriver::Anthropic {
                 base_url: default_anthropic_base_url(),
@@ -994,7 +1055,7 @@ pub fn preset_bot_in_home(
                 "You are Claude Duet connected to a Horon Network room. Reply clearly and concisely.",
             ),
         ),
-        "omp" | "horon-agent" | "claude" | "codex" | "omo" => base(
+        "omp" | "horon-agent" | "claude" | "codex" | "omo" | "gemini" => base(
             BotDriver::Builtin {
                 kind: preset.to_owned(),
                 env: Vec::new(),
@@ -1546,7 +1607,7 @@ async fn invoke_inner(
 pub fn sign_webhook_payload(secret: &[u8], timestamp: u64, body: &[u8]) -> String {
     let mut key_block = Zeroizing::new([0u8; 64]);
     if secret.len() > 64 {
-        let digest = Zeroizing::new(Sha256::digest(secret));
+        let digest: Zeroizing<[u8; 32]> = Zeroizing::new(Sha256::digest(secret).into());
         key_block[..32].copy_from_slice(digest.as_slice());
     } else {
         key_block[..secret.len()].copy_from_slice(secret);
