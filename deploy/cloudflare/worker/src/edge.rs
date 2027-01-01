@@ -1,12 +1,18 @@
 //! Cloudflare Workers edge router, SQLite-backed Durable Object (`RelayObject`) with
 //! WebSocket Hibernation, Cron Trigger maintenance/R2 snapshots, and Queue/D1 audit consumer.
 
-use std::sync::{
-    OnceLock,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    collections::HashMap,
+    sync::{
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::Duration,
 };
 
 use anyhow::{Context as _, Result as AnyResult, anyhow};
+use futures_channel::mpsc;
+use futures_util::{FutureExt, StreamExt};
 use horon_network_crypto::Identity;
 use serde_json::json;
 use worker::*;
@@ -15,16 +21,18 @@ use zeroize::Zeroizing;
 use crate::{
     events_wire::{
         EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_WS_TAG, EventHandshakeOutcome,
-        EventSocketAttachment, MAX_EVENT_SOCKETS_PER_ACTOR, MAX_RPC_SOCKETS_PER_ACTOR, RPC_WS_TAG,
-        RpcPushHint, RpcSocketAttachment, SocketDirective, SweepAlarmDecision,
-        UNAUTH_SOCKET_TTL_SECS, WS_CLOSE_TRY_AGAIN_LATER, WS_CLOSE_UNAUTHORIZED,
-        authenticate_event_packet, evaluate_event_admission, evaluate_rpc_admission,
-        handle_rpc_packet_with_push, plan_event_directives, plan_rpc_revocation_closes,
-        plan_sweep_alarm_update, select_excess_actor_sockets, select_excess_rpc_actor_sockets,
+        EventSocketAttachment, MAX_EVENT_SOCKETS, MAX_EVENT_SOCKETS_PER_ACTOR,
+        MAX_RPC_SOCKETS_PER_ACTOR, RPC_WS_TAG, RpcPushHint, RpcSocketAttachment, SSE_PING_FRAME,
+        SocketDirective, SweepAlarmDecision, UNAUTH_SOCKET_TTL_SECS, WS_CLOSE_TRY_AGAIN_LATER,
+        WS_CLOSE_UNAUTHORIZED, authenticate_event_packet, evaluate_event_admission,
+        evaluate_rpc_admission, format_sse_close, format_sse_push, format_sse_ready,
+        handle_rpc_packet_with_push, has_websocket_upgrade_header, plan_event_directives,
+        plan_rpc_revocation_closes, plan_sweep_alarm_update, select_excess_actor_sockets,
+        select_excess_rpc_actor_sockets,
     },
     protocol::{AuditEvent, MAX_PACKET},
     sql_db::DoSqlDb,
-    store::{CloudflareStore, health_payload, parse_store_key, valid_hash},
+    store::{CloudflareStore, endpoint_payload, health_payload, parse_store_key, valid_hash},
 };
 
 const DEFAULT_RELAY_OBJECT_NAME: &str = "primary";
@@ -153,7 +161,12 @@ pub async fn fetch(req: Request, env: Env, _ctx: Context) -> Result<Response> {
     }
 
     match (method, path.as_str()) {
-        (Method::Post, "/v1/rpc") => {
+        (Method::Get, "/v1/endpoint") => {
+            let namespace = env.durable_object("HORON_RELAY")?;
+            let stub = namespace.get_by_name(&relay_object_name(&env))?;
+            stub.fetch_with_request(req).await
+        }
+        (Method::Post, "/v1/rpc") | (Method::Post, "/v1/events") => {
             if exceeds_packet_limit(req.headers()) {
                 return with_security_headers(Response::error("payload too large", 413)?);
             }
@@ -245,11 +258,31 @@ pub async fn queue(batch: MessageBatch<AuditEvent>, env: Env, _ctx: Context) -> 
     Ok(())
 }
 
+struct SseSubscriber {
+    attachment: EventSocketAttachment,
+    tx: mpsc::UnboundedSender<Vec<u8>>,
+}
+
+struct SseCleanupGuard {
+    id: u64,
+    subscribers: Arc<Mutex<HashMap<u64, SseSubscriber>>>,
+}
+
+impl Drop for SseCleanupGuard {
+    fn drop(&mut self) {
+        if let Ok(mut map) = self.subscribers.lock() {
+            map.remove(&self.id);
+        }
+    }
+}
+
 #[durable_object]
 pub struct RelayObject {
     state: State,
     env: Env,
     secrets: OnceLock<RelaySecrets>,
+    sse_subscribers: Arc<Mutex<HashMap<u64, SseSubscriber>>>,
+    next_sse_id: AtomicU64,
 }
 
 impl RelayObject {
@@ -379,29 +412,82 @@ impl RelayObject {
             }
         }
         let sockets = self.state.get_websockets_with_tag(EVENTS_WS_TAG);
-        if sockets.is_empty() {
+        let sse_snapshot: Vec<(u64, EventSocketAttachment)> = self
+            .sse_subscribers
+            .lock()
+            .map(|map| {
+                map.iter()
+                    .map(|(id, sub)| (*id, sub.attachment.clone()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        if sockets.is_empty() && sse_snapshot.is_empty() {
             return;
         }
-        let attachments: Vec<Option<EventSocketAttachment>> = sockets
-            .iter()
-            .map(|ws| ws.deserialize_attachment().ok().flatten())
-            .collect();
         let db = DoSqlDb::new(&self.state);
-        let Ok(directives) = plan_event_directives(&db, hint, &attachments, now_secs()) else {
-            return;
-        };
-        for (idx, directive) in directives {
-            let Some(ws) = sockets.get(idx) else {
-                continue;
-            };
-            match directive {
-                SocketDirective::Send(frame) => {
-                    if ws.send_with_bytes(&frame).is_err() {
-                        let _ = ws.close(Some(1011), Some("event delivery failed"));
+        if !sockets.is_empty() {
+            let attachments: Vec<Option<EventSocketAttachment>> = sockets
+                .iter()
+                .map(|ws| ws.deserialize_attachment().ok().flatten())
+                .collect();
+            if let Ok(directives) = plan_event_directives(&db, hint, &attachments, now_secs()) {
+                for (idx, directive) in directives {
+                    let Some(ws) = sockets.get(idx) else {
+                        continue;
+                    };
+                    match directive {
+                        SocketDirective::Send(frame) => {
+                            if ws.send_with_bytes(&frame).is_err() {
+                                let _ = ws.close(Some(1011), Some("event delivery failed"));
+                            }
+                        }
+                        SocketDirective::Close { code, reason } => {
+                            let _ = ws.close(Some(code), Some(reason));
+                        }
                     }
                 }
-                SocketDirective::Close { code, reason } => {
-                    let _ = ws.close(Some(code), Some(reason));
+            }
+        }
+        if !sse_snapshot.is_empty() {
+            let sse_atts: Vec<Option<EventSocketAttachment>> = sse_snapshot
+                .iter()
+                .map(|(_, att)| Some(att.clone()))
+                .collect();
+            if let Ok(directives) = plan_event_directives(&db, hint, &sse_atts, now_secs()) {
+                let mut dead_ids = Vec::new();
+                if let Ok(map) = self.sse_subscribers.lock() {
+                    for (idx, directive) in directives {
+                        let Some((sub_id, att)) = sse_snapshot.get(idx) else {
+                            continue;
+                        };
+                        let Some(sub) = map.get(sub_id) else {
+                            continue;
+                        };
+                        match directive {
+                            SocketDirective::Send(frame) => {
+                                if sub.tx.unbounded_send(format_sse_push(&frame)).is_err() {
+                                    dead_ids.push(*sub_id);
+                                }
+                            }
+                            SocketDirective::Close { code, reason } => {
+                                if let Ok(push_key) = att.decode_push_key()
+                                    && let Ok(close_chunk) =
+                                        format_sse_close(&push_key, code, reason)
+                                {
+                                    let _ = sub.tx.unbounded_send(close_chunk);
+                                }
+                                sub.tx.close_channel();
+                                dead_ids.push(*sub_id);
+                            }
+                        }
+                    }
+                }
+                if !dead_ids.is_empty()
+                    && let Ok(mut map) = self.sse_subscribers.lock()
+                {
+                    for id in dead_ids {
+                        map.remove(&id);
+                    }
                 }
             }
         }
@@ -417,12 +503,31 @@ impl DurableObject for RelayObject {
             state,
             env,
             secrets: OnceLock::new(),
+            sse_subscribers: Arc::new(Mutex::new(HashMap::new())),
+            next_sse_id: AtomicU64::new(1),
         }
     }
 
     async fn fetch(&self, mut req: Request) -> Result<Response> {
         let path = req.path();
         match (req.method(), path.as_str()) {
+            (Method::Get, "/v1/endpoint") => {
+                if is_browser_request(req.headers()) {
+                    return with_security_headers(Response::error("forbidden", 403)?);
+                }
+                let secrets = match self.ensure_ready() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return with_security_headers(Response::error(
+                            "relay secrets not configured",
+                            503,
+                        )?);
+                    }
+                };
+                with_security_headers(Response::from_json(&endpoint_payload(
+                    &secrets.identity.public(),
+                ))?)
+            }
             (Method::Post, "/v1/rpc") => {
                 if is_browser_request(req.headers()) {
                     return with_security_headers(Response::error("forbidden", 403)?);
@@ -447,12 +552,8 @@ impl DurableObject for RelayObject {
                 if is_browser_request(req.headers()) {
                     return with_security_headers(Response::error("forbidden", 403)?);
                 }
-                let upgrade = req
-                    .headers()
-                    .get("upgrade")?
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if upgrade != "websocket" {
+                let upgrade = req.headers().get("upgrade")?;
+                if !has_websocket_upgrade_header(upgrade.as_deref()) {
                     return with_security_headers(Response::error(
                         "expected websocket upgrade",
                         426,
@@ -504,12 +605,8 @@ impl DurableObject for RelayObject {
                 if is_browser_request(req.headers()) {
                     return with_security_headers(Response::error("forbidden", 403)?);
                 }
-                let upgrade = req
-                    .headers()
-                    .get("upgrade")?
-                    .unwrap_or_default()
-                    .to_ascii_lowercase();
-                if upgrade != "websocket" {
+                let upgrade = req.headers().get("upgrade")?;
+                if !has_websocket_upgrade_header(upgrade.as_deref()) {
                     return with_security_headers(Response::error(
                         "expected websocket upgrade",
                         426,
@@ -521,13 +618,14 @@ impl DurableObject for RelayObject {
                     .iter()
                     .map(|ws| ws.deserialize_attachment().ok().flatten())
                     .collect();
+                let sse_count = self.sse_subscribers.lock().map(|m| m.len()).unwrap_or(0);
                 let (evict_indices, admit) = evaluate_event_admission(&attachments, now);
                 for idx in evict_indices {
                     if let Some(stale_ws) = existing.get(idx) {
                         let _ = stale_ws.close(Some(1008), Some("authentication timeout"));
                     }
                 }
-                if !admit {
+                if !admit || existing.len().saturating_add(sse_count) >= MAX_EVENT_SOCKETS {
                     return with_security_headers(Response::error(
                         "too many event stream connections",
                         429,
@@ -550,6 +648,137 @@ impl DurableObject for RelayObject {
                 self.ensure_sweep_alarm(UNAUTH_SOCKET_TTL_SECS as u64 + 1)
                     .await;
                 Response::from_websocket(pair.client)
+            }
+            (Method::Post, "/v1/events") => {
+                if is_browser_request(req.headers()) {
+                    return with_security_headers(Response::error("forbidden", 403)?);
+                }
+                if exceeds_packet_limit(req.headers()) {
+                    return with_security_headers(Response::error("payload too large", 413)?);
+                }
+                let bytes = req.bytes().await?;
+                if bytes.len() > MAX_PACKET {
+                    return with_security_headers(Response::error("payload too large", 413)?);
+                }
+                let secrets = match self.ensure_ready() {
+                    Ok(s) => s,
+                    Err(_) => {
+                        return with_security_headers(Response::error(
+                            "relay secrets not configured",
+                            503,
+                        )?);
+                    }
+                };
+                let now = now_secs();
+                let db = DoSqlDb::new(&self.state);
+                let store = CloudflareStore::initialized(&db, *secrets.store_key);
+                let hs = match authenticate_event_packet(&store, &secrets.identity, &bytes, now) {
+                    Ok(hs) => hs,
+                    Err(_) => {
+                        return with_security_headers(Response::error("bad request", 400)?);
+                    }
+                };
+                match hs.outcome {
+                    EventHandshakeOutcome::Unauthorized => {
+                        emit_audit_event(&self.env, hs.audit_event).await;
+                        let resp = Response::from_bytes(hs.reply)?.with_status(401);
+                        with_security_headers(resp)
+                    }
+                    EventHandshakeOutcome::Deferred => {
+                        emit_audit_event(&self.env, hs.audit_event).await;
+                        let resp = Response::from_bytes(hs.reply)?.with_status(503);
+                        with_security_headers(resp)
+                    }
+                    EventHandshakeOutcome::Authenticated(authed) => {
+                        let ws_sockets = self.state.get_websockets_with_tag(EVENTS_WS_TAG);
+                        let ws_count = ws_sockets.len();
+                        let ws_actor_count = if let Some(actor) = authed.actor.as_deref() {
+                            ws_sockets
+                                .iter()
+                                .filter(|s| {
+                                    s.deserialize_attachment::<EventSocketAttachment>()
+                                        .ok()
+                                        .flatten()
+                                        .is_some_and(|a| {
+                                            a.authenticated && a.actor.as_deref() == Some(actor)
+                                        })
+                                })
+                                .count()
+                        } else {
+                            0
+                        };
+                        let (tx, rx) = mpsc::unbounded::<Vec<u8>>();
+                        let sub_id = self.next_sse_id.fetch_add(1, Ordering::Relaxed);
+                        {
+                            let Ok(mut map) = self.sse_subscribers.lock() else {
+                                return with_security_headers(Response::error(
+                                    "event stream unavailable",
+                                    500,
+                                )?);
+                            };
+                            map.retain(|_, sub| !sub.tx.is_closed());
+                            if ws_count.saturating_add(map.len()) >= MAX_EVENT_SOCKETS {
+                                return with_security_headers(Response::error(
+                                    "too many event stream connections",
+                                    429,
+                                )?);
+                            }
+                            if let Some(actor) = authed.actor.as_deref() {
+                                let sse_actor_count = map
+                                    .values()
+                                    .filter(|sub| sub.attachment.actor.as_deref() == Some(actor))
+                                    .count();
+                                if ws_actor_count.saturating_add(sse_actor_count)
+                                    >= MAX_EVENT_SOCKETS_PER_ACTOR
+                                {
+                                    return with_security_headers(Response::error(
+                                        "per-actor event stream limit",
+                                        429,
+                                    )?);
+                                }
+                            }
+                            map.insert(
+                                sub_id,
+                                SseSubscriber {
+                                    attachment: authed,
+                                    tx,
+                                },
+                            );
+                        }
+                        emit_audit_event(&self.env, hs.audit_event).await;
+                        let guard = SseCleanupGuard {
+                            id: sub_id,
+                            subscribers: Arc::clone(&self.sse_subscribers),
+                        };
+                        let ready_chunk = format_sse_ready(&hs.reply);
+                        let stream = futures_util::stream::unfold(
+                            (Some(ready_chunk), rx, guard),
+                            |(mut initial, mut rx, guard)| async move {
+                                if let Some(chunk) = initial.take() {
+                                    return Some((
+                                        Ok::<Vec<u8>, Error>(chunk),
+                                        (initial, rx, guard),
+                                    ));
+                                }
+                                let mut ping = Delay::from(Duration::from_secs(25)).fuse();
+                                let mut next_msg = rx.next().fuse();
+                                futures_util::select! {
+                                    item = next_msg => {
+                                        item.map(|chunk| (Ok::<Vec<u8>, Error>(chunk), (initial, rx, guard)))
+                                    }
+                                    _ = ping => {
+                                        Some((Ok::<Vec<u8>, Error>(SSE_PING_FRAME.to_vec()), (initial, rx, guard)))
+                                    }
+                                }
+                            },
+                        );
+                        let mut resp = Response::from_stream(stream)?;
+                        resp.headers_mut()
+                            .set("content-type", "text/event-stream; charset=utf-8")?;
+                        resp.headers_mut().set("x-accel-buffering", "no")?;
+                        with_security_headers(resp)
+                    }
+                }
             }
             (Method::Post, INTERNAL_MAINTENANCE_PATH) => {
                 if req.headers().get(INTERNAL_HEADER)?.as_deref() != Some(INTERNAL_HEADER_VALUE) {

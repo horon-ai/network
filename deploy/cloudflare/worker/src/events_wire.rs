@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
-use horon_network_crypto::{Identity, Packet, accept, seal};
+use horon_network_crypto::{Identity, Packet, accept, encode_base64, seal};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeroize::{Zeroize, Zeroizing};
@@ -45,6 +45,40 @@ pub const MAX_RPC_SOCKETS_PER_ACTOR: usize = 8;
 pub const RPC_IDLE_TTL_SECS: i64 = 180;
 /// Unauthenticated sockets older than this many seconds are evicted (including via DO alarm).
 pub const UNAUTH_SOCKET_TTL_SECS: i64 = 15;
+/// SSE keepalive comment sent periodically on `POST /v1/events`.
+pub const SSE_PING_FRAME: &[u8] = b": ping\n\n";
+
+/// Parses an RFC 9110 `Upgrade` header token list and returns `true` if `websocket` is present.
+#[must_use]
+pub fn has_websocket_upgrade_header(raw: Option<&str>) -> bool {
+    raw.is_some_and(|val| {
+        val.split(',')
+            .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+    })
+}
+
+/// Encodes the initial sealed `Action::Rooms` reply as an SSE `event: ready` frame.
+#[must_use]
+pub fn format_sse_ready(reply: &[u8]) -> Vec<u8> {
+    format!("event: ready\ndata: {}\n\n", encode_base64(reply)).into_bytes()
+}
+
+/// Encodes an AEAD-sealed push frame as an SSE `event: push` frame.
+#[must_use]
+pub fn format_sse_push(sealed: &[u8]) -> Vec<u8> {
+    format!("event: push\ndata: {}\n\n", encode_base64(sealed)).into_bytes()
+}
+
+/// Seals and encodes a terminal close directive (`code`, `reason`) as an SSE `event: close` frame.
+pub fn format_sse_close(push_key: &[u8; 32], code: u16, reason: &str) -> Result<Vec<u8>> {
+    let payload = Zeroizing::new(serde_json::to_vec(&json!({
+        "code": code,
+        "reason": reason,
+    }))?);
+    let sealed = seal(push_key, EVENTS_PUSH_AAD, &payload)?;
+    Ok(format!("event: close\ndata: {}\n\n", encode_base64(&sealed)).into_bytes())
+}
+
 /// Stay strictly below Cloudflare Durable Object SQLite's 100 bind-parameter per-query cap.
 const SQLITE_MAX_BIND_PARAMS: usize = 96;
 
@@ -443,6 +477,7 @@ enum PendingPushTemplate {
     None,
     Send { room: String, actor: String },
     CreateOrJoin { room: String, actor: String },
+    RedeemInvite { actor: String },
     Dm { actor: String, peer: String },
     Invite { room: String, peer: String },
     Role { room: String, peer: String },
@@ -460,6 +495,9 @@ fn classify_rpc_action(actor: &str, action: &Action) -> PendingPushTemplate {
         },
         Action::Create { room, .. } | Action::Join { room } => PendingPushTemplate::CreateOrJoin {
             room: room.clone(),
+            actor: actor.to_owned(),
+        },
+        Action::RedeemInvite { .. } => PendingPushTemplate::RedeemInvite {
             actor: actor.to_owned(),
         },
         Action::Dm { peer, .. } => PendingPushTemplate::Dm {
@@ -505,6 +543,10 @@ fn finalize_push_hint(template: PendingPushTemplate, result: &Value) -> RpcPushH
         }
         PendingPushTemplate::CreateOrJoin { room, actor } => RpcPushHint::MembershipChanged {
             room: Some(room),
+            actors: vec![actor],
+        },
+        PendingPushTemplate::RedeemInvite { actor } => RpcPushHint::MembershipChanged {
+            room: result["room"].as_str().map(str::to_owned),
             actors: vec![actor],
         },
         PendingPushTemplate::Dm { actor, peer } => {
@@ -1592,5 +1634,64 @@ mod tests {
             handle_rpc_packet_with_push(&store, &relay, &bad_rpc, now).unwrap();
         assert!(bad_ev.is_none());
         assert!(!bad_retryable);
+    }
+
+    #[test]
+    fn upgrade_header_token_list_and_sse_frame_helpers_work() {
+        use horon_network_crypto::{decode_base64, open};
+
+        // RFC 9110 Upgrade header token list parsing (case-insensitive, comma-separated).
+        assert!(has_websocket_upgrade_header(Some("websocket")));
+        assert!(has_websocket_upgrade_header(Some("WebSocket")));
+        assert!(has_websocket_upgrade_header(Some("h2c, websocket")));
+        assert!(!has_websocket_upgrade_header(Some("h2c")));
+        assert!(!has_websocket_upgrade_header(None));
+
+        // SSE ready, push, and AEAD-authenticated close frames decode cleanly.
+        let push_key = [42u8; 32];
+        let ready = format_sse_ready(b"sealed-ready");
+        let ready_str = std::str::from_utf8(&ready).unwrap();
+        assert!(ready_str.starts_with("event: ready\ndata: "));
+        assert!(ready_str.ends_with("\n\n"));
+
+        let push = seal_push_event(
+            &push_key,
+            &RelayPushEvent::Message {
+                room: "live".into(),
+                seq: 7,
+                actor: "admin".into(),
+            },
+        )
+        .unwrap();
+        let push_frame = format_sse_push(&push);
+        let push_str = std::str::from_utf8(&push_frame).unwrap();
+        let push_b64 = push_str
+            .strip_prefix("event: push\ndata: ")
+            .unwrap()
+            .trim_end();
+        let push_raw = decode_base64(push_b64).unwrap();
+        let opened: RelayPushEvent =
+            serde_json::from_slice(&open(&push_key, EVENTS_PUSH_AAD, &push_raw).unwrap()).unwrap();
+        assert_eq!(
+            opened,
+            RelayPushEvent::Message {
+                room: "live".into(),
+                seq: 7,
+                actor: "admin".into(),
+            }
+        );
+
+        let close_frame =
+            format_sse_close(&push_key, WS_CLOSE_UNAUTHORIZED, "actor revoked").unwrap();
+        let close_str = std::str::from_utf8(&close_frame).unwrap();
+        let close_b64 = close_str
+            .strip_prefix("event: close\ndata: ")
+            .unwrap()
+            .trim_end();
+        let close_raw = decode_base64(close_b64).unwrap();
+        let close_json: Value =
+            serde_json::from_slice(&open(&push_key, EVENTS_PUSH_AAD, &close_raw).unwrap()).unwrap();
+        assert_eq!(close_json["code"], WS_CLOSE_UNAUTHORIZED);
+        assert_eq!(close_json["reason"], "actor revoked");
     }
 }

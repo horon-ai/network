@@ -6,7 +6,8 @@ use std::collections::{BTreeSet, HashSet};
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use base64ct::{Base64, Encoding as _};
 use horon_network_crypto::{
-    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, open_in_place, random_key, seal,
+    Identity, Packet, Public, SealedInviteRoomKey, WrappedRoomKey, accept, constant_time_eq,
+    derive, hash_invite_redeem_secret, open, open_in_place, random_key, seal,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -34,9 +35,25 @@ pub fn health_payload() -> Value {
         "durable_object": "RelayObject"
     })
 }
+/// JSON payload returned by the Worker's `GET /v1/endpoint` discovery endpoint.
+#[must_use]
+pub fn endpoint_payload(relay: &Public) -> Value {
+    json!({
+        "protocol": { "min": PROTOCOL_VERSION, "max": PROTOCOL_VERSION },
+        "version": env!("CARGO_PKG_VERSION"),
+        "relay": relay,
+        "fingerprint": relay.fingerprint(),
+        "events_push": ["ws", "sse"],
+    })
+}
+
 const REPLAY_RETENTION_SECS: i64 = 300;
 const MAX_QUERY_BYTES: usize = 256;
 const MAX_WRAPPED_KEY_BYTES: usize = 16 * 1024;
+const MIN_INVITE_TTL_SECS: i64 = 60;
+const MAX_INVITE_TTL_SECS: i64 = 7 * 24 * 60 * 60;
+const MAX_INVITE_USES: i64 = 100;
+const MAX_ACTIVE_INVITES_PER_ROOM: i64 = 200;
 const CALL_TOKENS: i64 = 4096;
 const CALL_MICROS: i64 = 10_000;
 const PERMIT_LEASE_SECS: i64 = 120;
@@ -93,6 +110,8 @@ const SCHEMA_STATEMENTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY AUTOINCREMENT, stamp INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS limiter ON audit(actor,stamp)",
     "CREATE INDEX IF NOT EXISTS audit_denied ON audit(outcome) WHERE outcome = 'denied'",
+    "CREATE TABLE IF NOT EXISTS invite_tokens(id TEXT PRIMARY KEY, room TEXT NOT NULL REFERENCES rooms, created_by TEXT NOT NULL REFERENCES actors, redeem_hash TEXT NOT NULL, target_actor TEXT, allow_register INTEGER NOT NULL DEFAULT 1 CHECK(allow_register IN (0, 1)), capability TEXT NOT NULL DEFAULT 'chat', role TEXT NOT NULL DEFAULT 'writer' CHECK(role IN ('writer', 'reader')), e2ee_epoch INTEGER, e2ee_sealed BLOB, welcome_seq INTEGER REFERENCES messages(seq), max_uses INTEGER NOT NULL DEFAULT 1 CHECK(max_uses BETWEEN 1 AND 100), uses INTEGER NOT NULL DEFAULT 0 CHECK(uses >= 0), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER)",
+    "CREATE INDEX IF NOT EXISTS invite_tokens_room ON invite_tokens(room,expires_at)",
     "CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value BLOB NOT NULL)",
 ];
 
@@ -472,6 +491,25 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
             };
         }
 
+        if let Action::RedeemInvite {
+            invite_id,
+            redeem_secret,
+            capability,
+        } = req.action
+        {
+            return self.apply_redeem_invite(
+                fingerprint,
+                public,
+                req.actor,
+                req.nonce,
+                req.time,
+                at,
+                invite_id,
+                redeem_secret,
+                capability,
+            );
+        }
+
         let actor = req.actor.clone();
         let op_name = req.action.op_name();
         let read_only = req.action.is_read_only();
@@ -593,6 +631,438 @@ impl<'a, D: SqlDb> CloudflareStore<'a, D> {
         ApplyOutput {
             result,
             audit_event,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_redeem_invite(
+        &self,
+        fingerprint: &str,
+        public: Option<&Public>,
+        actor: String,
+        nonce: String,
+        req_time: i64,
+        at: i64,
+        invite_id: String,
+        redeem_secret: String,
+        req_capability: Option<String>,
+    ) -> ApplyOutput {
+        let tx_out = self.db.transaction(|| -> Result<(Value, String, bool)> {
+            let existing = self
+                .db
+                .exec(
+                    "SELECT fingerprint, human, status, seen, public_key IS NOT NULL FROM actors WHERE id=?1",
+                    &[SqlVal::from(actor.as_str())],
+                )?
+                .optional();
+            let (already_registered, existing_status, existing_seen, existing_has_pub) =
+                match existing {
+                    Some(row) => {
+                        let existing_fp = row.col(0)?.as_str()?.to_owned();
+                        ensure!(
+                            existing_fp == fingerprint,
+                            "identity rejected: account name already registered"
+                        );
+                        (
+                            true,
+                            row.col(2)?.as_str()?.to_owned(),
+                            row.col(3)?.as_i64()?,
+                            row.col(4)?.as_bool()?,
+                        )
+                    }
+                    None => {
+                        ensure!(
+                            actor != "admin",
+                            "identity rejected: reserved account name"
+                        );
+                        let fp_taken = self
+                            .db
+                            .exec(
+                                "SELECT EXISTS(SELECT 1 FROM actors WHERE fingerprint=?1)",
+                                &[SqlVal::from(fingerprint)],
+                            )?
+                            .single()?
+                            .col(0)?
+                            .as_bool()?;
+                        ensure!(!fp_taken, "identity rejected: key already registered");
+                        (false, String::new(), 0, false)
+                    }
+                };
+
+            let deny = |reason: &str| -> anyhow::Error {
+                if already_registered {
+                    anyhow!("{reason}")
+                } else {
+                    anyhow!("identity rejected: {reason}")
+                }
+            };
+
+            if valid_id(&invite_id).is_err() || invite_id.len() < 16 {
+                return Err(deny("invalid invite"));
+            }
+            if valid_hash(&redeem_secret).is_err() {
+                return Err(deny("invalid invite"));
+            }
+            let secret_vec = Zeroizing::new(
+                hex::decode(&redeem_secret).map_err(|_| deny("invalid invite"))?,
+            );
+            let secret_bytes: [u8; 32] = secret_vec
+                .as_slice()
+                .try_into()
+                .map_err(|_| deny("invalid invite"))?;
+            let computed_hash = hash_invite_redeem_secret(&secret_bytes);
+
+            let Some(inv_row) = self
+                .db
+                .exec(
+                    "SELECT room, created_by, redeem_hash, target_actor, allow_register, capability, role, e2ee_epoch, e2ee_sealed, welcome_seq, max_uses, uses, expires_at, revoked_at FROM invite_tokens WHERE id=?1",
+                    &[SqlVal::from(invite_id.as_str())],
+                )?
+                .optional()
+            else {
+                return Err(deny("invalid invite"));
+            };
+            let room = inv_row.col(0)?.as_str()?.to_owned();
+            let created_by = inv_row.col(1)?.as_str()?.to_owned();
+            let stored_hash = inv_row.col(2)?.as_str()?.to_owned();
+            let target_actor = inv_row.col(3)?.as_opt_str()?.map(str::to_owned);
+            let allow_register = inv_row.col(4)?.as_bool()?;
+            let default_capability = inv_row.col(5)?.as_str()?.to_owned();
+            let invite_role = inv_row.col(6)?.as_str()?.to_owned();
+            let e2ee_epoch = inv_row.col(7)?.as_opt_i64()?;
+            let e2ee_sealed = match inv_row.col(8)? {
+                SqlVal::Null => None,
+                SqlVal::Blob(b) => Some(b.clone()),
+                _ => return Err(deny("invalid invite")),
+            };
+            let welcome_seq = inv_row.col(9)?.as_opt_i64()?;
+            let max_uses = inv_row.col(10)?.as_i64()?;
+            let uses = inv_row.col(11)?.as_i64()?;
+            let expires_at = inv_row.col(12)?.as_i64()?;
+            let revoked_at = inv_row.col(13)?.as_opt_i64()?;
+
+            if !constant_time_eq(stored_hash.as_bytes(), computed_hash.as_bytes()) {
+                return Err(deny("invalid invite"));
+            }
+            if revoked_at.is_some() {
+                return Err(deny("invite revoked"));
+            }
+            if expires_at <= at {
+                return Err(deny("invite expired"));
+            }
+            if uses >= max_uses {
+                return Err(deny("invite already used"));
+            }
+            if let Some(ref target) = target_actor
+                && target != &actor
+            {
+                return Err(deny("invite is bound to a different actor"));
+            }
+            if !already_registered && !allow_register {
+                return Err(deny("invite requires a registered account"));
+            }
+            let creator_active = self
+                .db
+                .exec(
+                    "SELECT fingerprint NOT LIKE 'revoked:%' FROM actors WHERE id=?1",
+                    &[SqlVal::from(created_by.as_str())],
+                )?
+                .optional()
+                .and_then(|r| r.col(0).ok().and_then(|v| v.as_bool().ok()));
+            if creator_active != Some(true) {
+                return Err(deny("invite revoked"));
+            }
+            let Some(room_row) = self
+                .db
+                .exec(
+                    "SELECT owner, epoch, e2ee FROM rooms WHERE id=?1",
+                    &[SqlVal::from(room.as_str())],
+                )?
+                .optional()
+            else {
+                return Err(deny("invalid invite"));
+            };
+            let room_owner = room_row.col(0)?.as_str()?.to_owned();
+            let room_epoch = room_row.col(1)?.as_i64()?;
+            let room_e2ee = room_row.col(2)?.as_bool()?;
+            if room_e2ee && (e2ee_epoch != Some(room_epoch) || e2ee_sealed.is_none()) {
+                return Err(deny("invite room key epoch expired"));
+            }
+            let effective_capability = req_capability.unwrap_or(default_capability);
+            if effective_capability.len() > 256
+                || effective_capability.chars().any(char::is_control)
+            {
+                return Err(deny("capability must be up to 256 printable bytes"));
+            }
+
+            if already_registered {
+                let blocked = self
+                    .db
+                    .exec(
+                        "SELECT EXISTS(SELECT 1 FROM filters WHERE mode='block' AND ((actor=?1 AND peer=?2) OR (peer=?1 AND actor=?2)))",
+                        &[SqlVal::from(actor.as_str()), SqlVal::from(room_owner.as_str())],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_bool()?;
+                ensure!(!blocked, "invitation denied");
+                let rate = self
+                    .db
+                    .exec(
+                        "SELECT count(*) FROM audit WHERE actor=?1 AND stamp>?2",
+                        &[SqlVal::from(actor.as_str()), SqlVal::from(at - 60)],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_i64()?;
+                ensure!(
+                    rate < 240,
+                    Deferred("request rate exceeded, wait one minute")
+                );
+            }
+
+            self.db.exec(
+                "DELETE FROM replay WHERE stamp < ?1",
+                &[SqlVal::from(at - REPLAY_RETENTION_SECS)],
+            )?;
+            let inserted = self
+                .db
+                .exec(
+                    "INSERT OR IGNORE INTO replay(nonce,stamp) VALUES(?1,?2) RETURNING nonce",
+                    &[
+                        SqlVal::from(nonce.as_str()),
+                        SqlVal::from(req_time.max(at)),
+                    ],
+                )?
+                .optional()
+                .is_some();
+            ensure!(inserted, "replayed request");
+
+            let newly_registered = if already_registered {
+                if !existing_has_pub
+                    && let Some(pub_key) = public
+                {
+                    let encoded = serde_json::to_vec(pub_key)?;
+                    self.db.exec(
+                        "UPDATE actors SET public_key=?1 WHERE id=?2",
+                        &[SqlVal::from(encoded), SqlVal::from(actor.as_str())],
+                    )?;
+                }
+                if existing_seen < at || existing_status == "offline" {
+                    self.db.exec(
+                        "UPDATE actors SET seen=?1, status=CASE WHEN status='offline' THEN 'online' ELSE status END WHERE id=?2",
+                        &[SqlVal::from(at), SqlVal::from(actor.as_str())],
+                    )?;
+                }
+                false
+            } else {
+                let encoded_pub = match public {
+                    Some(pub_key) => SqlVal::Blob(serde_json::to_vec(pub_key)?),
+                    None => SqlVal::Null,
+                };
+                self.db.exec(
+                    "INSERT INTO actors(id,fingerprint,human,capability,status,seen,public_key) VALUES(?1,?2,0,?3,'online',?4,?5)",
+                    &[
+                        SqlVal::from(actor.as_str()),
+                        SqlVal::from(fingerprint),
+                        SqlVal::from(effective_capability.as_str()),
+                        SqlVal::from(at),
+                        encoded_pub,
+                    ],
+                )?;
+                true
+            };
+
+            let consumed = self
+                .db
+                .exec(
+                    "UPDATE invite_tokens SET uses = uses + 1 WHERE id=?1 AND revoked_at IS NULL AND expires_at > ?2 AND uses < max_uses RETURNING id",
+                    &[SqlVal::from(invite_id.as_str()), SqlVal::from(at)],
+                )?
+                .optional()
+                .is_some();
+            if !consumed {
+                return Err(deny("invite already used"));
+            }
+
+            let existing_role = self
+                .db
+                .exec(
+                    "SELECT role FROM members WHERE room=?1 AND actor=?2",
+                    &[SqlVal::from(room.as_str()), SqlVal::from(actor.as_str())],
+                )?
+                .optional()
+                .map(|r| r.col(0)?.as_str().map(str::to_owned))
+                .transpose()?;
+            let effective_role = match existing_role.as_deref() {
+                None => {
+                    self.db.exec(
+                        "INSERT INTO members(room,actor,role) VALUES(?1,?2,?3)",
+                        &[
+                            SqlVal::from(room.as_str()),
+                            SqlVal::from(actor.as_str()),
+                            SqlVal::from(invite_role.as_str()),
+                        ],
+                    )?;
+                    invite_role.clone()
+                }
+                Some("invited") => {
+                    self.db.exec(
+                        "UPDATE members SET role=?3 WHERE room=?1 AND actor=?2",
+                        &[
+                            SqlVal::from(room.as_str()),
+                            SqlVal::from(actor.as_str()),
+                            SqlVal::from(invite_role.as_str()),
+                        ],
+                    )?;
+                    invite_role.clone()
+                }
+                Some("reader") if invite_role == "writer" => {
+                    self.db.exec(
+                        "UPDATE members SET role='writer' WHERE room=?1 AND actor=?2",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(actor.as_str())],
+                    )?;
+                    "writer".to_owned()
+                }
+                Some(existing) => existing.to_owned(),
+            };
+
+            if let Some(wseq) = welcome_seq
+                && effective_role == "writer"
+            {
+                let msg_exists = self
+                    .db
+                    .exec(
+                        "SELECT EXISTS(SELECT 1 FROM messages WHERE seq=?1 AND room=?2)",
+                        &[SqlVal::from(wseq), SqlVal::from(room.as_str())],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_bool()?;
+                if msg_exists {
+                    let existing_mode = self
+                        .db
+                        .exec(
+                            "SELECT mode FROM reply_policies WHERE scope='message' AND room=?1 AND target_seq=?2",
+                            &[SqlVal::from(room.as_str()), SqlVal::from(wseq)],
+                        )?
+                        .optional()
+                        .map(|r| r.col(0)?.as_str().map(str::to_owned))
+                        .transpose()?;
+                    match existing_mode.as_deref() {
+                        None => {
+                            self.db.exec(
+                                "INSERT INTO reply_policies(scope,room,target_seq,mode,require_mode,deadline_secs,max_retries,updated_by,updated_at) VALUES('message',?1,?2,'allowlist','none',?3,2,?4,?5)",
+                                &[
+                                    SqlVal::from(room.as_str()),
+                                    SqlVal::from(wseq),
+                                    SqlVal::from(DEFAULT_MESSAGE_TTL_SECS),
+                                    SqlVal::from(room_owner.as_str()),
+                                    SqlVal::from(at),
+                                ],
+                            )?;
+                            self.db.exec(
+                                "INSERT OR IGNORE INTO reply_policy_actors(scope,room,target_seq,list_kind,actor) VALUES('message',?1,?2,'responder',?3)",
+                                &[
+                                    SqlVal::from(room.as_str()),
+                                    SqlVal::from(wseq),
+                                    SqlVal::from(actor.as_str()),
+                                ],
+                            )?;
+                        }
+                        Some("none") | Some("allowlist") => {
+                            self.db.exec(
+                                "UPDATE reply_policies SET mode='allowlist', updated_by=?1, updated_at=?2 WHERE scope='message' AND room=?3 AND target_seq=?4",
+                                &[
+                                    SqlVal::from(room_owner.as_str()),
+                                    SqlVal::from(at),
+                                    SqlVal::from(room.as_str()),
+                                    SqlVal::from(wseq),
+                                ],
+                            )?;
+                            self.db.exec(
+                                "INSERT OR IGNORE INTO reply_policy_actors(scope,room,target_seq,list_kind,actor) VALUES('message',?1,?2,'responder',?3)",
+                                &[
+                                    SqlVal::from(room.as_str()),
+                                    SqlVal::from(wseq),
+                                    SqlVal::from(actor.as_str()),
+                                ],
+                            )?;
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+
+            let e2ee_bootstrap = if room_e2ee {
+                let owner_row = self
+                    .db
+                    .exec(
+                        "SELECT fingerprint, public_key FROM actors WHERE id=?1",
+                        &[SqlVal::from(room_owner.as_str())],
+                    )?
+                    .single()?;
+                let owner_fp = owner_row.col(0)?.as_str()?.to_owned();
+                let owner_public = match owner_row.col(1)? {
+                    SqlVal::Null => Value::Null,
+                    SqlVal::Blob(b) => serde_json::from_slice::<Value>(b)?,
+                    _ => Value::Null,
+                };
+                let sealed_bytes = e2ee_sealed.context("missing sealed E2EE invite room key")?;
+                let sealed_val: Value = serde_json::from_slice(&sealed_bytes)?;
+                Some(json!({
+                    "epoch": room_epoch,
+                    "owner": room_owner,
+                    "owner_fingerprint": owner_fp,
+                    "owner_public": owner_public,
+                    "sealed": sealed_val,
+                }))
+            } else {
+                None
+            };
+
+            self.db.exec(
+                "INSERT INTO audit(stamp,actor,action,outcome) VALUES(?1,?2,?3,?4)",
+                &[
+                    SqlVal::from(at),
+                    SqlVal::from(actor.as_str()),
+                    SqlVal::from("redeem_invite"),
+                    SqlVal::from("ok"),
+                ],
+            )?;
+
+            let mut out = json!({
+                "ok": true,
+                "registered": newly_registered,
+                "actor": actor,
+                "room": room,
+                "role": effective_role,
+                "e2ee": room_e2ee,
+                "epoch": room_epoch,
+                "welcome_seq": welcome_seq,
+            });
+            if let Some(bootstrap) = e2ee_bootstrap {
+                out["e2ee_bootstrap"] = bootstrap;
+            }
+            Ok((out, room, already_registered))
+        });
+
+        match tx_out {
+            Ok((val, room, _)) => ApplyOutput {
+                result: Ok(val),
+                audit_event: Some(AuditEvent {
+                    stamp: at,
+                    actor,
+                    action: "redeem_invite".to_owned(),
+                    outcome: "ok".to_owned(),
+                    room: Some(room),
+                    seq: None,
+                }),
+            },
+            Err(err) => ApplyOutput {
+                result: Err(err),
+                audit_event: None,
+            },
         }
     }
 
@@ -4787,6 +5257,10 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     &[SqlVal::from(id.as_str())],
                 )?;
                 self.db.exec(
+                    "UPDATE invite_tokens SET revoked_at=?1 WHERE revoked_at IS NULL AND (created_by=?2 OR target_actor=?2 OR room IN (SELECT room FROM members WHERE actor=?2 AND role!='invited'))",
+                    &[SqlVal::from(self.at), SqlVal::from(id.as_str())],
+                )?;
+                self.db.exec(
                     "UPDATE rooms SET epoch=epoch+1 WHERE id IN (SELECT room FROM members WHERE actor=?1 AND role!='invited')",
                     &[SqlVal::from(id.as_str())],
                 )?;
@@ -4809,6 +5283,10 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     .optional()
                     .is_some();
                 ensure!(updated, "unknown identity");
+                self.db.exec(
+                    "UPDATE invite_tokens SET revoked_at=?1 WHERE revoked_at IS NULL AND (created_by=?2 OR target_actor=?2 OR room IN (SELECT room FROM members WHERE actor=?2 AND role!='invited'))",
+                    &[SqlVal::from(self.at), SqlVal::from(id.as_str())],
+                )?;
                 let rooms_rotated = self
                     .db
                     .exec(
@@ -5019,6 +5497,230 @@ impl<D: SqlDb> ContextOp<'_, D> {
                 )?;
                 Ok(json!({"ok": true}))
             }
+            CreateInvite {
+                room,
+                invite_id,
+                redeem_hash,
+                target_actor,
+                allow_register,
+                capability,
+                role,
+                ttl,
+                max_uses,
+                e2ee_epoch,
+                e2ee_sealed,
+                welcome_seq,
+            } => {
+                self.owner(&room)?;
+                ensure!(!room.contains(':'), "invitation denied");
+                if allow_register {
+                    self.admin()?;
+                }
+                valid_id(&invite_id)?;
+                ensure!(
+                    invite_id.len() >= 16,
+                    "invite_id must be at least 16 characters"
+                );
+                valid_hash(&redeem_hash)?;
+                if let Some(ref target) = target_actor {
+                    valid_id(target)?;
+                    ensure!(target != "admin", "cannot target the administrator account");
+                }
+                ensure!(
+                    capability.len() <= 256 && !capability.chars().any(char::is_control),
+                    "capability must be up to 256 printable bytes"
+                );
+                ensure!(
+                    matches!(role.as_str(), "writer" | "reader"),
+                    "choose writer or reader"
+                );
+                ensure!(
+                    (MIN_INVITE_TTL_SECS..=MAX_INVITE_TTL_SECS).contains(&ttl),
+                    "invite ttl must be between {MIN_INVITE_TTL_SECS} and {MAX_INVITE_TTL_SECS} seconds"
+                );
+                ensure!(
+                    (1..=MAX_INVITE_USES).contains(&max_uses),
+                    "invite max_uses must be between 1 and {MAX_INVITE_USES}"
+                );
+                let active_count = self
+                    .db
+                    .exec(
+                        "SELECT count(*) FROM invite_tokens WHERE room=?1 AND revoked_at IS NULL AND expires_at > ?2 AND uses < max_uses",
+                        &[SqlVal::from(room.as_str()), SqlVal::from(self.at)],
+                    )?
+                    .single()?
+                    .col(0)?
+                    .as_i64()?;
+                ensure!(
+                    active_count < MAX_ACTIVE_INVITES_PER_ROOM,
+                    "too many active invites for this room"
+                );
+                let room_row = self
+                    .db
+                    .exec(
+                        "SELECT epoch, e2ee FROM rooms WHERE id=?1",
+                        &[SqlVal::from(room.as_str())],
+                    )?
+                    .single()?;
+                let room_epoch = room_row.col(0)?.as_i64()?;
+                let room_e2ee = room_row.col(1)?.as_bool()?;
+                let sealed_val = if room_e2ee {
+                    ensure!(
+                        e2ee_epoch == Some(room_epoch),
+                        "invite E2EE epoch does not match current room epoch"
+                    );
+                    let raw_sealed =
+                        e2ee_sealed.context("E2EE room invite requires sealed room key")?;
+                    let parsed: SealedInviteRoomKey = serde_json::from_value(raw_sealed)?;
+                    let bytes = serde_json::to_vec(&parsed)?;
+                    ensure!(
+                        bytes.len() <= MAX_WRAPPED_KEY_BYTES,
+                        "sealed invite key too large"
+                    );
+                    SqlVal::Blob(bytes)
+                } else {
+                    ensure!(
+                        e2ee_epoch.is_none() && e2ee_sealed.is_none(),
+                        "room is not E2EE enabled"
+                    );
+                    SqlVal::Null
+                };
+                if let Some(wseq) = welcome_seq {
+                    ensure!(wseq > 0, "welcome_seq must be positive");
+                    let exists = self
+                        .db
+                        .exec(
+                            "SELECT EXISTS(SELECT 1 FROM messages WHERE seq=?1 AND room=?2)",
+                            &[SqlVal::from(wseq), SqlVal::from(room.as_str())],
+                        )?
+                        .single()?
+                        .col(0)?
+                        .as_bool()?;
+                    ensure!(exists, "welcome message not found in room");
+                }
+                let expires_at = self.at.saturating_add(ttl);
+                let target_sql = target_actor.as_deref().map_or(SqlVal::Null, SqlVal::from);
+                let epoch_sql = e2ee_epoch.map_or(SqlVal::Null, SqlVal::from);
+                let welcome_sql = welcome_seq.map_or(SqlVal::Null, SqlVal::from);
+                self.db
+                    .exec(
+                        "INSERT INTO invite_tokens(id,room,created_by,redeem_hash,target_actor,allow_register,capability,role,e2ee_epoch,e2ee_sealed,welcome_seq,max_uses,uses,created_at,expires_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,0,?13,?14)",
+                        &[
+                            SqlVal::from(invite_id.as_str()),
+                            SqlVal::from(room.as_str()),
+                            SqlVal::from(me),
+                            SqlVal::from(redeem_hash.as_str()),
+                            target_sql,
+                            SqlVal::from(allow_register),
+                            SqlVal::from(capability.as_str()),
+                            SqlVal::from(role.as_str()),
+                            epoch_sql,
+                            sealed_val,
+                            welcome_sql,
+                            SqlVal::from(max_uses),
+                            SqlVal::from(self.at),
+                            SqlVal::from(expires_at),
+                        ],
+                    )
+                    .context("invite ID already exists")?;
+                Ok(json!({
+                    "invite_id": invite_id,
+                    "room": room,
+                    "target_actor": target_actor,
+                    "allow_register": allow_register,
+                    "role": role,
+                    "e2ee": room_e2ee,
+                    "e2ee_epoch": e2ee_epoch,
+                    "welcome_seq": welcome_seq,
+                    "max_uses": max_uses,
+                    "expires_at": expires_at,
+                }))
+            }
+            RedeemInvite { .. } => {
+                unreachable!("RedeemInvite is handled directly in CloudflareStore::apply_inner")
+            }
+            Invites { room } => {
+                self.person()?;
+                let is_admin = self.admin().is_ok();
+                let rows = if let Some(room) = room {
+                    valid_id(&room)?;
+                    if !is_admin {
+                        self.owner(&room)?;
+                    }
+                    self.db
+                        .exec(
+                            "SELECT id, room, created_by, target_actor, allow_register, capability, role, e2ee_epoch, welcome_seq, max_uses, uses, created_at, expires_at, revoked_at FROM invite_tokens WHERE room=?1 ORDER BY created_at DESC LIMIT 200",
+                            &[SqlVal::from(room.as_str())],
+                        )?
+                        .rows
+                } else if is_admin {
+                    self.db
+                        .exec(
+                            "SELECT id, room, created_by, target_actor, allow_register, capability, role, e2ee_epoch, welcome_seq, max_uses, uses, created_at, expires_at, revoked_at FROM invite_tokens ORDER BY created_at DESC LIMIT 200",
+                            &[],
+                        )?
+                        .rows
+                } else {
+                    self.db
+                        .exec(
+                            "SELECT id, room, created_by, target_actor, allow_register, capability, role, e2ee_epoch, welcome_seq, max_uses, uses, created_at, expires_at, revoked_at FROM invite_tokens WHERE created_by=?1 ORDER BY created_at DESC LIMIT 200",
+                            &[SqlVal::from(me)],
+                        )?
+                        .rows
+                };
+                let mut out = Vec::with_capacity(rows.len());
+                for r in rows {
+                    let max_uses = r.col(9)?.as_i64()?;
+                    let uses = r.col(10)?.as_i64()?;
+                    let expires_at = r.col(12)?.as_i64()?;
+                    let revoked_at = r.col(13)?.as_opt_i64()?;
+                    let active = revoked_at.is_none() && expires_at > self.at && uses < max_uses;
+                    out.push(json!({
+                        "invite_id": r.col(0)?.as_str()?,
+                        "room": r.col(1)?.as_str()?,
+                        "created_by": r.col(2)?.as_str()?,
+                        "target_actor": r.col(3)?.as_opt_str()?,
+                        "allow_register": r.col(4)?.as_bool()?,
+                        "capability": r.col(5)?.as_str()?,
+                        "role": r.col(6)?.as_str()?,
+                        "e2ee_epoch": r.col(7)?.as_opt_i64()?,
+                        "welcome_seq": r.col(8)?.as_opt_i64()?,
+                        "max_uses": max_uses,
+                        "uses": uses,
+                        "created_at": r.col(11)?.as_i64()?,
+                        "expires_at": expires_at,
+                        "revoked_at": revoked_at,
+                        "active": active,
+                    }));
+                }
+                Ok(json!(out))
+            }
+            RevokeInvite { invite_id } => {
+                self.person()?;
+                valid_id(&invite_id)?;
+                let row = self
+                    .db
+                    .exec(
+                        "SELECT room, created_by FROM invite_tokens WHERE id=?1",
+                        &[SqlVal::from(invite_id.as_str())],
+                    )?
+                    .optional()
+                    .context("invite not found")?;
+                let room = row.col(0)?.as_str()?.to_owned();
+                let created_by = row.col(1)?.as_str()?.to_owned();
+                if self.admin().is_err() && self.owner(&room).is_err() && created_by != me {
+                    bail!("room owner or administrator required");
+                }
+                self.db.exec(
+                    "UPDATE invite_tokens SET revoked_at=?1 WHERE id=?2 AND revoked_at IS NULL",
+                    &[SqlVal::from(self.at), SqlVal::from(invite_id.as_str())],
+                )?;
+                Ok(json!({
+                    "invite_id": invite_id,
+                    "room": room,
+                    "revoked": true,
+                }))
+            }
             Join { room } => {
                 let joined = self
                     .db
@@ -5086,6 +5788,20 @@ impl<D: SqlDb> ContextOp<'_, D> {
                     self.db.exec(
                         "UPDATE rooms SET epoch=epoch+1 WHERE id=?1",
                         &[SqlVal::from(room.as_str())],
+                    )?;
+                    self.db.exec(
+                        "UPDATE invite_tokens SET revoked_at=?1 WHERE revoked_at IS NULL AND room=?2 AND e2ee_epoch IS NOT NULL AND e2ee_epoch < (SELECT epoch FROM rooms WHERE id=?2)",
+                        &[SqlVal::from(self.at), SqlVal::from(room.as_str())],
+                    )?;
+                }
+                if role == "remove" {
+                    self.db.exec(
+                        "UPDATE invite_tokens SET revoked_at=?1 WHERE revoked_at IS NULL AND room=?2 AND target_actor=?3",
+                        &[
+                            SqlVal::from(self.at),
+                            SqlVal::from(room.as_str()),
+                            SqlVal::from(peer.as_str()),
+                        ],
                     )?;
                 }
                 self.db.exec(
@@ -15490,5 +16206,263 @@ mod tests {
             err_diff["error"], "message ID reused with different content",
             "{err_diff}"
         );
+    }
+
+    #[test]
+    fn oneshot_invite_tokens_worker_parity_and_r2_snapshot_exclusion() {
+        use horon_network_crypto::{
+            derive_invite_redeem_secret, hash_invite_redeem_secret, open_invite_room_key,
+            seal_invite_room_key,
+        };
+
+        let db = SqliteTestDb::in_memory().unwrap();
+        let store_key = random_key();
+        let relay = Identity::generate();
+        let admin = Identity::generate();
+        let existing_bot = Identity::generate();
+        let new_agent = Identity::generate();
+        let impostor = Identity::generate();
+        let store = CloudflareStore::init(&db, store_key, &admin.public().fingerprint()).unwrap();
+
+        // endpoint_payload carries relay public key, matching fingerprint, and ws+sse push support.
+        let ep = endpoint_payload(&relay.public());
+        assert_eq!(ep["fingerprint"], relay.public().fingerprint());
+        assert_eq!(ep["events_push"], json!(["ws", "sse"]));
+
+        // Create E2EE room with responders=["none"] and existing bot0.
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"register","id":"bot0","fingerprint":existing_bot.public().fingerprint(),"capability":"chat"}),
+            100,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create","room":"vault","e2ee":true,"responders":["none"]}),
+            100,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"invite","room":"vault","peer":"bot0"}),
+            100,
+        );
+        sealed_json(
+            &store,
+            &relay,
+            &existing_bot,
+            "bot0",
+            json!({"op":"join","room":"vault"}),
+            100,
+        );
+
+        let room_key = random_key();
+        for (recipient, rec_pub) in [("admin", admin.public()), ("bot0", existing_bot.public())] {
+            let wrapped =
+                horon_network_crypto::wrap_room_key(&admin, &rec_pub, "vault", 1, &room_key)
+                    .unwrap();
+            sealed_json(
+                &store,
+                &relay,
+                &admin,
+                "admin",
+                json!({"op":"publish_key","room":"vault","epoch":1,"recipient":recipient,"wrapped":wrapped}),
+                100,
+            );
+        }
+        let welcome_ct = horon_network_crypto::seal_e2ee_message(
+            &room_key,
+            "vault",
+            1,
+            "admin",
+            "w-welcome-1",
+            None,
+            br#"{"text":"Worker welcome anchor"}"#,
+        )
+        .unwrap();
+        let (welcome, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"send","room":"vault","text":"","ciphertext":welcome_ct,"epoch":1,"id":"w-welcome-1","no_require":true,"responders":["none"]}),
+            101,
+        );
+        let welcome_seq = welcome["result"]["seq"].as_i64().unwrap();
+
+        let invite_secret = random_key();
+        let redeem_secret = derive_invite_redeem_secret(&invite_secret);
+        let redeem_hash = hash_invite_redeem_secret(&redeem_secret);
+        let invite_id = "inv_worker_e2ee_0001";
+        let sealed_key =
+            seal_invite_room_key(&admin, &invite_secret, invite_id, "vault", 1, &room_key).unwrap();
+        let (created, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({
+                "op": "create_invite",
+                "room": "vault",
+                "invite_id": invite_id,
+                "redeem_hash": redeem_hash,
+                "target_actor": "gemini",
+                "allow_register": true,
+                "ttl": 300,
+                "max_uses": 1,
+                "e2ee_epoch": 1,
+                "e2ee_sealed": sealed_key,
+                "welcome_seq": welcome_seq,
+            }),
+            102,
+        );
+        assert_eq!(created["result"]["e2ee"], true, "{created}");
+
+        // R2 encrypted snapshot must NOT include invite_tokens.
+        let snap_bytes = store.export_encrypted_snapshot(103).unwrap();
+        let snap =
+            CloudflareStore::<SqliteTestDb>::open_encrypted_snapshot(&store_key, &snap_bytes)
+                .unwrap();
+        assert!(snap.get("invite_tokens").is_none());
+
+        // Failed unauthenticated RedeemInvite must return audit_event = None (blocks /v1/ws promotion/eviction).
+        let (bad_res, bad_audit) = sealed_json(
+            &store,
+            &relay,
+            &impostor,
+            "gemini",
+            json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":hex::encode(random_key())}),
+            104,
+        );
+        assert!(
+            bad_res["error"]
+                .as_str()
+                .unwrap_or("")
+                .starts_with("identity rejected")
+        );
+        assert!(
+            bad_audit.is_none(),
+            "failed unauth RedeemInvite must not emit audit_event"
+        );
+
+        // Existing account name takeover attempt must also fail with audit_event = None.
+        let (takeover_res, takeover_audit) = sealed_json(
+            &store,
+            &relay,
+            &impostor,
+            "bot0",
+            json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":hex::encode(*redeem_secret)}),
+            104,
+        );
+        assert!(takeover_res.get("error").is_some());
+        assert!(takeover_audit.is_none());
+
+        // Unregistered `gemini` redeems atomically, unwraps E2EE room key, and is exclusively allowed on welcome_seq.
+        let (redeemed, redeem_audit) = sealed_json(
+            &store,
+            &relay,
+            &new_agent,
+            "gemini",
+            json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":hex::encode(*redeem_secret)}),
+            105,
+        );
+        assert_eq!(redeemed["result"]["registered"], true, "{redeemed}");
+        assert!(redeem_audit.is_some());
+        let bs = &redeemed["result"]["e2ee_bootstrap"];
+        let owner_pub: Public = serde_json::from_value(bs["owner_public"].clone()).unwrap();
+        let bs_sealed: SealedInviteRoomKey = serde_json::from_value(bs["sealed"].clone()).unwrap();
+        let unwrapped = open_invite_room_key(
+            &owner_pub,
+            &invite_secret,
+            invite_id,
+            "vault",
+            1,
+            &bs_sealed,
+        )
+        .unwrap();
+        assert_eq!(*unwrapped, room_key);
+
+        // bot0 is still barred on welcome_seq; gemini can claim welcome_seq.
+        let (bot0_claim, _) = sealed_json(
+            &store,
+            &relay,
+            &existing_bot,
+            "bot0",
+            json!({"op":"claim","room":"vault","parent":welcome_seq,"kind":"reply"}),
+            106,
+        );
+        assert!(bot0_claim.get("error").is_some());
+        let (gem_claim, _) = sealed_json(
+            &store,
+            &relay,
+            &new_agent,
+            "gemini",
+            json!({"op":"claim","room":"vault","parent":welcome_seq,"kind":"reply"}),
+            106,
+        );
+        assert!(gem_claim["result"]["permit"].is_string(), "{gem_claim}");
+
+        // Reuse fails with audit_event = None.
+        let (reuse_res, reuse_audit) = sealed_json(
+            &store,
+            &relay,
+            &impostor,
+            "gemini2",
+            json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":hex::encode(*redeem_secret)}),
+            107,
+        );
+        assert!(
+            reuse_res["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("already used")
+        );
+        assert!(reuse_audit.is_none());
+
+        // RevokeInvite revokes an open invite.
+        let s2 = random_key();
+        let r2 = derive_invite_redeem_secret(&s2);
+        let h2 = hash_invite_redeem_secret(&r2);
+        let inv2 = "inv_worker_revk_0002";
+        let sealed2 = seal_invite_room_key(&admin, &s2, inv2, "vault", 1, &room_key).unwrap();
+        sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"create_invite","room":"vault","invite_id":inv2,"redeem_hash":h2,"e2ee_epoch":1,"e2ee_sealed":sealed2}),
+            108,
+        );
+        let (revoked, _) = sealed_json(
+            &store,
+            &relay,
+            &admin,
+            "admin",
+            json!({"op":"revoke_invite","invite_id":inv2}),
+            109,
+        );
+        assert_eq!(revoked["result"]["revoked"], true);
+        let (after_rev, after_rev_audit) = sealed_json(
+            &store,
+            &relay,
+            &impostor,
+            "other",
+            json!({"op":"redeem_invite","invite_id":inv2,"redeem_secret":hex::encode(*r2)}),
+            110,
+        );
+        assert!(
+            after_rev["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("revoked")
+        );
+        assert!(after_rev_audit.is_none());
     }
 }

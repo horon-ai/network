@@ -32,6 +32,18 @@ fn default_claim_kind() -> String {
 const fn default_policy_audit_limit() -> i64 {
     50
 }
+const fn default_true() -> bool {
+    true
+}
+fn default_writer_role() -> String {
+    "writer".to_owned()
+}
+const fn default_invite_ttl_secs() -> i64 {
+    24 * 60 * 60
+}
+const fn default_invite_max_uses() -> i64 {
+    1
+}
 
 /// Wire-compatible authenticated client request (`horon-network-core::Request`).
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -90,6 +102,41 @@ pub enum Action {
     Invite {
         room: String,
         peer: String,
+    },
+    CreateInvite {
+        room: String,
+        invite_id: String,
+        redeem_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_actor: Option<String>,
+        #[serde(default = "default_true")]
+        allow_register: bool,
+        #[serde(default = "default_capability")]
+        capability: String,
+        #[serde(default = "default_writer_role")]
+        role: String,
+        #[serde(default = "default_invite_ttl_secs")]
+        ttl: i64,
+        #[serde(default = "default_invite_max_uses")]
+        max_uses: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_epoch: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_sealed: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        welcome_seq: Option<i64>,
+    },
+    RedeemInvite {
+        invite_id: String,
+        redeem_secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability: Option<String>,
+    },
+    Invites {
+        room: Option<String>,
+    },
+    RevokeInvite {
+        invite_id: String,
     },
     Join {
         room: String,
@@ -286,6 +333,10 @@ impl Action {
             Create { .. } => "create",
             Dm { .. } => "dm",
             Invite { .. } => "invite",
+            CreateInvite { .. } => "create_invite",
+            RedeemInvite { .. } => "redeem_invite",
+            Invites { .. } => "invites",
+            RevokeInvite { .. } => "revoke_invite",
             Join { .. } => "join",
             Role { .. } => "role",
             Filter { .. } => "filter",
@@ -336,6 +387,7 @@ impl Action {
                 | Policy { .. }
                 | PolicyAudit { .. }
                 | RequiredStatus { .. }
+                | Invites { .. }
                 | Shutdown
         )
     }
@@ -345,6 +397,7 @@ impl Action {
         match self {
             Create { room, .. }
             | Invite { room, .. }
+            | CreateInvite { room, .. }
             | Join { room }
             | Role { room, .. }
             | Send { room, .. }
@@ -366,7 +419,7 @@ impl Action {
             | PolicyAudit { room, .. }
             | RequiredStatus { room, .. }
             | RetryRequired { room, .. } => Some(room.as_str()),
-            Status { room } => room.as_deref(),
+            Status { room } | Invites { room } => room.as_deref(),
             _ => None,
         }
     }
