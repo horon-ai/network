@@ -1,7 +1,10 @@
 use base64ct::{Base64, Encoding as _};
 use horon_network_crypto::{
-    Identity, Packet, Public, WrappedRoomKey, accept, derive, open, open_e2ee_message,
-    open_in_place, random_key, request, seal, seal_e2ee_message, sign_manifest, verify_manifest,
+    Identity, Packet, Public, SealedInviteRoomKey, WrappedRoomKey, accept, constant_time_eq,
+    decode_base64, decode_base64url, derive, derive_invite_e2ee_key, derive_invite_redeem_secret,
+    encode_base64, encode_base64url, hash_invite_redeem_secret, open, open_e2ee_message,
+    open_in_place, open_invite_room_key, random_key, request, seal, seal_e2ee_message,
+    seal_invite_room_key, sign_manifest, verify_manifest,
 };
 use serde_json::{Value, json};
 
@@ -288,4 +291,136 @@ fn e2ee_message_siv_nonce_is_deterministic_for_retries_and_unique_across_inputs(
             "{label} must derive a distinct 12-byte nonce"
         );
     }
+}
+
+#[test]
+fn invite_secret_keys_are_domain_separated_and_e2ee_envelope_verifies_owner_and_context() {
+    let owner = Identity::generate();
+    let impostor = Identity::generate();
+    let invite_secret = random_key();
+    let other_secret = random_key();
+    let room_key = random_key();
+
+    let redeem = derive_invite_redeem_secret(&invite_secret);
+    let e2ee_wrap = derive_invite_e2ee_key(&invite_secret);
+    assert_ne!(
+        *redeem, *e2ee_wrap,
+        "redeem secret and invite E2EE wrap key must be cryptographically domain-separated"
+    );
+    let h1 = hash_invite_redeem_secret(&redeem);
+    let h2 = hash_invite_redeem_secret(&derive_invite_redeem_secret(&invite_secret));
+    assert_eq!(h1.len(), 64);
+    assert!(constant_time_eq(h1.as_bytes(), h2.as_bytes()));
+    assert!(!constant_time_eq(
+        h1.as_bytes(),
+        hash_invite_redeem_secret(&derive_invite_redeem_secret(&other_secret)).as_bytes()
+    ));
+
+    let envelope =
+        seal_invite_room_key(&owner, &invite_secret, "inv-1", "vault", 2, &room_key).unwrap();
+    let roundtrip: SealedInviteRoomKey =
+        serde_json::from_str(&serde_json::to_string(&envelope).unwrap()).unwrap();
+    let opened = open_invite_room_key(
+        &owner.public(),
+        &invite_secret,
+        "inv-1",
+        "vault",
+        2,
+        &roundtrip,
+    )
+    .unwrap();
+    assert_eq!(*opened, room_key);
+
+    // Reject wrong secret, wrong signer, wrong room/epoch/invite_id, and malformed envelopes.
+    assert!(
+        open_invite_room_key(
+            &owner.public(),
+            &other_secret,
+            "inv-1",
+            "vault",
+            2,
+            &roundtrip
+        )
+        .is_err()
+    );
+    assert!(
+        open_invite_room_key(
+            &impostor.public(),
+            &invite_secret,
+            "inv-1",
+            "vault",
+            2,
+            &roundtrip
+        )
+        .is_err()
+    );
+    assert!(
+        open_invite_room_key(
+            &owner.public(),
+            &invite_secret,
+            "inv-2",
+            "vault",
+            2,
+            &roundtrip
+        )
+        .is_err()
+    );
+    assert!(
+        open_invite_room_key(
+            &owner.public(),
+            &invite_secret,
+            "inv-1",
+            "other",
+            2,
+            &roundtrip
+        )
+        .is_err()
+    );
+    assert!(
+        open_invite_room_key(
+            &owner.public(),
+            &invite_secret,
+            "inv-1",
+            "vault",
+            3,
+            &roundtrip
+        )
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<SealedInviteRoomKey>(
+            json!({"sealed": "AAAA", "signature": "AAAA"})
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn invite_local_key_and_base64_helpers_round_trip_and_reject_invalid_input() {
+    let id_a = Identity::generate();
+    let id_b = Identity::generate();
+    let restored: Identity = serde_json::from_str(&serde_json::to_string(&id_a).unwrap()).unwrap();
+
+    assert_eq!(
+        *id_a.derive_local_key(b"local-e2ee"),
+        *restored.derive_local_key(b"local-e2ee")
+    );
+    assert_ne!(
+        *id_a.derive_local_key(b"local-e2ee"),
+        *id_a.derive_local_key(b"other-label")
+    );
+    assert_ne!(
+        *id_a.derive_local_key(b"local-e2ee"),
+        *id_b.derive_local_key(b"local-e2ee")
+    );
+
+    let sample = b"horon-invite-payload-\x00\xff\xfe";
+    let b64url = encode_base64url(sample);
+    assert!(!b64url.contains(['+', '/', '=']));
+    assert_eq!(decode_base64url(&b64url).unwrap(), sample);
+    assert!(decode_base64url("invalid+url/chars==").is_err());
+
+    let b64 = encode_base64(sample);
+    assert_eq!(decode_base64(&b64).unwrap(), sample);
+    assert!(decode_base64("!!!not-base64!!!").is_err());
 }

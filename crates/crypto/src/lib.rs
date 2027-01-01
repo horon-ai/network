@@ -68,7 +68,7 @@
 use std::{fmt, sync::Arc};
 
 use anyhow::{Context as _, Result, anyhow, ensure};
-use base64ct::{Base64, Encoding as _};
+use base64ct::{Base64, Base64UrlUnpadded, Encoding as _};
 use chacha20poly1305::{AeadInOut as _, ChaCha20Poly1305, KeyInit as _, Nonce, Tag};
 use getrandom::SysRng;
 use hkdf::Hkdf;
@@ -87,10 +87,15 @@ mod tests;
 const SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/request";
 const MANIFEST_SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/release-manifest";
 const E2EE_KEY_SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/e2ee-room-key";
+const INVITE_E2EE_SIGNATURE_CONTEXT: &[u8] = b"horon-network/v1/invite-e2ee-key";
 const REQUEST_KEY_SALT: &[u8] = b"horon-network/v1/request-key";
 const REPLY_KEY_SALT: &[u8] = b"horon-network/v1/reply-key";
 const E2EE_KEY_WRAP_SALT: &[u8] = b"horon-network/v1/e2ee-key-wrap";
 const E2EE_WRAP_AAD: &[u8] = b"horon-e2ee-wrap-v1";
+const INVITE_REDEEM_SECRET_LABEL: &[u8] = b"horon-network/v1/invite-redeem";
+const INVITE_REDEEM_HASH_LABEL: &[u8] = b"horon-network/v1/invite-redeem-hash";
+const INVITE_E2EE_KEY_LABEL: &[u8] = b"horon-network/v1/invite-e2ee-wrap";
+const LOCAL_STORAGE_KEY_SALT: &[u8] = b"horon-network/v1/local-storage";
 const E2EE_MSG_PREFIX: &str = "e2ee_v1:";
 const E2EE_SIV_NONCE_INFO: &[u8] = b"horon-network-e2ee-v1-siv-nonce\0";
 const DERIVE_SALT: &[u8] = b"horon-network/v1/derive";
@@ -105,6 +110,7 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 const MIN_SEALED_PACKET_LEN: usize = NONCE_LEN + HEADER_LEN + TAG_LEN;
 const WRAPPED_ROOM_KEY_LEN: usize = NONCE_LEN + HEADER_LEN + 32 + TAG_LEN;
+const SEALED_INVITE_ROOM_KEY_LEN: usize = NONCE_LEN + 32 + TAG_LEN;
 
 /// Secret signing and decapsulation keys of one peer.
 ///
@@ -133,6 +139,21 @@ impl Identity {
     #[must_use]
     pub fn public(&self) -> Public {
         self.public.clone()
+    }
+
+    /// Derives a deterministic 32-byte key from this identity's private seeds for sealing
+    /// local client state at rest (such as bootstrapped E2EE room keys).
+    #[must_use]
+    pub fn derive_local_key(&self, label: &[u8]) -> Zeroizing<[u8; 32]> {
+        let mut seed_material = Zeroizing::new([0u8; 64]);
+        seed_material[..32].copy_from_slice(self.signing.as_seed().as_slice());
+        let kem_bytes = Zeroizing::new(self.kem.to_bytes());
+        seed_material[32..].copy_from_slice(kem_bytes.as_slice());
+        kdf(
+            LOCAL_STORAGE_KEY_SALT,
+            seed_material.as_slice(),
+            &[&self.public.digest, label],
+        )
     }
 
     fn from_seeds(signing: &[u8; 32], kem: &[u8; 32]) -> Self {
@@ -368,6 +389,220 @@ impl TryFrom<WrappedRoomKeyWire> for WrappedRoomKey {
             sealed: wire.sealed,
         })
     }
+}
+
+/// An ML-DSA-65 signed, invite-secret-AEAD-sealed 32-byte E2EE room epoch key stored on
+/// a single-use invite ticket so an invitee can decrypt immediately without exposing the
+/// room key to the relay.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(try_from = "SealedInviteRoomKeyWire")]
+pub struct SealedInviteRoomKey {
+    sealed: Vec<u8>,
+    signature: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct SealedInviteRoomKeyWire {
+    #[serde(with = "base64_bytes")]
+    sealed: Vec<u8>,
+    #[serde(with = "base64_bytes")]
+    signature: Vec<u8>,
+}
+
+#[derive(Serialize)]
+struct SealedInviteRoomKeyWireRef<'a> {
+    #[serde(with = "base64_bytes")]
+    sealed: &'a [u8],
+    #[serde(with = "base64_bytes")]
+    signature: &'a [u8],
+}
+
+impl Serialize for SealedInviteRoomKey {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        SealedInviteRoomKeyWireRef {
+            sealed: &self.sealed,
+            signature: &self.signature,
+        }
+        .serialize(serializer)
+    }
+}
+
+impl TryFrom<SealedInviteRoomKeyWire> for SealedInviteRoomKey {
+    type Error = anyhow::Error;
+
+    fn try_from(wire: SealedInviteRoomKeyWire) -> Result<Self> {
+        ensure!(
+            wire.sealed.len() == SEALED_INVITE_ROOM_KEY_LEN,
+            "sealed invite room key has invalid length"
+        );
+        ensure!(
+            wire.signature.len() == SIGNATURE_LEN,
+            "sealed invite room key signature has invalid length"
+        );
+        Ok(Self {
+            sealed: wire.sealed,
+            signature: wire.signature,
+        })
+    }
+}
+
+/// Compares two byte slices in constant time with respect to their contents when lengths match.
+#[must_use]
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Encodes `bytes` using unpadded URL-safe base64 (`[A-Za-z0-9_-]`).
+#[must_use]
+pub fn encode_base64url(bytes: &[u8]) -> String {
+    Base64UrlUnpadded::encode_string(bytes)
+}
+
+/// Decodes unpadded URL-safe base64 (`[A-Za-z0-9_-]`).
+pub fn decode_base64url(input: &str) -> Result<Vec<u8>> {
+    Base64UrlUnpadded::decode_vec(input).map_err(|_| anyhow!("invalid base64url encoding"))
+}
+
+/// Encodes `bytes` using standard padded base64.
+#[must_use]
+pub fn encode_base64(bytes: &[u8]) -> String {
+    Base64::encode_string(bytes)
+}
+
+/// Decodes standard padded base64.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>> {
+    Base64::decode_vec(input).map_err(|_| anyhow!("invalid base64 encoding"))
+}
+
+/// Derives the 32-byte redemption secret sent to the relay when redeeming a one-shot invite.
+///
+/// Domain-separated from [`derive_invite_e2ee_key`] so revealing the redemption secret to the
+/// relay reveals zero bits of the E2EE invite wrap key.
+#[must_use]
+pub fn derive_invite_redeem_secret(invite_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    kdf(DERIVE_SALT, invite_secret, &[INVITE_REDEEM_SECRET_LABEL])
+}
+
+/// Computes the 64-char lowercase hex SHA-256 commitment stored by the relay for an invite's
+/// redemption secret.
+#[must_use]
+pub fn hash_invite_redeem_secret(redeem_secret: &[u8; 32]) -> String {
+    let digest: [u8; 32] = Sha256::new()
+        .chain_update(INVITE_REDEEM_HASH_LABEL)
+        .chain_update(redeem_secret)
+        .finalize()
+        .into();
+    hex_digest(&digest)
+}
+
+/// Derives the 32-byte client-only AEAD key used to seal an E2EE room epoch key inside an
+/// invite ticket. Never transmitted to the relay.
+#[must_use]
+pub fn derive_invite_e2ee_key(invite_secret: &[u8; 32]) -> Zeroizing<[u8; 32]> {
+    kdf(DERIVE_SALT, invite_secret, &[INVITE_E2EE_KEY_LABEL])
+}
+
+fn invite_e2ee_aad(invite_id: &str, room: &str, epoch: i64, owner_fp: &str) -> Vec<u8> {
+    format!("horon-invite-e2ee-v1/{invite_id}/{room}/{epoch}/{owner_fp}").into_bytes()
+}
+
+fn invite_e2ee_digest(
+    owner: &Public,
+    invite_id: &str,
+    room: &str,
+    epoch: i64,
+    sealed: &[u8],
+) -> Result<ml_dsa::common::array::Array<u8, ml_dsa::common::typenum::U64>> {
+    let invite_len = u32::try_from(invite_id.len())
+        .context("invite ID too long")?
+        .to_be_bytes();
+    let room_len = u32::try_from(room.len())
+        .context("room name too long")?
+        .to_be_bytes();
+    let epoch_be = epoch.to_be_bytes();
+    owner
+        .signing
+        .compute_mu(
+            |hasher| {
+                for part in [
+                    &owner.digest[..],
+                    &invite_len,
+                    invite_id.as_bytes(),
+                    &room_len,
+                    room.as_bytes(),
+                    &epoch_be,
+                    sealed,
+                ] {
+                    hasher.update(part);
+                }
+                Ok(())
+            },
+            INVITE_E2EE_SIGNATURE_CONTEXT,
+        )
+        .map_err(|_| anyhow!("cannot hash invite E2EE room key"))
+}
+
+/// Seals a 32-byte E2EE room epoch key under the invite's client-only HKDF key and signs
+/// the ciphertext with the room owner's ML-DSA-65 key.
+pub fn seal_invite_room_key(
+    owner: &Identity,
+    invite_secret: &[u8; 32],
+    invite_id: &str,
+    room: &str,
+    epoch: i64,
+    room_key: &[u8; 32],
+) -> Result<SealedInviteRoomKey> {
+    let wrap_key = derive_invite_e2ee_key(invite_secret);
+    let aad = invite_e2ee_aad(invite_id, room, epoch, &owner.public.encoded.fingerprint);
+    let sealed = seal(&wrap_key, &aad, room_key)?;
+    let mu = invite_e2ee_digest(&owner.public, invite_id, room, epoch, &sealed)?;
+    let signature = owner
+        .signing
+        .expanded_key()
+        .sign_mu_randomized(&mu, &mut SysRng)
+        .map_err(|_| anyhow!("signing invite room key failed"))?
+        .encode()
+        .to_vec();
+    Ok(SealedInviteRoomKey { sealed, signature })
+}
+
+/// Verifies the room owner's ML-DSA-65 signature and decrypts a [`SealedInviteRoomKey`]
+/// using the invite's client-only HKDF key.
+pub fn open_invite_room_key(
+    owner_public: &Public,
+    invite_secret: &[u8; 32],
+    invite_id: &str,
+    room: &str,
+    epoch: i64,
+    envelope: &SealedInviteRoomKey,
+) -> Result<Zeroizing<[u8; 32]>> {
+    ensure!(
+        envelope.sealed.len() == SEALED_INVITE_ROOM_KEY_LEN,
+        "sealed invite room key has invalid length"
+    );
+    let signature = Signature::<MlDsa65>::try_from(envelope.signature.as_slice())
+        .map_err(|_| anyhow!("invalid invite room key signature"))?;
+    let mu = invite_e2ee_digest(owner_public, invite_id, room, epoch, &envelope.sealed)?;
+    ensure!(
+        owner_public.signing.verify_mu(&mu, &signature),
+        "invalid invite room key signature"
+    );
+    let wrap_key = derive_invite_e2ee_key(invite_secret);
+    let aad = invite_e2ee_aad(invite_id, room, epoch, &owner_public.encoded.fingerprint);
+    let mut plain = Zeroizing::new(envelope.sealed.clone());
+    open_in_place(&wrap_key, &aad, &mut plain)?;
+    let key: [u8; 32] = plain
+        .as_slice()
+        .try_into()
+        .map_err(|_| anyhow!("invalid invite room key length"))?;
+    Ok(Zeroizing::new(key))
 }
 
 /// Key for the single reply that belongs to one request.
