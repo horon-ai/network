@@ -769,7 +769,7 @@ async fn oneshot_http_400_proxy_uses_sse_push_and_protects_local_relay_home() {
                     "gemini-inbox",
                     "--no-service",
                 ],
-                &[("HOME", &fake_home_s)],
+                &[("HOME", &fake_home_s), ("USERPROFILE", &fake_home_s)],
                 true,
             )
         }
