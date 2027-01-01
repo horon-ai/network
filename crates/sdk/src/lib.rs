@@ -1,19 +1,28 @@
 //! A pinned relay and a signing identity are sufficient for all transports.
 #![forbid(unsafe_code)]
 pub mod events;
+pub mod invite;
 pub mod net;
 mod relay;
 use anyhow::{Context, Result, bail, ensure};
 pub use events::{
     EVENTS_PING_TEXT, EVENTS_PONG_TEXT, EVENTS_PUSH_AAD, EVENTS_PUSH_KEY_LABEL, EventStream,
-    EventStreamError, RelayPushEvent, WS_CLOSE_UNAUTHORIZED, events_ws_url,
+    EventStreamError, EventTransportKind, RelayPushEvent, WS_CLOSE_UNAUTHORIZED, events_http_url,
+    events_ws_url,
 };
 use futures_util::{FutureExt, SinkExt, StreamExt};
 pub use horon_network_core::{Action, Request, Store, now};
-pub use horon_network_crypto::{Identity, Public, WrappedRoomKey};
+pub use horon_network_crypto::{Identity, Public, SealedInviteRoomKey, WrappedRoomKey};
 use horon_network_crypto::{
-    Zeroizing, open_e2ee_message, random_key, request, seal_e2ee_message, unwrap_room_key,
-    wrap_room_key,
+    Zeroizing, derive_invite_redeem_secret, encode_base64url, hash_invite_redeem_secret,
+    open_e2ee_message, open_invite_room_key, random_key, request, seal_e2ee_message,
+    seal_invite_room_key, unwrap_room_key, wrap_room_key,
+};
+pub use invite::{
+    BootstrappedE2eeKey, CreateInviteOptions, CreatedInvite, DEFAULT_PUBLIC_JOIN_PAGE_URL,
+    INVITE_TOKEN_PREFIX, InviteToken, RedeemedInvite, discovery_endpoint_url,
+    fetch_verified_endpoint, fetch_verified_endpoint_with_env, is_invite_input, public_join_url,
+    validate_invite_url,
 };
 pub use relay::{ServeOptions, serve, serve_with_options};
 use serde::{Deserialize, Serialize};
@@ -117,6 +126,7 @@ fn is_idempotent_for_retry(action: &Action) -> bool {
             | Action::Policy { .. }
             | Action::PolicyAudit { .. }
             | Action::RequiredStatus { .. }
+            | Action::Invites { .. }
             | Action::Send { id: Some(_), .. }
     )
 }
@@ -177,6 +187,227 @@ impl Client {
     pub async fn clear_unavailable_past_epochs(&self, room: &str) {
         let mut cache = self.e2ee.lock().await;
         cache.unavailable_past_epochs.remove(room);
+    }
+
+    /// Seeds a verified E2EE room epoch key (along with the room owner's pinned fingerprint)
+    /// into this client's in-memory cache so subsequent `Send` and `History` calls decrypt
+    /// immediately without waiting for an out-of-band `sync-keys` round trip.
+    pub async fn seed_e2ee_key(&self, room: &str, epoch: i64, owner_fp: &str, key: [u8; 32]) {
+        let mut cache = self.e2ee.lock().await;
+        if cache.room_owner_fp.get(room).map(String::as_str) != Some(owner_fp) {
+            cache.keys.remove(room);
+            cache.unavailable_past_epochs.remove(room);
+            cache
+                .room_owner_fp
+                .insert(room.to_owned(), owner_fp.to_owned());
+        }
+        cache.room_mode.insert(room.to_owned(), true);
+        let next_epoch = cache
+            .room_epoch
+            .get(room)
+            .copied()
+            .map_or(epoch, |cur| cur.max(epoch));
+        cache.room_epoch.insert(room.to_owned(), next_epoch);
+        cache
+            .keys
+            .entry(room.to_owned())
+            .or_default()
+            .insert(epoch, Zeroizing::new(key));
+        if let Some(unavail) = cache.unavailable_past_epochs.get_mut(room) {
+            unavail.remove(&epoch);
+        }
+    }
+
+    /// Synchronizes room keys and returns the active E2EE `(epoch, owner_fingerprint, key)` for
+    /// `room`, or `Ok(None)` if `room` is not E2EE enabled.
+    pub async fn export_current_e2ee_key(
+        &self,
+        room: &str,
+    ) -> Result<Option<(i64, String, Zeroizing<[u8; 32]>)>> {
+        let synced = self.sync_room_keys(room).await?;
+        if synced["e2ee"].as_bool() != Some(true) {
+            return Ok(None);
+        }
+        let epoch = synced["epoch"].as_i64().unwrap_or(1);
+        let cache = self.e2ee.lock().await;
+        let owner_fp = cache
+            .room_owner_fp
+            .get(room)
+            .cloned()
+            .context("missing room owner fingerprint after key sync")?;
+        let key = cache
+            .keys
+            .get(room)
+            .and_then(|epochs| epochs.get(&epoch))
+            .map(|k| Zeroizing::new(**k))
+            .ok_or_else(|| {
+                anyhow::Error::new(Rejected(format!(
+                    "missing E2EE key for room '{room}' epoch {epoch}; ask the room owner to run sync-keys"
+                )))
+            })?;
+        Ok(Some((epoch, owner_fp, key)))
+    }
+
+    /// Creates a single-use or bounded one-shot room invite on the relay and returns the
+    /// encoded `hni1_<base64url>` invite token.
+    ///
+    /// For E2EE rooms, the room's current epoch key is sealed under the client-only HKDF key
+    /// derived from the invite secret and signed with this identity's ML-DSA-65 key so the relay
+    /// never learns the room key.
+    pub async fn create_invite(&self, opts: CreateInviteOptions) -> Result<CreatedInvite> {
+        let relay_url = validate_invite_url(&opts.relay_url)?;
+        let invite_id = hex::encode(&random_key()[..16]);
+        let invite_secret = Zeroizing::new(random_key());
+        let redeem_secret = derive_invite_redeem_secret(&invite_secret);
+        let redeem_hash = hash_invite_redeem_secret(&redeem_secret);
+
+        let e2ee_key = self.export_current_e2ee_key(&opts.room).await?;
+        let (e2ee, e2ee_epoch, e2ee_sealed) = match e2ee_key {
+            Some((epoch, _owner_fp, room_key)) => {
+                let sealed = seal_invite_room_key(
+                    &self.identity,
+                    &invite_secret,
+                    &invite_id,
+                    &opts.room,
+                    epoch,
+                    &room_key,
+                )?;
+                (true, Some(epoch), Some(serde_json::to_value(&sealed)?))
+            }
+            None => (false, None, None),
+        };
+
+        let response = self
+            .call(Action::CreateInvite {
+                room: opts.room.clone(),
+                invite_id: invite_id.clone(),
+                redeem_hash,
+                target_actor: opts.target_actor.clone(),
+                allow_register: opts.allow_register,
+                capability: opts.capability,
+                role: opts.role,
+                ttl: opts.ttl,
+                max_uses: opts.max_uses,
+                e2ee_epoch,
+                e2ee_sealed,
+                welcome_seq: opts.welcome_seq,
+            })
+            .await?;
+
+        let expires_at = response["expires_at"]
+            .as_i64()
+            .context("relay create_invite response missing expires_at")?;
+        let payload = InviteToken {
+            v: 1,
+            url: relay_url,
+            relay_fp: self.relay.fingerprint(),
+            room: opts.room.clone(),
+            invite_id: invite_id.clone(),
+            secret: encode_base64url(invite_secret.as_slice()),
+            actor: opts.target_actor,
+            e2ee,
+            expires_at: Some(expires_at),
+        };
+        let token = payload.encode()?;
+        Ok(CreatedInvite {
+            invite_id,
+            room: opts.room,
+            token,
+            payload,
+            e2ee,
+            expires_at,
+            welcome_seq: response["welcome_seq"].as_i64(),
+            response,
+        })
+    }
+
+    /// Redeems a one-shot [`InviteToken`], automatically verifying and caching any bootstrapped
+    /// E2EE epoch key inside this client.
+    pub async fn redeem_invite(
+        &self,
+        token: &InviteToken,
+        capability: Option<String>,
+    ) -> Result<RedeemedInvite> {
+        token.validate()?;
+        ensure!(
+            self.relay.fingerprint() == token.relay_fp,
+            "connected relay fingerprint does not match invite token"
+        );
+        let redeem_secret = token.redeem_secret_hex()?;
+        let response = self
+            .raw_call(Action::RedeemInvite {
+                invite_id: token.invite_id.clone(),
+                redeem_secret: redeem_secret.as_str().to_owned(),
+                capability,
+            })
+            .await?;
+        let room = response["room"]
+            .as_str()
+            .context("relay redeem_invite response missing room")?
+            .to_owned();
+        ensure!(
+            room == token.room,
+            "relay redeemed invite for unexpected room `{room}`"
+        );
+        let actor = response["actor"].as_str().unwrap_or(&self.actor).to_owned();
+        let role = response["role"].as_str().unwrap_or("writer").to_owned();
+        let registered = response["registered"].as_bool().unwrap_or(false);
+        let e2ee = response["e2ee"].as_bool().unwrap_or(false);
+        let epoch = response["epoch"].as_i64().unwrap_or(1);
+        let welcome_seq = response["welcome_seq"].as_i64();
+
+        let e2ee_key = if e2ee {
+            let bootstrap = response
+                .get("e2ee_bootstrap")
+                .context("relay E2EE invite response missing e2ee_bootstrap")?;
+            let bs_epoch = bootstrap["epoch"]
+                .as_i64()
+                .context("missing e2ee_bootstrap epoch")?;
+            let owner_fp = bootstrap["owner_fingerprint"]
+                .as_str()
+                .context("missing e2ee_bootstrap owner_fingerprint")?
+                .to_owned();
+            let owner_public: Public = serde_json::from_value(bootstrap["owner_public"].clone())
+                .context("missing or invalid e2ee_bootstrap owner_public")?;
+            ensure!(
+                owner_public.fingerprint() == owner_fp,
+                "room owner public key does not match owner_fingerprint"
+            );
+            let sealed: SealedInviteRoomKey = serde_json::from_value(bootstrap["sealed"].clone())
+                .context("invalid sealed E2EE invite room key")?;
+            let root_secret = token.secret_bytes()?;
+            let room_key = open_invite_room_key(
+                &owner_public,
+                &root_secret,
+                &token.invite_id,
+                &room,
+                bs_epoch,
+                &sealed,
+            )?;
+            self.seed_e2ee_key(&room, bs_epoch, &owner_fp, *room_key)
+                .await;
+            Some(BootstrappedE2eeKey {
+                room: room.clone(),
+                epoch: bs_epoch,
+                owner_fingerprint: owner_fp,
+                key: room_key,
+            })
+        } else {
+            self.e2ee.lock().await.room_mode.insert(room.clone(), false);
+            None
+        };
+
+        Ok(RedeemedInvite {
+            registered,
+            actor,
+            room,
+            role,
+            e2ee,
+            epoch,
+            welcome_seq,
+            e2ee_key,
+            response,
+        })
     }
 
     /// Creates a relay client using standard process CA overrides, OS native roots, and proxy rules.
@@ -300,6 +531,7 @@ impl Client {
                     None => net::local_http_client_builder(),
                 };
                 let http = builder
+                    .user_agent(net::USER_AGENT)
                     .redirect(reqwest::redirect::Policy::none())
                     .connect_timeout(CONNECT_TIMEOUT)
                     .pool_idle_timeout(POOL_IDLE_TIMEOUT)

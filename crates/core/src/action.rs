@@ -67,7 +67,45 @@ pub enum Action {
     },
     /// Invite a registered peer. Only the room owner can invite.
     Invite { room: String, peer: String },
+    /// Create a single-use or bounded room invite token.
+    #[command(skip)]
+    CreateInvite {
+        room: String,
+        invite_id: String,
+        redeem_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_actor: Option<String>,
+        #[serde(default = "default_true")]
+        allow_register: bool,
+        #[serde(default = "default_capability")]
+        capability: String,
+        #[serde(default = "default_writer_role")]
+        role: String,
+        #[serde(default = "default_invite_ttl_secs")]
+        ttl: i64,
+        #[serde(default = "default_invite_max_uses")]
+        max_uses: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_epoch: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        e2ee_sealed: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        welcome_seq: Option<i64>,
+    },
+    /// Redeem a room invite token (enrolling a new identity when authorized by the token).
+    #[command(skip)]
+    RedeemInvite {
+        invite_id: String,
+        redeem_secret: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        capability: Option<String>,
+    },
+    /// List active and recent one-shot invite tokens for a room.
+    Invites { room: Option<String> },
+    /// Revoke an unused or active one-shot invite token.
+    RevokeInvite { invite_id: String },
     /// Accept an invitation as the selected identity.
+    #[command(skip)]
     Join { room: String },
     /// Change a member to reader or writer, or remove them.
     Role {
@@ -291,6 +329,26 @@ const fn default_policy_audit_limit() -> i64 {
     50
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+fn default_capability() -> String {
+    "chat".to_owned()
+}
+
+fn default_writer_role() -> String {
+    "writer".to_owned()
+}
+
+const fn default_invite_ttl_secs() -> i64 {
+    24 * 60 * 60
+}
+
+const fn default_invite_max_uses() -> i64 {
+    1
+}
+
 impl Action {
     pub(crate) const fn op_name(&self) -> &'static str {
         use Action::*;
@@ -304,6 +362,10 @@ impl Action {
             Create { .. } => "create",
             Dm { .. } => "dm",
             Invite { .. } => "invite",
+            CreateInvite { .. } => "create_invite",
+            RedeemInvite { .. } => "redeem_invite",
+            Invites { .. } => "invites",
+            RevokeInvite { .. } => "revoke_invite",
             Join { .. } => "join",
             Role { .. } => "role",
             Filter { .. } => "filter",
@@ -356,6 +418,7 @@ impl Action {
                 | Policy { .. }
                 | PolicyAudit { .. }
                 | RequiredStatus { .. }
+                | Invites { .. }
                 | Shutdown
         )
     }

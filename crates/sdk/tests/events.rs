@@ -3194,3 +3194,206 @@ async fn round16_concurrent_owner_e2ee_sync_prevents_split_brain() {
 
     relay.shutdown().await;
 }
+
+#[tokio::test]
+async fn events_http_400_proxy_auto_switches_to_authenticated_sse_push_and_revokes() {
+    use axum::{
+        Router,
+        body::Body,
+        extract::State,
+        http::{HeaderMap, HeaderValue, StatusCode, header},
+        response::{IntoResponse, Response},
+        routing::get,
+    };
+    use horon_network_sdk::EventTransportKind;
+
+    let relay = TestRelay::start().await;
+    let admin = relay.admin_client();
+    let bot_id = Identity::generate();
+    admin
+        .call(Action::Register {
+            id: "sse-bot".into(),
+            fingerprint: bot_id.public().fingerprint(),
+            human: false,
+            capability: "chat".into(),
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Create {
+            room: "proxy-live".into(),
+            e2ee: false,
+            responders: None,
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    admin
+        .call(Action::Invite {
+            room: "proxy-live".into(),
+            peer: "sse-bot".into(),
+        })
+        .await
+        .unwrap();
+    let bot_client =
+        Client::new_direct(relay.endpoint(), "sse-bot".into(), clone_identity(&bot_id)).unwrap();
+    bot_client
+        .call(Action::Join {
+            room: "proxy-live".into(),
+        })
+        .await
+        .unwrap();
+
+    // Browser Origin on POST /v1/events must be rejected with 403 directly on the relay.
+    let direct_http = net::local_http_client_builder().build().unwrap();
+    let browser_sse = direct_http
+        .post(format!("http://{}/v1/events", relay.addr))
+        .header("Origin", "https://evil.example")
+        .body("{}")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(browser_sse.status(), 403);
+
+    // Local mock VM proxy: returns HTTP 400 Bad Request for GET /v1/events (simulating a WebSocket-blocking proxy),
+    // while streaming POST /v1/events and POST /v1/rpc to the upstream relay.
+    let upstream_base = format!("http://{}", relay.addr);
+    let proxy_client = net::local_http_client_builder().build().unwrap();
+    let proxy_app = Router::new()
+        .route(
+            "/v1/events",
+            get(|| async {
+                (
+                    StatusCode::BAD_REQUEST,
+                    [(header::SERVER, HeaderValue::from_static("mock-vm-proxy"))],
+                    "websocket upgrade blocked by proxy",
+                )
+                    .into_response()
+            })
+            .post(
+                |State((base, http)): State<(String, reqwest::Client)>,
+                 _headers: HeaderMap,
+                 body: axum::body::Bytes| async move {
+                    let up = http
+                        .post(format!("{base}/v1/events"))
+                        .header("Content-Type", "application/json")
+                        .body(body)
+                        .send()
+                        .await
+                        .unwrap();
+                    let status = StatusCode::from_u16(up.status().as_u16()).unwrap();
+                    let ct = up
+                        .headers()
+                        .get(reqwest::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("application/octet-stream")
+                        .to_owned();
+                    let stream = futures_util::stream::unfold(up, |mut res| async move {
+                        match res.chunk().await {
+                            Ok(Some(chunk)) => Some((Ok::<_, std::io::Error>(chunk), res)),
+                            _ => None,
+                        }
+                    });
+                    let mut resp = Response::new(Body::from_stream(stream));
+                    *resp.status_mut() = status;
+                    resp.headers_mut()
+                        .insert(header::CONTENT_TYPE, HeaderValue::from_str(&ct).unwrap());
+                    resp
+                },
+            ),
+        )
+        .with_state((upstream_base, proxy_client));
+
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let proxy_task = tokio::spawn(async move {
+        let _ = axum::serve(proxy_listener, proxy_app).await;
+    });
+
+    let proxied_endpoint = Endpoint {
+        url: format!("http://{proxy_addr}"),
+        relay: relay.relay_pub.clone(),
+    };
+
+    // EventStream::connect_with_env sees HTTP 400 on WS GET /v1/events and auto-switches to POST /v1/events SSE push.
+    let (initial_rooms, mut stream) = EventStream::connect_with_env(
+        &proxied_endpoint,
+        "sse-bot",
+        &bot_id,
+        &CaEnv::default(),
+        &ProxyEnv::default(),
+    )
+    .await
+    .expect("EventStream must fall back from WS HTTP 400 to authenticated SSE push");
+    assert_eq!(stream.transport_kind(), EventTransportKind::HttpSse);
+    assert_eq!(initial_rooms.as_array().unwrap().len(), 1);
+    assert_eq!(initial_rooms[0]["room"], "proxy-live");
+
+    // Live message pushed over SSE arrives in < 500ms.
+    let started = Instant::now();
+    let sent = admin
+        .call(Action::Send {
+            room: "proxy-live".into(),
+            text: "hello over SSE push".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    let seq = sent["seq"].as_i64().unwrap();
+    let pushed = tokio::time::timeout(
+        Duration::from_secs(2),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .expect("SSE push timed out")
+    .expect("SSE push failed");
+    assert_eq!(
+        pushed,
+        RelayPushEvent::Message {
+            room: "proxy-live".into(),
+            seq,
+            actor: "admin".into(),
+        }
+    );
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "SSE push latency exceeded 500ms: {:?}",
+        started.elapsed()
+    );
+
+    // Revoking the actor immediately closes the authenticated SSE stream with Unauthorized (4003).
+    admin
+        .call(Action::Revoke {
+            id: "sse-bot".into(),
+        })
+        .await
+        .unwrap();
+    let revoke_err = tokio::time::timeout(
+        Duration::from_secs(2),
+        stream.next_event(Duration::from_secs(10)),
+    )
+    .await
+    .expect("revoke close timed out")
+    .unwrap_err();
+    assert!(
+        matches!(revoke_err, EventStreamError::Unauthorized(_)),
+        "expected authenticated Unauthorized(4003) on SSE revoke, got {revoke_err:?}"
+    );
+
+    proxy_task.abort();
+    relay.shutdown().await;
+}

@@ -2941,3 +2941,235 @@ async fn round14_r14b4_e2ee_idempotent_send_retries_across_epoch_rotation() {
     admin.call(Action::Shutdown).await.unwrap();
     task.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn oneshot_invite_discovery_e2ee_roundtrip_and_ws_unauth_isolation() {
+    use futures_util::{SinkExt, StreamExt};
+    use horon_network_sdk::{
+        CreateInviteOptions, InviteToken, Request, fetch_verified_endpoint, now, public_join_url,
+        random_id,
+    };
+    use tokio_tungstenite::tungstenite::Message;
+
+    let (_dir, addr, relay_pub, admin_id, task) = start_relay().await;
+    let base_url = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. `/v1/endpoint` rejects browser Origin headers with 403; non-WS GET `/v1/events` returns 426 (not 400).
+    let ep_browser = http
+        .get(format!("{base_url}/v1/endpoint"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ep_browser.status(), 403);
+    let ev_no_upgrade = http
+        .get(format!("{base_url}/v1/events"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_no_upgrade.status(), 426);
+    let ev_browser = http
+        .get(format!("{base_url}/v1/events"))
+        .header("Origin", "https://evil.example")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ev_browser.status(), 403);
+
+    // 2. Admin creates an E2EE room, posts a silent welcome message, and creates a one-shot invite token.
+    let admin = Client::new_direct(
+        Endpoint {
+            url: base_url.clone(),
+            relay: relay_pub.clone(),
+        },
+        "admin".into(),
+        admin_id,
+    )
+    .unwrap();
+    admin
+        .call(Action::Create {
+            room: "secret-team".into(),
+            e2ee: true,
+            responders: Some(vec!["none".into()]),
+            require_all: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    let welcome = admin
+        .call(Action::Send {
+            room: "secret-team".into(),
+            text: "Invitation ready check".into(),
+            parent: None,
+            id: None,
+            permit: None,
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: Some(vec!["none".into()]),
+            require_all: false,
+            require: None,
+            no_require: true,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+    let welcome_seq = welcome["seq"].as_i64().unwrap();
+
+    let created = admin
+        .create_invite(CreateInviteOptions {
+            room: "secret-team".into(),
+            relay_url: base_url.clone(),
+            target_actor: Some("agent-one".into()),
+            allow_register: true,
+            capability: "chat".into(),
+            role: "writer".into(),
+            ttl: 3600,
+            max_uses: 1,
+            welcome_seq: Some(welcome_seq),
+        })
+        .await
+        .unwrap();
+
+    let join_url = public_join_url(
+        "https://horon-ai.github.io/network/join.html",
+        &created.token,
+    )
+    .unwrap();
+    let parsed = InviteToken::parse_input(&join_url).unwrap();
+    assert_eq!(parsed.room, "secret-team");
+    assert!(parsed.e2ee);
+
+    // Reject query-string tokens and unix: URLs and wrong relay fingerprints.
+    assert!(
+        InviteToken::parse_input(&format!(
+            "https://horon-ai.github.io/network/join.html?token={}",
+            created.token.as_str()
+        ))
+        .is_err()
+    );
+    assert!(
+        fetch_verified_endpoint("unix:/tmp/relay.sock", &relay_pub.fingerprint())
+            .await
+            .is_err()
+    );
+    assert!(
+        fetch_verified_endpoint(&base_url, &"0".repeat(64))
+            .await
+            .is_err()
+    );
+
+    // 3. Brand-new unregistered agent verifies `/v1/endpoint`, redeems invite, decrypts E2EE welcome, and replies.
+    let discovered = fetch_verified_endpoint(&parsed.url, &parsed.relay_fp)
+        .await
+        .unwrap();
+    let agent_id = Identity::generate();
+    let agent = Client::new_direct(discovered, "agent-one".into(), agent_id).unwrap();
+    let redeemed = agent.redeem_invite(&parsed, None).await.unwrap();
+    assert!(redeemed.registered);
+    assert!(redeemed.e2ee);
+    assert!(redeemed.e2ee_key.is_some());
+
+    let hist = agent
+        .call(Action::History {
+            room: "secret-team".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(hist[0]["decrypted"], true);
+    assert_eq!(hist[0]["untrusted"]["text"], "Invitation ready check");
+
+    let permit = agent
+        .call(Action::Claim {
+            room: "secret-team".into(),
+            parent: welcome_seq,
+            kind: "reply".into(),
+        })
+        .await
+        .unwrap()["permit"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    agent
+        .call(Action::Send {
+            room: "secret-team".into(),
+            text: "Connected and ready to chat live".into(),
+            parent: Some(welcome_seq),
+            id: None,
+            permit: Some(permit),
+            link: None,
+            attachment: None,
+            ciphertext: None,
+            epoch: None,
+            responders: None,
+            require_all: false,
+            require: None,
+            no_require: false,
+            deadline: None,
+            max_retries: None,
+        })
+        .await
+        .unwrap();
+
+    let admin_hist = admin
+        .call(Action::History {
+            room: "secret-team".into(),
+            after: 0,
+            thread: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(admin_hist.as_array().unwrap().len(), 2);
+    assert_eq!(
+        admin_hist[1]["untrusted"]["text"],
+        "Connected and ready to chat live"
+    );
+
+    // 4. Failed unauthenticated RedeemInvite over `/v1/ws` must close with 4003 Unauthorized (no WS promotion).
+    let rogue = Identity::generate();
+    let (mut ws, _) = tokio_tungstenite::connect_async(format!("ws://{addr}/v1/ws"))
+        .await
+        .unwrap();
+    let plain = serde_json::to_vec(&Request {
+        actor: "rogue".into(),
+        nonce: random_id(),
+        time: now(),
+        action: Action::RedeemInvite {
+            invite_id: created.invite_id.clone(),
+            redeem_secret: "a".repeat(64),
+            capability: None,
+        },
+    })
+    .unwrap();
+    let (packet, session) = horon_network_crypto::request(&rogue, &relay_pub, &plain).unwrap();
+    ws.send(Message::Binary(serde_json::to_vec(&packet).unwrap().into()))
+        .await
+        .unwrap();
+    let reply_frame = ws.next().await.unwrap().unwrap();
+    let Message::Binary(reply_bytes) = reply_frame else {
+        panic!("expected sealed error reply, got {reply_frame:?}");
+    };
+    let opened = session.open(&reply_bytes).unwrap();
+    let err_json: serde_json::Value = serde_json::from_slice(&opened).unwrap();
+    assert!(
+        err_json["error"]
+            .as_str()
+            .unwrap_or("")
+            .starts_with("identity rejected"),
+        "expected identity rejected, got {err_json}"
+    );
+    let close_frame = ws.next().await.unwrap().unwrap();
+    match close_frame {
+        Message::Close(Some(cf)) => assert_eq!(u16::from(cf.code), 4003),
+        other => panic!("expected Close 4003 after failed unauth RedeemInvite, got {other:?}"),
+    }
+
+    admin.call(Action::Shutdown).await.unwrap();
+    task.await.unwrap().unwrap();
+}

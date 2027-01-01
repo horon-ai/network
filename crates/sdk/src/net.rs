@@ -31,6 +31,9 @@ use tokio_tungstenite::{
 
 /// Maximum size of any single explicit CA PEM file (4 MiB).
 pub const MAX_CA_FILE_BYTES: usize = 4 * 1024 * 1024;
+/// Standard User-Agent header sent on HTTP and WebSocket relay requests so strict proxies
+/// and edge WAFs do not reject headerless upgrade requests with HTTP 400/403.
+pub const USER_AGENT: &str = concat!("horon-network/", env!("CARGO_PKG_VERSION"));
 /// Maximum total bytes read across all files in `SSL_CERT_DIR` (16 MiB).
 pub const MAX_CA_DIR_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 /// Maximum number of unique files read from `SSL_CERT_DIR`.
@@ -1032,9 +1035,33 @@ pub(crate) async fn connect_websocket_with_parts(
         _ => Connector::Plain,
     };
 
+    use tokio_tungstenite::tungstenite::{
+        client::IntoClientRequest,
+        http::{HeaderValue, header},
+    };
+    let mut ws_req = parsed
+        .as_str()
+        .into_client_request()
+        .context("invalid WebSocket handshake request")?;
+    let default_port = match parsed.scheme() {
+        "wss" => Some(443),
+        "ws" => Some(80),
+        _ => None,
+    };
+    let clean_host = match parsed.port() {
+        Some(port) if Some(port) != default_port => format_authority(target_host, port),
+        _ => target_host.to_owned(),
+    };
+    if let Ok(host_val) = HeaderValue::from_str(&clean_host) {
+        ws_req.headers_mut().insert(header::HOST, host_val);
+    }
+    ws_req
+        .headers_mut()
+        .insert(header::USER_AGENT, HeaderValue::from_static(USER_AGENT));
+
     let (ws, _) = timeout(
         connect_timeout,
-        client_async_tls_with_config(parsed.as_str(), stream, Some(config), Some(connector)),
+        client_async_tls_with_config(ws_req, stream, Some(config), Some(connector)),
     )
     .await
     .context("timed out completing WebSocket handshake")??;

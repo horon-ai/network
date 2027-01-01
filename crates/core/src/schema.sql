@@ -37,5 +37,7 @@ CREATE INDEX IF NOT EXISTS expiry ON replay(stamp);
 CREATE TABLE IF NOT EXISTS audit(seq INTEGER PRIMARY KEY, stamp INTEGER NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL, outcome TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS limiter ON audit(actor,stamp);
 CREATE INDEX IF NOT EXISTS audit_denied ON audit(outcome) WHERE outcome = 'denied';
+CREATE TABLE IF NOT EXISTS invite_tokens(id TEXT PRIMARY KEY, room TEXT NOT NULL REFERENCES rooms, created_by TEXT NOT NULL REFERENCES actors, redeem_hash TEXT NOT NULL, target_actor TEXT, allow_register INTEGER NOT NULL DEFAULT 1 CHECK(allow_register IN (0, 1)), capability TEXT NOT NULL DEFAULT 'chat', role TEXT NOT NULL DEFAULT 'writer' CHECK(role IN ('writer', 'reader')), e2ee_epoch INTEGER, e2ee_sealed BLOB, welcome_seq INTEGER REFERENCES messages(seq), max_uses INTEGER NOT NULL DEFAULT 1 CHECK(max_uses BETWEEN 1 AND 100), uses INTEGER NOT NULL DEFAULT 0 CHECK(uses >= 0), created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL, revoked_at INTEGER);
+CREATE INDEX IF NOT EXISTS invite_tokens_room ON invite_tokens(room,expires_at);
 CREATE TABLE IF NOT EXISTS meta(name TEXT PRIMARY KEY, value BLOB NOT NULL);
 PRAGMA user_version = 4;

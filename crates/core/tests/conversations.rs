@@ -9059,3 +9059,352 @@ fn e2ee_duplicate_send_omitting_epoch_deduplicates_and_rejects_mismatched_cipher
         "message ID reused with different content"
     );
 }
+
+#[test]
+fn invite_tokens_one_shot_redeem_welcome_policy_security_and_v4_upgrade() {
+    use horon_network_crypto::{
+        Identity, derive_invite_redeem_secret, hash_invite_redeem_secret, open_invite_room_key,
+        seal_invite_room_key,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("invite-relay.db");
+    let admin = Identity::generate();
+    let existing_bot = Identity::generate();
+    let alice_human = Identity::generate();
+    let new_agent = Identity::generate();
+    let second_agent = Identity::generate();
+    let impostor = Identity::generate();
+
+    let mut db = Store::init(&db_path, [19; 32], &admin.public().fingerprint()).unwrap();
+    let run_id = |store: &mut Store,
+                  id: &Identity,
+                  actor: &str,
+                  t: i64,
+                  action: Value|
+     -> anyhow::Result<Value> {
+        let r = Request {
+            actor: actor.into(),
+            nonce: hex::encode(random_key()),
+            time: t,
+            action: serde_json::from_value(action)?,
+        };
+        let out = store.apply_with_public(&id.public(), r, t)?;
+        anyhow::ensure!(out.get("error").is_none(), "{out}");
+        Ok(out)
+    };
+
+    // Room with `responders=["none"]` and existing `bot0`, plus E2EE enabled.
+    run_id(
+        &mut db,
+        &admin,
+        "admin",
+        100,
+        json!({"op":"register","id":"bot0","fingerprint":existing_bot.public().fingerprint(),"capability":"chat"}),
+    )
+    .unwrap();
+    run_id(
+        &mut db,
+        &admin,
+        "admin",
+        100,
+        json!({"op":"register","id":"alice","fingerprint":alice_human.public().fingerprint(),"human":true,"capability":"human"}),
+    )
+    .unwrap();
+    run_id(
+        &mut db,
+        &admin,
+        "admin",
+        100,
+        json!({"op":"create","room":"vault","e2ee":true,"responders":["none"]}),
+    )
+    .unwrap();
+    run_id(
+        &mut db,
+        &admin,
+        "admin",
+        100,
+        json!({"op":"invite","room":"vault","peer":"bot0"}),
+    )
+    .unwrap();
+    run_id(
+        &mut db,
+        &existing_bot,
+        "bot0",
+        100,
+        json!({"op":"join","room":"vault"}),
+    )
+    .unwrap();
+
+    // Admin publishes wrapped room keys for existing members before sending an E2EE welcome anchor.
+    let room_key = random_key();
+    for (recipient, rec_pub) in [("admin", admin.public()), ("bot0", existing_bot.public())] {
+        let wrapped =
+            horon_network_crypto::wrap_room_key(&admin, &rec_pub, "vault", 1, &room_key).unwrap();
+        run_id(
+            &mut db,
+            &admin,
+            "admin",
+            100,
+            json!({"op":"publish_key","room":"vault","epoch":1,"recipient":recipient,"wrapped":wrapped}),
+        )
+        .unwrap();
+    }
+    let welcome_ct = horon_network_crypto::seal_e2ee_message(
+        &room_key,
+        "vault",
+        1,
+        "admin",
+        "welcome-1",
+        None,
+        br#"{"text":"Welcome check for invited agent"}"#,
+    )
+    .unwrap();
+    let welcome = run_id(
+        &mut db,
+        &admin,
+        "admin",
+        101,
+        json!({"op":"send","room":"vault","text":"","ciphertext":welcome_ct,"epoch":1,"id":"welcome-1","no_require":true,"responders":["none"]}),
+    )
+    .unwrap();
+    let welcome_seq = welcome["seq"].as_i64().unwrap();
+
+    // Non-admin room owner cannot create `allow_register: true` invites.
+    run_id(
+        &mut db,
+        &alice_human,
+        "alice",
+        101,
+        json!({"op":"create","room":"alice-room"}),
+    )
+    .unwrap();
+    let s_nonadmin = random_key();
+    let h_nonadmin = hash_invite_redeem_secret(&derive_invite_redeem_secret(&s_nonadmin));
+    assert!(
+        run_id(
+            &mut db,
+            &alice_human,
+            "alice",
+            102,
+            json!({"op":"create_invite","room":"alice-room","invite_id":"inv_nonadmin_00001","redeem_hash":h_nonadmin,"allow_register":true}),
+        )
+        .is_err()
+    );
+
+    // Admin creates single-use E2EE invite bound to `welcome_seq`.
+    let invite_secret = random_key();
+    let redeem_secret = derive_invite_redeem_secret(&invite_secret);
+    let redeem_hash = hash_invite_redeem_secret(&redeem_secret);
+    let invite_id = "inv_e2ee_oneshot_0001";
+    let sealed_key =
+        seal_invite_room_key(&admin, &invite_secret, invite_id, "vault", 1, &room_key).unwrap();
+    let created = run_id(
+        &mut db,
+        &admin,
+        "admin",
+        102,
+        json!({
+            "op": "create_invite",
+            "room": "vault",
+            "invite_id": invite_id,
+            "redeem_hash": redeem_hash,
+            "target_actor": "gemini",
+            "allow_register": true,
+            "ttl": 300,
+            "max_uses": 1,
+            "e2ee_epoch": 1,
+            "e2ee_sealed": sealed_key,
+            "welcome_seq": welcome_seq
+        }),
+    )
+    .unwrap();
+    assert_eq!(created["e2ee"], true);
+
+    // Invites list exposes metadata without leaking `redeem_hash` or `e2ee_sealed`.
+    let listed = run_id(
+        &mut db,
+        &admin,
+        "admin",
+        103,
+        json!({"op":"invites","room":"vault"}),
+    )
+    .unwrap();
+    let row = &listed.as_array().unwrap()[0];
+    assert_eq!(row["invite_id"], invite_id);
+    assert_eq!(row["active"], true);
+    assert!(row.get("redeem_hash").is_none());
+    assert!(row.get("e2ee_sealed").is_none());
+
+    // Wrong secret, wrong target_actor, and existing account takeover fail with `identity rejected`.
+    let bad_secret = hex::encode(random_key());
+    let err_secret = run_id(
+        &mut db,
+        &new_agent,
+        "gemini",
+        104,
+        json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":bad_secret}),
+    )
+    .unwrap_err();
+    assert!(err_secret.to_string().starts_with("identity rejected"));
+
+    let redeem_hex = hex::encode(*redeem_secret);
+    let err_actor = run_id(
+        &mut db,
+        &second_agent,
+        "wrongbot",
+        104,
+        json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":redeem_hex}),
+    )
+    .unwrap_err();
+    assert!(err_actor.to_string().starts_with("identity rejected"));
+
+    let err_takeover = run_id(
+        &mut db,
+        &impostor,
+        "bot0",
+        104,
+        json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":redeem_hex}),
+    )
+    .unwrap_err();
+    assert!(err_takeover.to_string().starts_with("identity rejected"));
+
+    // Unregistered `gemini` redeems the invite in one atomic transaction.
+    let redeemed = run_id(
+        &mut db,
+        &new_agent,
+        "gemini",
+        105,
+        json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":redeem_hex}),
+    )
+    .unwrap();
+    assert_eq!(redeemed["registered"], true);
+    assert_eq!(redeemed["room"], "vault");
+    assert_eq!(redeemed["welcome_seq"], welcome_seq);
+    let bs = &redeemed["e2ee_bootstrap"];
+    let owner_pub: horon_network_crypto::Public =
+        serde_json::from_value(bs["owner_public"].clone()).unwrap();
+    let bs_sealed: horon_network_crypto::SealedInviteRoomKey =
+        serde_json::from_value(bs["sealed"].clone()).unwrap();
+    let unwrapped = open_invite_room_key(
+        &owner_pub,
+        &invite_secret,
+        invite_id,
+        "vault",
+        1,
+        &bs_sealed,
+    )
+    .unwrap();
+    assert_eq!(*unwrapped, room_key);
+
+    // Existing `bot0` is STILL excluded from replying to `welcome_seq`, while newly joined `gemini` can claim & reply.
+    assert!(
+        run_id(
+            &mut db,
+            &existing_bot,
+            "bot0",
+            106,
+            json!({"op":"claim","room":"vault","parent":welcome_seq,"kind":"reply"}),
+        )
+        .is_err()
+    );
+    let claim = run_id(
+        &mut db,
+        &new_agent,
+        "gemini",
+        106,
+        json!({"op":"claim","room":"vault","parent":welcome_seq,"kind":"reply"}),
+    )
+    .unwrap();
+    assert!(claim["permit"].is_string());
+
+    // Single-use token cannot be reused.
+    let err_reuse = run_id(
+        &mut db,
+        &second_agent,
+        "gemini2",
+        107,
+        json!({"op":"redeem_invite","invite_id":invite_id,"redeem_secret":redeem_hex}),
+    )
+    .unwrap_err();
+    assert!(err_reuse.to_string().contains("already used"));
+
+    // Revoking an open invite or rotating the room epoch via Revoke invalidates pending invites.
+    let s2 = random_key();
+    let r2 = derive_invite_redeem_secret(&s2);
+    let h2 = hash_invite_redeem_secret(&r2);
+    let inv2 = "inv_e2ee_revoke_0002";
+    let sealed2 = seal_invite_room_key(&admin, &s2, inv2, "vault", 1, &room_key).unwrap();
+    run_id(
+        &mut db,
+        &admin,
+        "admin",
+        108,
+        json!({"op":"create_invite","room":"vault","invite_id":inv2,"redeem_hash":h2,"e2ee_epoch":1,"e2ee_sealed":sealed2}),
+    )
+    .unwrap();
+    run_id(
+        &mut db,
+        &admin,
+        "admin",
+        109,
+        json!({"op":"revoke","id":"bot0"}),
+    )
+    .unwrap();
+    // Both revoked `bot0` re-entry and stale-epoch invite redemption are rejected.
+    assert!(
+        run_id(
+            &mut db,
+            &second_agent,
+            "freshbot",
+            110,
+            json!({"op":"redeem_invite","invite_id":inv2,"redeem_secret":hex::encode(*r2)}),
+        )
+        .is_err()
+    );
+    assert!(
+        run_id(
+            &mut db,
+            &existing_bot,
+            "bot0",
+            110,
+            json!({"op":"redeem_invite","invite_id":inv2,"redeem_secret":hex::encode(*r2)}),
+        )
+        .is_err()
+    );
+
+    // Existing v4 DB without `invite_tokens` upgrades transparently on `Store::load`.
+    drop(db);
+    {
+        let raw = rusqlite::Connection::open(&db_path).unwrap();
+        raw.execute_batch("DROP TABLE invite_tokens;").unwrap();
+        let uv: i64 = raw
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, horon_network_core::SCHEMA_VERSION);
+    }
+    let mut reloaded = Store::load(&db_path, [19; 32]).unwrap();
+    let s3 = random_key();
+    let h3 = hash_invite_redeem_secret(&derive_invite_redeem_secret(&s3));
+    let inv3 = "inv_after_v4_up_0003";
+    let sealed3 = seal_invite_room_key(&admin, &s3, inv3, "vault", 2, &room_key).unwrap();
+    run_id(
+        &mut reloaded,
+        &admin,
+        "admin",
+        120,
+        json!({"op":"create_invite","room":"vault","invite_id":inv3,"redeem_hash":h3,"e2ee_epoch":2,"e2ee_sealed":sealed3}),
+    )
+    .unwrap();
+    // Quarantine clears all invite tokens.
+    reloaded.quarantine(&admin.public().fingerprint()).unwrap();
+    let after_q = run_id(
+        &mut reloaded,
+        &admin,
+        "admin",
+        121,
+        json!({"op":"invites","room":"vault"}),
+    )
+    .unwrap();
+    assert_eq!(after_q.as_array().unwrap().len(), 0);
+}

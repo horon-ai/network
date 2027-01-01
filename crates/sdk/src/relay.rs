@@ -7,7 +7,7 @@ use axum::{
     Json, Router,
     body::{Body, Bytes, to_bytes},
     extract::{
-        DefaultBodyLimit, Request as HttpRequest, State,
+        DefaultBodyLimit, FromRequestParts, Request as HttpRequest, State,
         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
     },
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
@@ -16,7 +16,7 @@ use axum::{
     routing::{get, post},
 };
 use horon_network_core::Action;
-use horon_network_crypto::{Zeroizing, accept, seal};
+use horon_network_crypto::{Zeroizing, accept, encode_base64, seal};
 use serde_json::{Value, json};
 use std::{
     collections::{HashMap, HashSet},
@@ -50,6 +50,7 @@ const MAX_UNAUTH_PINGS: u8 = 2;
 const MAX_IDLE_PINGS: u8 = 4;
 const WS_CLOSE_SERVICE_RESTART: u16 = 1012;
 const WS_CLOSE_TRY_AGAIN_LATER: u16 = 1013;
+const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(25);
 
 /// Configuration for running the authenticated relay, including zero-downtime handover options.
 #[derive(Clone, Debug)]
@@ -135,6 +136,9 @@ enum PostAction {
         room: String,
         actor: String,
     },
+    RedeemInvite {
+        actor: String,
+    },
     Dm {
         actor: String,
         peer: String,
@@ -179,6 +183,9 @@ fn classify_post_action(req: &Request) -> PostAction {
         },
         Action::Create { room, .. } | Action::Join { room } => PostAction::CreateOrJoin {
             room: room.clone(),
+            actor: req.actor.clone(),
+        },
+        Action::RedeemInvite { .. } => PostAction::RedeemInvite {
             actor: req.actor.clone(),
         },
         Action::Dm { peer, .. } => PostAction::Dm {
@@ -230,6 +237,14 @@ fn emit_post_events(
         }
         PostAction::CreateOrJoin { room, actor } => {
             let _ = tx.send(RelayEvent::MembershipAdded { room, actor });
+        }
+        PostAction::RedeemInvite { actor } => {
+            if let Some(room) = result["room"].as_str() {
+                let _ = tx.send(RelayEvent::MembershipAdded {
+                    room: room.to_owned(),
+                    actor,
+                });
+            }
         }
         PostAction::Dm { actor, peer } => {
             if let Some(room) = result["room"].as_str() {
@@ -460,6 +475,15 @@ fn is_browser_request(headers: &HeaderMap) -> bool {
         || headers.contains_key("sec-fetch-dest")
 }
 
+fn has_websocket_upgrade_header(headers: &HeaderMap) -> bool {
+    headers.get_all(header::UPGRADE).iter().any(|val| {
+        val.to_str().ok().is_some_and(|s| {
+            s.split(',')
+                .any(|token| token.trim().eq_ignore_ascii_case("websocket"))
+        })
+    })
+}
+
 fn exceeds_packet_limit(headers: &HeaderMap) -> bool {
     headers.get(header::CONTENT_LENGTH).is_some_and(|raw| {
         !raw.to_str()
@@ -509,6 +533,31 @@ async fn health(State(state): State<Shared>) -> impl IntoResponse {
             "active_event_sockets": state.active_event_sockets.load(Ordering::SeqCst),
         })),
     )
+}
+
+async fn endpoint_info(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+) -> Result<Response, StatusCode> {
+    if is_browser_request(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if state.draining.load(Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let public = state.key.public();
+    let fp = public.fingerprint();
+    Ok((
+        StatusCode::OK,
+        Json(json!({
+            "protocol": {"min": 1, "max": 1},
+            "version": env!("CARGO_PKG_VERSION"),
+            "relay": public,
+            "fingerprint": fp,
+            "events_push": ["ws", "sse"],
+        })),
+    )
+        .into_response())
 }
 
 struct ProcessOutcome {
@@ -570,13 +619,14 @@ async fn process(state: Shared, input: Bytes) -> Result<ProcessOutcome, StatusCo
                 let retry = is_retryable_store_error(&e);
                 let msg = e.to_string();
                 let is_sqlite_err = e.chain().any(|cause| cause.is::<rusqlite::Error>());
+                let msg_lower = msg.to_ascii_lowercase();
                 let auth_ok = pre_auth_valid
                     && !retry
                     && !is_sqlite_err
-                    && !msg.eq_ignore_ascii_case("identity rejected")
-                    && !msg.eq_ignore_ascii_case("replayed request")
-                    && !msg.eq_ignore_ascii_case("clock skew")
-                    && !msg.eq_ignore_ascii_case("clock outside the 90 second window");
+                    && !msg_lower.starts_with("identity rejected")
+                    && msg_lower != "replayed request"
+                    && msg_lower != "clock skew"
+                    && msg_lower != "clock outside the 90 second window";
                 (
                     json!({"error": msg, "retryable": retry}),
                     auth_ok.then_some(req_actor),
@@ -618,17 +668,20 @@ async fn rpc(
     process(state, bytes).await.map(|o| o.reply)
 }
 
-async fn upgrade(
-    State(state): State<Shared>,
-    headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
-) -> Result<impl IntoResponse, StatusCode> {
-    if is_browser_request(&headers) {
+async fn upgrade(State(state): State<Shared>, req: HttpRequest) -> Result<Response, StatusCode> {
+    if is_browser_request(req.headers()) {
         return Err(StatusCode::FORBIDDEN);
     }
     if state.draining.load(Ordering::SeqCst) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    if !has_websocket_upgrade_header(req.headers()) {
+        return Err(StatusCode::UPGRADE_REQUIRED);
+    }
+    let (mut parts, _body) = req.into_parts();
+    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &state)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let slot = state
         .sockets
         .clone()
@@ -646,7 +699,8 @@ async fn upgrade(
             let _slot = slot;
             let _active = ActiveGuard::new(state.clone(), ActiveCounter::Socket);
             frames(state, socket, unauth_slot).await
-        }))
+        })
+        .into_response())
 }
 
 fn restart_close_frame() -> Message {
@@ -665,15 +719,21 @@ fn close_frame(code: u16, reason: &'static str) -> Message {
 
 async fn upgrade_events(
     State(state): State<Shared>,
-    headers: HeaderMap,
-    upgrade: WebSocketUpgrade,
-) -> Result<impl IntoResponse, StatusCode> {
-    if is_browser_request(&headers) {
+    req: HttpRequest,
+) -> Result<Response, StatusCode> {
+    if is_browser_request(req.headers()) {
         return Err(StatusCode::FORBIDDEN);
     }
     if state.draining.load(Ordering::SeqCst) {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    if !has_websocket_upgrade_header(req.headers()) {
+        return Err(StatusCode::UPGRADE_REQUIRED);
+    }
+    let (mut parts, _body) = req.into_parts();
+    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &state)
+        .await
+        .map_err(|_| StatusCode::BAD_REQUEST)?;
     let slot = state
         .event_sockets
         .clone()
@@ -691,7 +751,257 @@ async fn upgrade_events(
             let _slot = slot;
             let _active = ActiveGuard::new(state.clone(), ActiveCounter::EventSocket);
             event_frames(state, socket, unauth_slot).await
-        }))
+        })
+        .into_response())
+}
+
+fn seal_sse_close_frame(push_key: &[u8; 32], code: u16, reason: &str) -> Option<Bytes> {
+    let payload =
+        Zeroizing::new(serde_json::to_vec(&json!({ "code": code, "reason": reason })).ok()?);
+    let sealed = seal(push_key, EVENTS_PUSH_AAD, &payload).ok()?;
+    Some(Bytes::from(format!(
+        "event: close\ndata: {}\n\n",
+        encode_base64(&sealed)
+    )))
+}
+
+struct SseStreamState {
+    state: Shared,
+    quit: watch::Receiver<bool>,
+    sub: AuthenticatedEventSubscriber,
+    _slot: OwnedSemaphorePermit,
+    _actor_guard: ActorEventSocketGuard,
+    _active_guard: ActiveGuard,
+    initial_reply: Option<Vec<u8>>,
+    closed: bool,
+}
+
+async fn sse_events(
+    State(state): State<Shared>,
+    headers: HeaderMap,
+    body: Body,
+) -> Result<Response, StatusCode> {
+    if is_browser_request(&headers) {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    if state.draining.load(Ordering::SeqCst) {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    if exceeds_packet_limit(&headers) {
+        return Err(StatusCode::PAYLOAD_TOO_LARGE);
+    }
+    let bytes = timeout(BODY_READ_TIMEOUT, to_bytes(body, MAX_PACKET))
+        .await
+        .map_err(|_| StatusCode::REQUEST_TIMEOUT)?
+        .map_err(|_| StatusCode::PAYLOAD_TOO_LARGE)?;
+    let slot = state
+        .event_sockets
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    match authenticate_event_handshake(state.clone(), bytes).await? {
+        EventHandshakeOutcome::Unauthorized(reply) => Ok((
+            StatusCode::UNAUTHORIZED,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )],
+            reply,
+        )
+            .into_response()),
+        EventHandshakeOutcome::Deferred(reply) => Ok((
+            StatusCode::SERVICE_UNAVAILABLE,
+            [(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("application/octet-stream"),
+            )],
+            reply,
+        )
+            .into_response()),
+        EventHandshakeOutcome::Authenticated(reply, sub) => {
+            let Some(actor_guard) = state.try_acquire_actor_event_slot(&sub.actor) else {
+                return Err(StatusCode::TOO_MANY_REQUESTS);
+            };
+            let active_guard = ActiveGuard::new(state.clone(), ActiveCounter::EventSocket);
+            let quit = state.quit.subscribe();
+            let sse_state = SseStreamState {
+                state,
+                quit,
+                sub,
+                _slot: slot,
+                _actor_guard: actor_guard,
+                _active_guard: active_guard,
+                initial_reply: Some(reply),
+                closed: false,
+            };
+            let stream = futures_util::stream::unfold(sse_state, |mut st| async move {
+                if st.closed {
+                    return None;
+                }
+                if let Some(reply) = st.initial_reply.take() {
+                    let chunk =
+                        Bytes::from(format!("event: ready\ndata: {}\n\n", encode_base64(&reply)));
+                    return Some((Ok::<Bytes, std::io::Error>(chunk), st));
+                }
+                loop {
+                    if *st.quit.borrow() || st.state.draining.load(Ordering::SeqCst) {
+                        st.closed = true;
+                        let chunk = seal_sse_close_frame(
+                            &st.sub.push_key,
+                            WS_CLOSE_SERVICE_RESTART,
+                            "service restart",
+                        )?;
+                        return Some((Ok(chunk), st));
+                    }
+                    let ping_sleep = sleep(SSE_KEEPALIVE_INTERVAL);
+                    tokio::pin!(ping_sleep);
+                    tokio::select! {
+                        _ = st.quit.changed() => {
+                            st.closed = true;
+                            let chunk = seal_sse_close_frame(
+                                &st.sub.push_key,
+                                WS_CLOSE_SERVICE_RESTART,
+                                "service restart",
+                            )?;
+                            return Some((Ok(chunk), st));
+                        }
+                        _ = &mut ping_sleep => {
+                            return Some((Ok(Bytes::from_static(b": ping\n\n")), st));
+                        }
+                        ev = st.sub.events_rx.recv() => {
+                            match ev {
+                                Ok(RelayEvent::ActorKeyChanged { actor, reason })
+                                    if actor == st.sub.actor =>
+                                {
+                                    st.closed = true;
+                                    let chunk = seal_sse_close_frame(
+                                        &st.sub.push_key,
+                                        WS_CLOSE_UNAUTHORIZED,
+                                        reason,
+                                    )?;
+                                    return Some((Ok(chunk), st));
+                                }
+                                Ok(RelayEvent::MembershipAdded { room, actor })
+                                    if actor == st.sub.actor =>
+                                {
+                                    st.sub.joined_rooms.insert(room.clone());
+                                    if let Ok(sealed) = seal_push_event(
+                                        &st.sub.push_key,
+                                        &RelayPushEvent::RoomsChanged { room: Some(room) },
+                                    ) {
+                                        let chunk = Bytes::from(format!(
+                                            "event: push\ndata: {}\n\n",
+                                            encode_base64(&sealed)
+                                        ));
+                                        return Some((Ok(chunk), st));
+                                    }
+                                }
+                                Ok(RelayEvent::MembershipRemoved { room, actor })
+                                    if actor == st.sub.actor =>
+                                {
+                                    st.sub.joined_rooms.remove(&room);
+                                    if let Ok(sealed) = seal_push_event(
+                                        &st.sub.push_key,
+                                        &RelayPushEvent::RoomsChanged { room: Some(room) },
+                                    ) {
+                                        let chunk = Bytes::from(format!(
+                                            "event: push\ndata: {}\n\n",
+                                            encode_base64(&sealed)
+                                        ));
+                                        return Some((Ok(chunk), st));
+                                    }
+                                }
+                                Ok(RelayEvent::Invited { room, actor })
+                                    if actor == st.sub.actor =>
+                                {
+                                    if let Ok(sealed) = seal_push_event(
+                                        &st.sub.push_key,
+                                        &RelayPushEvent::RoomsChanged { room: Some(room) },
+                                    ) {
+                                        let chunk = Bytes::from(format!(
+                                            "event: push\ndata: {}\n\n",
+                                            encode_base64(&sealed)
+                                        ));
+                                        return Some((Ok(chunk), st));
+                                    }
+                                }
+                                Ok(RelayEvent::KeyPublished { room, actor })
+                                    if actor == st.sub.actor
+                                        && st.sub.joined_rooms.contains(&room) =>
+                                {
+                                    if let Ok(sealed) = seal_push_event(
+                                        &st.sub.push_key,
+                                        &RelayPushEvent::RoomsChanged { room: Some(room) },
+                                    ) {
+                                        let chunk = Bytes::from(format!(
+                                            "event: push\ndata: {}\n\n",
+                                            encode_base64(&sealed)
+                                        ));
+                                        return Some((Ok(chunk), st));
+                                    }
+                                }
+                                Ok(RelayEvent::RequiredTaskChanged { room, actor })
+                                    if actor == st.sub.actor
+                                        && st.sub.joined_rooms.contains(&room) =>
+                                {
+                                    if let Ok(sealed) = seal_push_event(
+                                        &st.sub.push_key,
+                                        &RelayPushEvent::RoomsChanged { room: Some(room) },
+                                    ) {
+                                        let chunk = Bytes::from(format!(
+                                            "event: push\ndata: {}\n\n",
+                                            encode_base64(&sealed)
+                                        ));
+                                        return Some((Ok(chunk), st));
+                                    }
+                                }
+                                Ok(RelayEvent::Message { room, seq, actor }) => {
+                                    if st.sub.joined_rooms.contains(&room)
+                                        && !st.state.is_sender_filtered_for(&st.sub.actor, &actor)
+                                        && let Ok(sealed) = seal_push_event(
+                                            &st.sub.push_key,
+                                            &RelayPushEvent::Message { room, seq, actor },
+                                        )
+                                    {
+                                        let chunk = Bytes::from(format!(
+                                            "event: push\ndata: {}\n\n",
+                                            encode_base64(&sealed)
+                                        ));
+                                        return Some((Ok(chunk), st));
+                                    }
+                                }
+                                Ok(RelayEvent::HandoverResync)
+                                | Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    st.closed = true;
+                                    let chunk = seal_sse_close_frame(
+                                        &st.sub.push_key,
+                                        WS_CLOSE_TRY_AGAIN_LATER,
+                                        "resync required",
+                                    )?;
+                                    return Some((Ok(chunk), st));
+                                }
+                                Ok(_) => {}
+                                Err(broadcast::error::RecvError::Closed) => {
+                                    return None;
+                                }
+                            }
+                        }
+                    }
+                }
+            });
+            let mut resp = Response::new(Body::from_stream(stream));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/event-stream; charset=utf-8"),
+            );
+            resp.headers_mut().insert(
+                HeaderName::from_static("x-accel-buffering"),
+                HeaderValue::from_static("no"),
+            );
+            Ok(resp)
+        }
+    }
 }
 
 struct AuthenticatedEventSubscriber {
@@ -1691,9 +2001,10 @@ pub async fn serve_with_options(store: Store, key: Identity, options: ServeOptio
     });
     let app = Router::new()
         .route("/health", get(health))
+        .route("/v1/endpoint", get(endpoint_info))
         .route("/v1/rpc", post(rpc))
         .route("/v1/ws", get(upgrade))
-        .route("/v1/events", get(upgrade_events))
+        .route("/v1/events", get(upgrade_events).post(sse_events))
         .layer(DefaultBodyLimit::max(MAX_PACKET))
         .layer(middleware::from_fn(security_headers))
         .with_state(state.clone());
