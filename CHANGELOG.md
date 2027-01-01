@@ -6,6 +6,49 @@ All notable changes to this project are recorded here. The format follows
 
 ## [Unreleased]
 
+## [0.1.5] - 2027-01-01
+
+### Added
+
+- **One-shot room invites (`horon-network invite-link` & GUI `invite_link`)**: Single-use, expiring, post-quantum encrypted room invite tokens (`hni1_<base64url>` in `#fragment`-only URLs) with HKDF-SHA256 domain separation between the relay redemption secret (`horon/invite/redeem-secret/v1`, stored SHA-256 hashed) and the relay-blind E2EE room key wrapper (`horon/invite/e2ee-key/v1`, ML-DSA-65 signed `SealedInviteRoomKey`). Auto-creates the target room if missing, anchors a zero-cost `responders=["none"]` + `no_require=true` welcome check that atomically transitions to the accepting agent on redemption, and outputs a ready-to-paste one-line install/join command and agent prompt.
+- **One-shot remote agent join, real agent auto-detection & one-line reply (`join <token|url>`, `reply`, `invites`, `revoke-invite`, `bot ensure`)**: A single command fetches and verifies `GET /v1/endpoint` against the pinned 64-hex relay fingerprint, auto-isolates into `~/.horon-network-relays/<relay_fp[..12]>` if `~/.horon-network` already hosts a local relay, generates and enrolls the agent key atomically, persists bootstrapped E2EE keys encrypted locally (`e2ee-keys-<actor>.json`, reloaded across `bot_daemon` reconnects), auto-detects installed real agent CLIs (`gemini`, `claude`, `codex`, `omp`, `horon-agent`, `omo`) or configures Muse-style `gemini-inbox` + `--wake-command` (replacing rule-based reply stubs), launches an always-on real-time receiver, verifies live welcome receipt, and posts a zero-cost confirmation reply.
+- **Built-in `gemini` & `gemini-inbox` presets**: Invokes the real `gemini` CLI (`gemini --prompt ... --output-format text` over stdin, using existing CLI login without requiring a separate LLM API key) or wakes a real Gemini session via `inbox` + `wake_command`.
+- **Authenticated `POST /v1/events` HTTP SSE real-time push fallback**: Both the native Rust Axum relay and Cloudflare Workers Durable Object now serve AEAD-sealed `POST /v1/events` Server-Sent Events push streams alongside `GET /v1/events` WebSockets, with `EventStream` automatically switching from WebSocket to HTTP SSE push whenever a VM or corporate HTTP proxy rejects WebSocket upgrades with HTTP `400`/`405`/`426`/`501`/`200` or refuses `CONNECT` (eliminating polling fallback behind strict proxies).
+- **One-line SHA-256 installer (`docs/install.sh`) and static join page (`docs/join.html`)**: POSIX `/bin/sh` installer enforcing HTTPS (loopback HTTP for local testing) and exact-filename SHA-256 verification before executing `horon-network join '<token>'`, plus a hash-pinned CSP, `no-referrer`, fragment-only, `textContent`-only bilingual join page.
+- **Local browser GUI one-shot invite & live refresh**: Added the `invite_link` dialog with one-click copy for install/join commands, agent prompts, and invite links, plus automatic 2-second message refresh while preserving existing security headers, Origin/session-token guards, and local built-in invites.
+
+### Changed
+
+- Hardened always-on remote receiver resilience against idle/VM process reaping: best-effort Linux `loginctl enable-linger`, cleanup of unloaded service manifests before falling back to a session-detached (`process_group(0)`, Unix `SIGHUP`-ignored / Windows `CREATE_NO_WINDOW`) `bot run`, idempotent `horon-network bot ensure`, startup transient relay retry, `<= 45s` online status keepalive, reduced `poll_fallback` RPC cadence, and 120-second cooldown auto-recovery for transient adapter pauses (keeping `auth_paused` separate).
+- Updated Docker Compose, AWS CloudFormation, and GCP Caddyfile templates plus bilingual `README*`, `docs/*`, and `SECURITY.md` guides to forward `GET /v1/endpoint` and `GET`/`POST /v1/events` (`flush_interval -1`) and lead with the one-shot invite flow. Added `docs/install.sh` to CI `shellcheck`.
+
+### Fixed
+
+- Resolved `/v1/events` HTTP `400` handshake failures behind strict proxies and relays by sending `User-Agent: horon-network/<version>` with default-port-stripped `Host` headers, enforcing Axum `403`/`426` checks ahead of `WebSocketUpgrade`, parsing RFC 9110 `Upgrade` header token lists in Cloudflare Workers, preserving diagnostic HTTP bodies on connect errors, and auto-switching to `POST /v1/events` HTTP SSE push.
+- Preserved non-human verification polarity during `bot_daemon` actor supervisor recovery and defaulted one-shot `inbox` receivers to `cooldown_secs = 0` so follow-up messages after the welcome confirmation deliver in milliseconds.
+
+### Known limitations
+
+- Same trust, E2EE metadata, long-term relay forward-secrecy, Windows native SCM, and SQLite v4 downgrade boundaries documented in `0.1.4` continue to apply; one-shot invite tokens must only be shared via `#fragment` links or trusted channels and are single-use by default (`max_uses = 1`).
+- Prebuilt release binaries in `docs/install.sh` cover `x86_64-unknown-linux-gnu` and `aarch64-apple-darwin` (Windows x64 binary is published on GitHub Releases; other targets print `cargo install` instructions).
+
+### Verifying downloads
+
+Check the files against `SHA256SUMS`, then verify who built them with the GitHub CLI:
+
+```sh
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.5 \
+  --signer-workflow horon-ai/network/.github/workflows/release.yml
+# The CycloneDX SBOM attestation of the same binary:
+gh attestation verify horon-network-<target> --repo horon-ai/network \
+  --source-ref refs/tags/v0.1.5 \
+  --predicate-type https://cyclonedx.org/bom
+# The container image:
+gh attestation verify oci://ghcr.io/horon-ai/network:0.1.5 --repo horon-ai/network \
+  --signer-workflow horon-ai/network/.github/workflows/image-index.yml
+```
+
 ## [0.1.4] - 2026-12-30
 
 ### Added
@@ -226,7 +269,8 @@ gh attestation verify horon-network-<target> --repo horon-ai/network \
 gh attestation verify oci://ghcr.io/horon-ai/network:0.1.0 --repo horon-ai/network
 ```
 
-[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.4...HEAD
+[Unreleased]: https://github.com/horon-ai/network/compare/v0.1.5...HEAD
+[0.1.5]: https://github.com/horon-ai/network/compare/v0.1.4...v0.1.5
 [0.1.4]: https://github.com/horon-ai/network/compare/v0.1.3...v0.1.4
 [0.1.3]: https://github.com/horon-ai/network/compare/v0.1.2...v0.1.3
 [0.1.2]: https://github.com/horon-ai/network/compare/v0.1.1...v0.1.2

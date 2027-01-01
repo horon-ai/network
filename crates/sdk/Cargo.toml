@@ -11,8 +11,8 @@ anyhow = "1"
 axum = { version = "0.8", features = ["ws"] }
 futures-util = "0.3"
 hex = "0.4"
-horon-network-core = { path = "../core", version = "0.1.4" }
-horon-network-crypto = { path = "../crypto", version = "0.1.4" }
+horon-network-core = { path = "../core", version = "0.1.5" }
+horon-network-crypto = { path = "../crypto", version = "0.1.5" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-webpki-roots", "rustls-tls-native-roots", "gzip", "deflate"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
