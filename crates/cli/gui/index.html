@@ -91,23 +91,62 @@
       </details>
     </main>
     <dialog aria-labelledby="invite-title">
-      <form id="invite-form">
+      <div class="dialog-body">
         <h2 id="invite-title" data-text="invite"></h2>
         <p id="confirm"></p>
-        <label class="sr-only" for="peer" data-text="assistant"></label>
-        <select id="peer" aria-label="Assistant">
-          <option value="horon">Horon</option>
-          <option value="omp">OMP</option>
-          <option value="claude">Claude</option>
-          <option value="codex">Codex</option>
-          <option value="omo">OMO</option>
-        </select>
-        <p class="hint" data-text="cost"></p>
-        <div class="row">
-          <button type="button" id="cancel" data-text="cancel"></button
-          ><button type="submit" class="primary" data-text="confirm"></button>
+        <form id="invite-link-form">
+          <label for="invite-actor" data-text="inviteActorLabel"></label>
+          <input id="invite-actor" autocomplete="off" maxlength="64" />
+          <label for="invite-relay-url" data-text="inviteUrlLabel"></label>
+          <input id="invite-relay-url" type="url" autocomplete="off" />
+          <p class="hint" data-text="oneShotHint"></p>
+          <div class="row">
+            <button type="button" id="cancel" data-text="cancel"></button
+            ><button type="submit" class="primary" data-text="createInviteLink"></button>
+          </div>
+        </form>
+        <div id="invite-result" hidden>
+          <p class="hint ok-text" data-text="inviteReady"></p>
+          <div class="invite-block">
+            <div class="invite-block-head">
+              <strong data-text="oneLineLabel"></strong>
+              <button type="button" id="copy-oneline" class="small-btn" data-text="copy"></button>
+            </div>
+            <pre id="invite-oneline"></pre>
+          </div>
+          <div class="invite-block">
+            <div class="invite-block-head">
+              <strong data-text="promptLabel"></strong>
+              <button type="button" id="copy-prompt" class="small-btn" data-text="copyPrompt"></button>
+            </div>
+            <pre id="invite-prompt"></pre>
+          </div>
+          <div class="invite-block">
+            <div class="invite-block-head">
+              <strong data-text="linkUrlLabel"></strong>
+              <button type="button" id="copy-url" class="small-btn" data-text="copyLink"></button>
+            </div>
+            <pre id="invite-url"></pre>
+          </div>
         </div>
-      </form>
+        <details class="local-invite-box">
+          <summary data-text="localBuiltinSummary"></summary>
+          <form id="invite-form">
+            <label class="sr-only" for="peer" data-text="assistant"></label>
+            <select id="peer" aria-label="Assistant">
+              <option value="horon">Horon</option>
+              <option value="omp">OMP</option>
+              <option value="claude">Claude</option>
+              <option value="codex">Codex</option>
+              <option value="omo">OMO</option>
+            </select>
+            <p class="hint" data-text="cost"></p>
+            <div class="row">
+              <button type="submit" data-text="confirm"></button>
+            </div>
+          </form>
+        </details>
+      </div>
     </dialog>
     <noscript>Turn on JavaScript to use Horon Network. 이 화면을 쓰려면 자바스크립트를 켜 주세요.</noscript>
   </body>

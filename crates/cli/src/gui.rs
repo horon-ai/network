@@ -1,5 +1,8 @@
 //! The browser never sees an identity key or the relay's general RPC surface.
-use crate::home::Home;
+use crate::{
+    home::Home,
+    invite::{InviteLinkOptions, issue_invite_link},
+};
 use anyhow::{Context, Result, ensure};
 use axum::{
     Json, Router,
@@ -9,7 +12,8 @@ use axum::{
     response::{Html, Response},
     routing::{get, post},
 };
-use horon_network_sdk::{Action, Client, random_id};
+use horon_network_core::valid_id;
+use horon_network_sdk::{Action, Client, public_join_url, random_id, validate_invite_url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{process::Command, sync::Arc, time::Duration};
@@ -20,6 +24,7 @@ const CORP_HEADER: HeaderName = HeaderName::from_static("cross-origin-resource-p
 const PERMISSIONS_HEADER: HeaderName = HeaderName::from_static("permissions-policy");
 
 struct Local {
+    home: Home,
     client: Client,
     host_header: HeaderValue,
     origin_header: HeaderValue,
@@ -59,9 +64,25 @@ enum Operation {
         room: String,
         peer: String,
     },
+    InviteLink {
+        room: String,
+        #[serde(default)]
+        actor: Option<String>,
+        #[serde(default)]
+        url: Option<String>,
+        #[serde(default)]
+        public_url: Option<String>,
+    },
     SyncKeys {
         room: String,
     },
+}
+
+fn trim_non_empty(value: Option<String>) -> Option<String> {
+    value.and_then(|s| {
+        let trimmed = s.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
 }
 
 async fn dispatch(
@@ -70,6 +91,72 @@ async fn dispatch(
 ) -> Result<Json<Value>, StatusCode> {
     let result = match operation {
         Operation::SyncKeys { room } => local.client.sync_room_keys(&room).await,
+        Operation::InviteLink {
+            room,
+            actor,
+            url,
+            public_url,
+        } => {
+            if valid_id(&room).is_err() {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let actor = trim_non_empty(actor);
+            if let Some(ref a) = actor
+                && (valid_id(a).is_err() || a == "admin")
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let url = trim_non_empty(url);
+            if let Some(ref u) = url
+                && validate_invite_url(u).is_err()
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+            let public_url = trim_non_empty(public_url);
+            if let Some(ref p) = public_url
+                && public_join_url(p, "hni1_00000000000000000000000000000000").is_err()
+            {
+                return Err(StatusCode::BAD_REQUEST);
+            }
+
+            let rooms = local.client.call(Action::Rooms).await.map_err(|error| {
+                if error.is::<horon_network_sdk::Rejected>() {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_GATEWAY
+                }
+            })?;
+            let Some(existing) = rooms.as_array().and_then(|rows| {
+                rows.iter()
+                    .find(|r| r["room"].as_str() == Some(room.as_str()))
+            }) else {
+                return Err(StatusCode::CONFLICT);
+            };
+            if existing["direct"].as_bool().unwrap_or(false)
+                || existing["role"].as_str() == Some("invited")
+            {
+                return Err(StatusCode::CONFLICT);
+            }
+            let is_e2ee = existing["e2ee"].as_bool().unwrap_or(false);
+            issue_invite_link(
+                &local.home,
+                "admin",
+                InviteLinkOptions {
+                    room,
+                    target_actor: actor,
+                    e2ee: is_e2ee,
+                    url,
+                    public_url,
+                    role: "writer".to_owned(),
+                    capability: "chat".to_owned(),
+                    ttl: 86_400,
+                    max_uses: 1,
+                    allow_register: true,
+                    no_welcome: false,
+                },
+            )
+            .await
+        }
         other => {
             let action = match other {
                 Operation::Rooms => Action::Rooms,
@@ -114,7 +201,7 @@ async fn dispatch(
                     deadline: None,
                     max_retries: None,
                 },
-                Operation::SyncKeys { .. } => unreachable!(),
+                Operation::SyncKeys { .. } | Operation::InviteLink { .. } => unreachable!(),
             };
             local.client.call(action).await
         }
@@ -269,6 +356,7 @@ pub async fn serve(home: &Home, no_open: bool) -> Result<Value> {
     let token = Zeroizing::new(random_id());
     let url = format!("http://{host}/#{}", token.as_str());
     let local = Arc::new(Local {
+        home: home.clone(),
         client: home.local_client("admin")?,
         host_header,
         origin_header,

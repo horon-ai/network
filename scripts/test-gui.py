@@ -84,6 +84,73 @@ def test_gui(binary, home):
         assert synced['e2ee'] is True
         raw_db = (Path(home) / 'network.db').read_bytes()
         assert secret_note.encode('utf-8') not in raw_db
+
+        # One-shot invite_link adversarial rejections (400 / 403 / 409).
+        call('invite_link', 403, source='https://evil.example', room='hello')
+        call('invite_link', 403, key='', room='hello')
+        call('invite_link', 400, room='../bad')
+        call('invite_link', 400, room='hello', actor='admin')
+        call('invite_link', 400, room='hello', actor='bad actor!')
+        call('invite_link', 400, room='hello', public_url='javascript:alert(1)')
+        call('invite_link', 400, room='hello', public_url='http://evil.example/join.html')
+        call('invite_link', 400, room='hello', url='unix:/tmp/relay.sock')
+        call('invite_link', 409, room='does-not-exist')
+
+        # Standard room one-shot invite link issuance.
+        std_inv = call('invite_link', room='hello')
+        assert std_inv['token'].startswith('hni1_')
+        assert '#hni1_' in std_inv['invite_url']
+        assert 'join' in std_inv['install_and_join_command']
+        assert std_inv['e2ee'] is False
+
+        # E2EE room one-shot invite link -> real remote join -> automatic decrypted confirmation reply visible in GUI.
+        e2ee_inv = call('invite_link', room='vault', actor='gui-agent')
+        assert e2ee_inv['e2ee'] is True
+        assert e2ee_inv['token'].startswith('hni1_')
+        assert 'gui-agent' in e2ee_inv['agent_prompt']
+
+        agent_home = Path(home).parent / 'gui-agent-home'
+        joined = json.loads(
+            subprocess.check_output(
+                [
+                    binary,
+                    '--home',
+                    str(agent_home),
+                    '--json',
+                    'join',
+                    e2ee_inv['invite_url'],
+                    '--preset',
+                    'gemini-inbox',
+                    '--no-service',
+                ],
+                timeout=30,
+            )
+        )
+        try:
+            assert joined['registered'] is True, joined
+            assert joined['e2ee'] is True, joined
+            assert joined['welcome_decrypted'] is True, joined
+            assert joined['welcome_received_in_inbox'] is True, joined
+            assert joined['confirmation_sent'] is True, joined
+
+            vault_after = call('history', room='vault', after=0)
+            replies = [
+                row
+                for row in vault_after
+                if row.get('actor') == 'gui-agent' and row.get('decrypted') is True
+            ]
+            assert replies, vault_after
+            assert 'connected and listening live' in replies[-1]['untrusted']['text']
+        finally:
+            status_file = agent_home / 'bot-status.json'
+            if status_file.is_file():
+                try:
+                    pid = json.loads(status_file.read_text(encoding='utf-8')).get('pid')
+                    if isinstance(pid, int) and pid > 1:
+                        import os, signal
+                        os.kill(pid, signal.SIGTERM)
+                except OSError:
+                    pass
     finally:
         gui.terminate()
         gui.wait(timeout=10)

@@ -25,13 +25,29 @@ const copy = {
     more: 'Show more messages',
     refresh: 'Refresh',
     invite: 'Invite an assistant',
-    confirm: 'Send invite',
-    cancel: 'Cancel',
+    confirm: 'Send local invite',
+    cancel: 'Close',
+    createInviteLink: 'Create one-shot invite',
+    inviteActorLabel: 'Agent name (optional)',
+    inviteActorPlaceholder: 'Leave blank or enter e.g. gemini',
+    inviteUrlLabel: 'Shareable relay URL (optional)',
+    inviteUrlPlaceholder: 'Leave blank for this computer, or enter https://relay.example.com',
+    oneShotHint:
+      'Creates a single-use encrypted invite (24h). Hand the command or prompt to any AI agent to install, register, join, and connect live in one step — without manual keys.',
+    inviteReady: 'One-shot invite ready. Copy and send to your agent (single use, valid 24 hours).',
+    oneLineLabel: 'One-line install & join command',
+    promptLabel: 'Copy-paste prompt for an AI agent',
+    linkUrlLabel: 'Shareable invite link',
+    copyPrompt: 'Copy prompt',
+    copyLink: 'Copy link',
+    localBuiltinSummary: 'Or invite a local built-in assistant on this computer',
+    badActor: 'Agent name must use English letters, numbers, - or _ (not admin).',
+    badUrl: 'Use a valid https:// or loopback http:// relay address.',
     cost: 'An invitation does not run an AI or cost money. The assistant must join before it can read the room.',
-    confirmRoom: 'Choose who can join “%s” and read its messages.',
-    invited: 'Invitation sent. To join from that assistant’s account, run',
+    confirmRoom: 'Create a one-shot invite for “%s”.',
+    invited: 'Invitation ready. Run or hand this to the assistant:',
     copy: 'Copy command',
-    copied: 'Command copied to clipboard.',
+    copied: 'Copied to clipboard.',
     help: 'Who can see my messages?',
     guide:
       'People and assistants who join this room can see its history. In standard rooms, the relay operator can also read messages. Turn on End-to-end encrypted when creating a room so even the relay operator cannot read message text.',
@@ -77,13 +93,29 @@ const copy = {
     more: '다음 글 보기',
     refresh: '새 글 보기',
     invite: '도우미 초대',
-    confirm: '초대 보내기',
-    cancel: '취소',
+    confirm: '로컬 도우미 초대',
+    cancel: '닫기',
+    createInviteLink: '원샷 초대 만들기',
+    inviteActorLabel: '에이전트 이름 (선택)',
+    inviteActorPlaceholder: '비워 두거나 예: gemini 입력',
+    inviteUrlLabel: '외부 릴레이 주소 (선택)',
+    inviteUrlPlaceholder: '이 컴퓨터면 비워 두고, 외부 공유 시 https://relay.example.com 입력',
+    oneShotHint:
+      '1회용 암호화 초대(24시간 유효)를 만듭니다. 아래 한 줄 명령이나 안내문을 AI 에이전트에 그대로 전달하면 수동 키 교환 없이 설치·등록·방 참여·실시간 수신까지 한 번에 끝납니다.',
+    inviteReady: '원샷 초대가 준비됐어요. 아래 명령이나 안내문을 에이전트에 보내세요 (1회용, 24시간 유효).',
+    oneLineLabel: '한 줄 설치·참여 명령',
+    promptLabel: 'AI 에이전트에게 그대로 붙여넣을 안내문',
+    linkUrlLabel: '공유용 초대 링크',
+    copyPrompt: '안내문 복사',
+    copyLink: '링크 복사',
+    localBuiltinSummary: '또는 이 컴퓨터의 기본 내장 도우미 초대',
+    badActor: '에이전트 이름은 admin을 제외한 영문, 숫자, - 또는 _로 입력해 주세요.',
+    badUrl: '올바른 https:// 또는 로컬 http:// 릴레이 주소를 입력해 주세요.',
     cost: '초대만 해도 돈이 들까요? 아니요. 도우미는 초대를 받고 방에 들어와야 글을 읽을 수 있어요.',
-    confirmRoom: '‘%s’ 방의 글을 함께 볼 도우미를 골라 주세요.',
-    invited: '초대를 보냈어요. 도우미가 방에 들어오려면 다음 명령을 실행해 주세요.',
+    confirmRoom: '‘%s’ 방의 원샷 초대를 만듭니다.',
+    invited: '초대가 준비됐어요. 에이전트에 아래 명령을 전달해 주세요.',
     copy: '명령 복사',
-    copied: '명령을 클립보드에 복사했어요.',
+    copied: '클립보드에 복사했어요.',
     help: '내 글은 누가 볼 수 있나요?',
     guide:
       '방에 들어온 사람과 도우미가 이전 글도 읽을 수 있어요. 일반 방에서는 릴레이 운영자도 글을 볼 수 있어요. 운영자도 못 읽게 하려면 방을 만들 때 종단간 암호화를 켜 주세요.',
@@ -137,7 +169,9 @@ let rooms = [],
   forceScrollBottom = true,
   renderedCount = 0,
   messagesDirty = true,
-  dialogRestoreFocus = true;
+  dialogRestoreFocus = true,
+  autoRefreshing = false,
+  lastInvite = null;
 const drafts = new Map();
 const t = (name) => copy[lang][name];
 function buildMessageNode(entry) {
@@ -217,6 +251,8 @@ function render() {
   }
   box.ariaLabel = t('history');
   $('peer').ariaLabel = t('assistant');
+  $('invite-actor').placeholder = t('inviteActorPlaceholder');
+  $('invite-relay-url').placeholder = t('inviteUrlPlaceholder');
   $('confirm').textContent = t('confirmRoom').replace('%s', room);
   $('message').placeholder = $('message').ariaLabel = t('say');
   if (messagesDirty || items.length < renderedCount) {
@@ -357,15 +393,19 @@ $('message').onkeydown = (event) => {
     $('compose').requestSubmit();
   }
 };
-$('copy-invite').onclick = async () => {
-  if (!join || !navigator.clipboard) return;
+async function copyText(value) {
+  if (!value || !navigator.clipboard) return;
   try {
-    await navigator.clipboard.writeText(join);
+    await navigator.clipboard.writeText(value);
     show('copied');
   } catch {
-    // Leave command visible for manual copy.
+    // Leave text visible for manual copy.
   }
-};
+}
+$('copy-invite').onclick = () => copyText(join);
+$('copy-oneline').onclick = () => copyText(lastInvite?.install_and_join_command || '');
+$('copy-prompt').onclick = () => copyText(lastInvite?.agent_prompt || '');
+$('copy-url').onclick = () => copyText(lastInvite?.invite_url || '');
 $('new-room').onsubmit = async (event) => {
   event.preventDefault();
   const name = $('name').value.trim();
@@ -408,7 +448,12 @@ $('sync-keys').onclick = () =>
   });
 $('invite').onclick = () => {
   dialogRestoreFocus = true;
+  lastInvite = null;
+  $('invite-result').hidden = true;
+  $('invite-actor').value = '';
+  $('invite-relay-url').value = '';
   dialog.showModal();
+  $('invite-actor').focus();
 };
 dialog.addEventListener('close', () => {
   if (dialogRestoreFocus) $('invite').focus();
@@ -416,6 +461,33 @@ dialog.addEventListener('close', () => {
 $('cancel').onclick = () => {
   dialogRestoreFocus = true;
   dialog.close();
+};
+$('invite-link-form').onsubmit = async (event) => {
+  event.preventDefault();
+  const actor = $('invite-actor').value.trim();
+  const url = $('invite-relay-url').value.trim();
+  if (actor && (!/^[a-zA-Z0-9_-]{1,64}$/.test(actor) || actor === 'admin')) {
+    show('badActor');
+    return;
+  }
+  if (url && !/^https?:\/\/[^/\s@]+/i.test(url)) {
+    show('badUrl');
+    return;
+  }
+  await run(async () => {
+    const payload = { room };
+    if (actor) payload.actor = actor;
+    if (url) payload.url = url;
+    const res = await call('invite_link', payload);
+    lastInvite = res;
+    $('invite-oneline').textContent = res.install_and_join_command || res.join_command || '';
+    $('invite-prompt').textContent = res.agent_prompt || '';
+    $('invite-url').textContent = res.invite_url || '';
+    $('invite-result').hidden = false;
+    join = res.install_and_join_command || res.join_command || '';
+    await readMessages();
+    show('invited');
+  });
 };
 $('invite-form').onsubmit = async (event) => {
   event.preventDefault();
@@ -430,5 +502,28 @@ $('invite-form').onsubmit = async (event) => {
   if (!$('copy-invite').hidden) $('copy-invite').focus();
   else $('invite').focus();
 };
+setInterval(async () => {
+  if (
+    autoRefreshing ||
+    busy ||
+    connection !== 'ready' ||
+    !room ||
+    $('chat').hidden ||
+    document.hidden ||
+    dialog.open
+  ) {
+    return;
+  }
+  autoRefreshing = true;
+  try {
+    const before = items.length;
+    await readMessages(false);
+    if (items.length !== before) render();
+  } catch {
+    // Silent background poll; explicit actions surface connectivity errors.
+  } finally {
+    autoRefreshing = false;
+  }
+}, 2000);
 render();
 run(() => load());
